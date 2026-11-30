@@ -115,6 +115,26 @@ Dev-only npm audit: typescript-eslint 8.72.2 still bundles minimatch < 11.1
   entries. CI runs `cargo deny check advisories licenses`, enforced by the
   workflow contract in `scripts/workflow_contracts/unittest.mjs`.
 
+## New advisories after the fact (2026-11-30)
+
+- The quality gate can turn red with no code change: cargo-deny reads the
+  live advisory database. On 2026-11-24 RUSTSEC-2026-0594 (`cookie` 0.18.2,
+  private-cookie nonces can repeat after `fork`; via tauri/wry, desktop only)
+  failed it, and the local database also had RUSTSEC-2026-0620
+  (`curve25519-dalek` 5.0.0, AVX-512 backend miscomputes scalar
+  multiplication; via iroh/ed25519-dalek). Videnoa never enables the AVX-512
+  backend (no `target-cpu=native`, no backend cfg), but the check still fails.
+- Both were semver-compatible lockfile bumps:
+  `cargo update -p cookie -p curve25519-dalek` (0.18.3, 5.1.0). Run
+  `cargo deny fetch` before checking locally so the database matches CI's.
+- A full `cargo test --workspace` on the shared, loaded machine (load 5-7)
+  failed five timing-sensitive tests (task12 `upload::*` and
+  `temp_security::part_fifo_is_rejected_without_blocking`,
+  `videnoa_client` `network_request_stall_and_truncation_errors_remain_distinct`,
+  core `test_startup_restore_reconciles_running_job_to_cancelled`). Each
+  passed three times on its own and in CI; rerun them alone before suspecting
+  a dependency bump.
+
 ## Verification
 
 ```bash
