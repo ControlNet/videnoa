@@ -79,12 +79,7 @@ fn same_origin_redirects(attempt: reqwest::redirect::Attempt) -> reqwest::redire
         return attempt.follow();
     };
     let target = attempt.url();
-    let same_host = origin.host_str() == target.host_str();
-    let same_origin = same_host
-        && origin.scheme() == target.scheme()
-        && origin.port_or_known_default() == target.port_or_known_default();
-    let upgrade = same_host && origin.scheme() == "http" && target.scheme() == "https";
-    if same_origin || upgrade {
+    if is_same_origin_or_https_upgrade(origin, target) {
         attempt.follow()
     } else {
         // Name only the host: the redirect URL itself may carry credentials.
@@ -93,6 +88,18 @@ fn same_origin_redirects(attempt: reqwest::redirect::Attempt) -> reqwest::redire
             "Jellyfin redirected to another host ({host}); configure that URL directly"
         ))
     }
+}
+
+/// Whether a redirect from `origin` to `target` stays at the same origin, or
+/// only upgrades http to https on the same host (on any port, as Jellyfin's
+/// own Force-HTTPS redirect does).
+pub(crate) fn is_same_origin_or_https_upgrade(origin: &Url, target: &Url) -> bool {
+    let same_host = origin.host_str() == target.host_str();
+    let same_origin = same_host
+        && origin.scheme() == target.scheme()
+        && origin.port_or_known_default() == target.port_or_known_default();
+    let upgrade = same_host && origin.scheme() == "http" && target.scheme() == "https";
+    same_origin || upgrade
 }
 
 /// Authenticated Jellyfin REST API client.

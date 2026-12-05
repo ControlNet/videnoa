@@ -191,8 +191,19 @@ impl Node for HttpRequestNode {
 
         let redirect_tracker = Arc::new(RedirectTracker::new());
         let policy_tracker = Arc::clone(&redirect_tracker);
+        // reqwest strips only its standard credential headers on a cross-host
+        // hop, so custom headers such as an API key would reach any host the
+        // server redirects to. With custom headers, such a redirect is
+        // returned to the workflow instead of followed.
+        let custom_headers = !headers.is_empty();
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             policy_tracker.mark_redirected();
+            let leaves_origin = attempt.previous().first().is_some_and(|origin| {
+                !crate::jellyfin::is_same_origin_or_https_upgrade(origin, attempt.url())
+            });
+            if custom_headers && leaves_origin {
+                return attempt.stop();
+            }
             reqwest::redirect::Policy::default().redirect(attempt)
         });
 
@@ -1145,10 +1156,6 @@ mod tests {
                 PortData::Str(format!("{origin_url}/jobs")),
             ),
             (
-                "headers_json".to_string(),
-                PortData::Str(r#"{"Authorization":"Bearer secret-token"}"#.to_string()),
-            ),
-            (
                 "body".to_string(),
                 PortData::Str(r#"{"create":true}"#.to_string()),
             ),
@@ -1162,19 +1169,10 @@ mod tests {
 
         assert_eq!(origin_requests.len(), 1);
         assert!(origin_requests[0].starts_with("POST /jobs HTTP/1.1\r\n"));
-        assert!(origin_requests[0]
-            .to_ascii_lowercase()
-            .contains("authorization: bearer secret-token\r\n"));
 
         assert!(
             target_request.starts_with("GET /jobs/42 HTTP/1.1\r\n"),
             "303 redirect should convert POST to GET: {target_request}"
-        );
-        assert!(
-            !target_request
-                .to_ascii_lowercase()
-                .contains("authorization:"),
-            "cross-origin redirect must strip sensitive Authorization header: {target_request}"
         );
 
         assert_eq!(expect_int(&outputs, "status_code"), 200);
@@ -1222,5 +1220,35 @@ mod tests {
                 "unexpected error for {status_line}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn test_http_request_with_custom_headers_does_not_follow_cross_origin_redirect() {
+        let (other_url, other_stop, other_server) =
+            spawn_redirect_origin_server("200 OK", "/".to_string());
+        let (origin_url, stop, origin_server) =
+            spawn_redirect_origin_server("302 Found", format!("{other_url}/"));
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            ("url".to_string(), PortData::Str(format!("{origin_url}/x"))),
+            (
+                "headers_json".to_string(),
+                PortData::Str(r#"{"X-Api-Key":"s3cr3t"}"#.to_string()),
+            ),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let outputs = run_node_with_inputs(inputs).expect("the redirect is reported, not followed");
+        let origin_requests = stop_recording_server(stop, origin_server);
+        let other_requests = stop_recording_server(other_stop, other_server);
+
+        assert_eq!(origin_requests.len(), 1);
+        assert!(
+            other_requests.is_empty(),
+            "the API key must not reach another origin: {other_requests:?}"
+        );
+        assert_eq!(expect_int(&outputs, "status_code"), 302);
+        assert!(!expect_bool(&outputs, "ok"));
     }
 }
