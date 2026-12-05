@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use crate::paths::{PathError, PublicationArtifact, RootedOutput, TempArtifact};
 use crate::persistence::{AttemptRecord, TaskRecord};
 
-use super::diagnostics::{Diagnose, OperationError};
+use super::diagnostics::OperationError;
 use super::publication_artifact::matches_file;
 use super::publication_failure::ExpectedPublication;
 use super::TransferCheckpointPoint;
@@ -45,9 +45,12 @@ impl TransferExecutor {
             Ok(()) => {
                 self.checkpoint(TransferCheckpointPoint::PublicationFinalized)
                     .await;
-                require_parent_sync(finalizer.sync_parents())
-                    .at("rename.sync_parents")
-                    .map_err(|error| error.logged(task.id, attempt.attempt.id, task.status))?;
+                // A failed directory fsync leaves the rename's durability
+                // unknown: fail the task resumably rather than stopping the
+                // Controller, which would hit the same fsync on every start.
+                if let Err(error) = finalizer.sync_parents() {
+                    return failed(OperationError::new("rename.sync_parents", error)).await;
+                }
                 let final_file = match output.open_final() {
                     Ok(PublicationArtifact::Regular(final_file)) => final_file,
                     Ok(PublicationArtifact::Missing | PublicationArtifact::NonRegular) => {
@@ -100,23 +103,17 @@ fn is_rename_einval(error: &PathError) -> bool {
         if source.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()))
 }
 
-fn require_parent_sync(result: Result<(), PathError>) -> Result<(), TransferError> {
-    result.map_err(TransferError::from)
-}
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io;
     use std::path::PathBuf;
 
     use crate::paths::PathError;
 
-    use super::{require_parent_sync, TransferError};
+    use super::is_rename_einval;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn copy_fallback_requires_renameat2_einval() {
-        use super::is_rename_einval;
 
         let error = |source| PathError::Io {
             path: PathBuf::from("output-parent"),
@@ -135,18 +132,5 @@ mod tests {
             io::ErrorKind::InvalidInput,
             "synthetic input error",
         ))));
-    }
-
-    #[test]
-    fn parent_sync_failure_is_propagated_for_publishing_recovery() {
-        let result = require_parent_sync(Err(PathError::Io {
-            path: PathBuf::from("output-parent"),
-            source: io::Error::other("injected parent sync failure"),
-        }));
-
-        assert!(matches!(
-            result,
-            Err(TransferError::Path(PathError::Io { .. }))
-        ));
     }
 }

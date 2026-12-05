@@ -357,22 +357,29 @@ impl TransferExecutor {
             Ok(true) => {
                 self.checkpoint(super::TransferCheckpointPoint::PublicationFinalized)
                     .await;
-                output
+                // As after a fresh rename, a failed directory fsync fails the
+                // task resumably instead of stopping the Controller.
+                if let Err(error) = output
                     .sync_parent()
                     .at("publication.sync_recovered_destination_parent")
-                    .map_err(|error| error.logged(task.id, attempt.attempt.id, task.status))?;
+                {
+                    return failed(error).await;
+                }
                 if let Some(workspace) = workspace {
-                    workspace
+                    let source = workspace
                         .artifact(format!(
                             "output.{}.verified",
                             task.output_extension.as_str()
                         ))
                         .at("publication.recovered_source_path")
-                        .map_err(|error| error.logged(task.id, attempt.attempt.id, task.status))?
+                        .map_err(|error| error.logged(task.id, attempt.attempt.id, task.status))?;
+                    if let Err(error) = source
                         .sync_parent()
                         .await
                         .at("publication.sync_recovered_source_parent")
-                        .map_err(|error| error.logged(task.id, attempt.attempt.id, task.status))?;
+                    {
+                        return failed(error).await;
+                    }
                 }
                 Ok(true)
             }
