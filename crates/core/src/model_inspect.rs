@@ -117,7 +117,7 @@ fn tensor_element_count(dims: &[i64]) -> u64 {
     }
     dims.iter()
         .map(|&d| if d > 0 { d as u64 } else { 1 })
-        .product()
+        .fold(1, u64::saturating_mul)
 }
 
 /// Inspect an ONNX model file and extract metadata without loading it into
@@ -161,7 +161,7 @@ pub fn inspect_onnx_bytes(bytes: &[u8]) -> Result<ModelInspection> {
         .initializer
         .iter()
         .map(|t| tensor_element_count(&t.dims))
-        .sum();
+        .fold(0, u64::saturating_add);
 
     let op_count = graph.node.len();
 
@@ -299,6 +299,17 @@ mod tests {
         };
 
         model.encode_to_vec()
+    }
+
+    #[test]
+    fn huge_initializer_dims_saturate_instead_of_overflowing() {
+        let mut model = onnx_proto::ModelProto::decode(build_test_onnx_bytes().as_slice()).unwrap();
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializer[0].dims = vec![1 << 40, 1 << 40];
+        let second = graph.initializer[0].clone();
+        graph.initializer.push(second);
+        let info = inspect_onnx_bytes(&model.encode_to_vec()).expect("inspect should succeed");
+        assert_eq!(info.param_count, u64::MAX);
     }
 
     #[test]
