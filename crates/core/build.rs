@@ -22,6 +22,8 @@ fn build_frontend_assets_for_release() {
     println!("cargo:rerun-if-changed=../../web/vite.config.ts");
     println!("cargo:rerun-if-changed=../../web/vitest.config.ts");
     println!("cargo:rerun-if-changed=../../web/tsconfig.json");
+    println!("cargo:rerun-if-changed=../../web/tsconfig.app.json");
+    println!("cargo:rerun-if-changed=../../web/tsconfig.node.json");
 
     let web_dir = Path::new("../../web");
     if !web_dir.is_dir() {
