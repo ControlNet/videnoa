@@ -31,8 +31,8 @@ use crate::node::{ExecutionContext, Node, PortDefinition, StagedOutputHook};
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::streaming_executor::{FrameSink, SinkFinish};
 use crate::subprocess::{
-    describe_stderr, output_with_timeout, positional_path, wait_or_kill, StderrTail,
-    STDERR_TAIL_BYTES,
+    describe_stderr, output_with_timeout, positional_path, read_to_end_on_thread, wait_or_kill,
+    wait_unless, StderrTail, STDERR_TAIL_BYTES,
 };
 use crate::types::{Frame, PortData, PortType};
 
@@ -616,35 +616,58 @@ fn mux_with_mkvmerge(
     };
 
     info!(output = %output_path.display(), "mkvmerge: adding the source's other streams");
-    let result = match command
+    let mut child = match command
         .args(config.build_mkvmerge_args(&video_only, &merged))
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(result) => result,
+        Ok(child) => child,
         Err(error) => bail!(
             "failed to run mkvmerge: {error}; the encoded video {}",
+            keep_encoded_video(video_only)
+        ),
+    };
+    // Both pipes are drained while mkvmerge runs, so its progress output
+    // cannot fill a pipe and stall it.
+    let stdout = read_to_end_on_thread(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_to_end_on_thread(child.stderr.take().expect("stderr is piped"));
+    // A mux from slow storage can take minutes: a cancel stops it.
+    let waited = wait_unless(&mut child, cancelled);
+    let read = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader.join().ok().and_then(Result::ok).unwrap_or_default()
+    };
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let status = match waited {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            info!(output = %output_path.display(), "job cancelled; mkvmerge stopped");
+            return Ok(SinkFinish::Discarded);
+        }
+        Err(error) => bail!(
+            "failed to wait for mkvmerge: {error}; the encoded video {}",
             keep_encoded_video(video_only)
         ),
     };
     // mkvmerge reports warnings and errors on stdout.
     let report = format!(
         "{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
     let report = report.trim();
     let tail =
         &report[report.floor_char_boundary(report.len().saturating_sub(STDERR_TAIL_BYTES))..];
 
-    match result.status.code() {
+    match status.code() {
         Some(0) => {}
         Some(1) => {
             warn!(output = %output_path.display(), report = %tail, "mkvmerge finished with warnings")
         }
         _ => bail!(
             "mkvmerge exited with {}; the encoded video {}; output: {}",
-            result.status,
+            status,
             keep_encoded_video(video_only),
             if tail.is_empty() { "(none)" } else { tail }
         ),
@@ -2218,6 +2241,34 @@ mod tests {
         let plan = MuxPlan::for_config_with(&config, &mkvmerge).unwrap();
 
         assert!(matches!(plan, MuxPlan::Mkvmerge { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_stops_a_running_mkvmerge() {
+        // Given: an mkvmerge that would take 30 s, and a job cancelled
+        // shortly after the mux starts.
+        let dir = tempfile::tempdir().unwrap();
+        let mkvmerge = fake_ffmpeg(dir.path(), "mkvmerge-slow", "exec sleep 30");
+        let mut config = default_config();
+        config.output_path = dir.path().join("out.mkv");
+        let video_only = config.reserve_temp_beside_output("video", "mkv").unwrap();
+        let video_only_path = video_only.to_path_buf();
+        let started = std::time::Instant::now();
+        let cancelled = || started.elapsed() > Duration::from_millis(200);
+
+        // When: the mux runs.
+        let outcome = mux_with_mkvmerge(&mut mkvmerge(), &config, video_only, &cancelled).unwrap();
+
+        // Then: mkvmerge is stopped promptly and nothing is published.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the mux ran for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(!config.output_path.exists());
+        assert!(!video_only_path.exists(), "the discarded encode is removed");
     }
 
     #[test]

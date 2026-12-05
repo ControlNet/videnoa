@@ -179,6 +179,35 @@ pub(crate) fn wait_or_kill(
     }
 }
 
+/// Waits for `child` to exit, polling `stop`. When `stop` returns true
+/// first, the child is killed and reaped and `Ok(None)` is returned.
+pub(crate) fn wait_unless(
+    child: &mut Child,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Reads `pipe` to its end on a background thread.
+pub(crate) fn read_to_end_on_thread(
+    mut pipe: impl Read + Send + 'static,
+) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).map(|_| bytes)
+    })
+}
+
 /// Result of [`output_with_timeout`].
 pub(crate) struct TimedOutput {
     /// `None` when the deadline passed and the child was killed.
