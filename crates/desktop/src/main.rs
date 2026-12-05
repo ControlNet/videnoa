@@ -169,6 +169,11 @@ fn select_startup_window_size<R: tauri::Runtime>(app: &tauri::App<R>) -> (f64, f
     (window_width, window_height)
 }
 
+/// The URL of the local server, which listens on IPv4 loopback only.
+fn local_server_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
 fn detect_startup_locale() -> String {
     sys_locale::get_locale()
         .map(|locale| videnoa_core::config::normalize_supported_locale(&locale))
@@ -257,7 +262,7 @@ fn main() {
                 }
             });
 
-            let local_server_url = format!("http://localhost:{port}");
+            let local_server_url = local_server_url(port);
             info!(
                 mode = "desktop",
                 pid = std::process::id(),
@@ -305,4 +310,19 @@ fn stop_jobs(state: AppState) {
         // connection that only times out.
         let _ = tokio::time::timeout(IROH_SHUTDOWN_GRACE, state.shutdown_iroh()).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The WebView must reach the IPv4 listener it was given, not whatever
+    /// `localhost` resolves to first (possibly `::1`, which another local
+    /// user could bind).
+    #[test]
+    fn the_webview_opens_the_ipv4_loopback_listener() {
+        assert_eq!(local_server_url(4321), "http://127.0.0.1:4321");
+        let capability = include_str!("../capabilities/main-window-controls.json");
+        assert!(!capability.contains("localhost"), "{capability}");
+    }
 }
