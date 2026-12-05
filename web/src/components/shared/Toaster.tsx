@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { create } from 'zustand'
 import { CheckCircle2, XCircle, Info, X } from 'lucide-react'
 
@@ -48,20 +48,27 @@ const COLOR: Record<ToastType, string> = {
   info: 'border-blue-500/40 bg-blue-500/10 text-blue-400',
 }
 
-function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void }) {
+// `onDismiss` must be stable: a new one would restart this toast's timer
+// whenever another toast is added or removed.
+function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: string) => void }) {
   const [visible, setVisible] = useState(false)
   const [exiting, setExiting] = useState(false)
+  const exitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const dismiss = useCallback(() => {
     setExiting(true)
-    setTimeout(onDismiss, 200)
-  }, [onDismiss])
+    if (exitTimer.current === null) exitTimer.current = setTimeout(() => { onDismiss(item.id) }, 200)
+  }, [item.id, onDismiss])
 
   useEffect(() => {
     requestAnimationFrame(() => { setVisible(true) })
     const timer = setTimeout(dismiss, 4000)
     return () => { clearTimeout(timer) }
   }, [dismiss])
+
+  useEffect(() => () => {
+    if (exitTimer.current !== null) clearTimeout(exitTimer.current)
+  }, [])
 
   const Icon = ICON[item.type]
 
@@ -95,7 +102,7 @@ export function Toaster() {
   return (
     <div className="fixed bottom-4 right-4 z-[100] flex flex-col gap-2">
       {toasts.map((t) => (
-        <ToastCard key={t.id} item={t} onDismiss={() => { remove(t.id) }} />
+        <ToastCard key={t.id} item={t} onDismiss={remove} />
       ))}
     </div>
   )
