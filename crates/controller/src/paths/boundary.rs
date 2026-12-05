@@ -140,13 +140,15 @@ fn windows_spelling(path: &Path) -> String {
     }
 }
 
+/// Turns a verbatim Windows path from `canonicalize` (`\\?\D:\x`, `\\?\UNC\s\x`) back into
+/// its plain spelling. Other paths, and every path on other platforms, stay unchanged.
 #[cfg(not(windows))]
-fn normalize_resolved(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_resolved(path: PathBuf) -> PathBuf {
     path
 }
 
 #[cfg(windows)]
-fn normalize_resolved(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_resolved(path: PathBuf) -> PathBuf {
     use std::path::Prefix;
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {

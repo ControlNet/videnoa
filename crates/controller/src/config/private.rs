@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use super::ConfigError;
+use crate::paths::normalize_resolved;
 
 pub(super) fn prepare_data_root(workspace: &Path) -> Result<PathBuf, ConfigError> {
     prepare_root(&workspace.join("data"), "data_root")
@@ -41,14 +42,26 @@ pub(super) fn prepare_root(path: &Path, field: &'static str) -> Result<PathBuf, 
         }
     }
     make_private_directory(path)?;
+    require_canonical(path, field)?;
+    Ok(path.to_path_buf())
+}
+
+/// Rejects a path whose canonical form differs, such as one that passes through a
+/// symbolic link. Windows `canonicalize` returns verbatim `\\?\` paths, so both sides
+/// are compared in their plain spelling.
+fn require_canonical(path: &Path, field: &'static str) -> Result<(), ConfigError> {
     let canonical = fs::canonicalize(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if canonical != path {
-        return Err(redirected(field, path));
+    if normalize_resolved(canonical) != normalize_resolved(path.to_path_buf()) {
+        return Err(ConfigError::InvalidRoot {
+            field,
+            path: path.to_path_buf(),
+            reason: "path must be canonical: no symbolic links and no alternate spelling",
+        });
     }
-    Ok(canonical)
+    Ok(())
 }
 
 pub(super) fn prepare_config_file(path: &Path) -> Result<(), ConfigError> {
@@ -95,5 +108,24 @@ fn redirected(field: &'static str, path: &Path) -> ConfigError {
         field,
         path: path.to_path_buf(),
         reason: "symbolic links are not allowed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // A plain absolute root such as `D:\videnoa` must work even though Windows
+    // `canonicalize` spells it `\\?\D:\videnoa`.
+    #[cfg(windows)]
+    #[test]
+    fn plain_absolute_windows_root_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::TempDir::new()?;
+        // The runner's TEMP may use 8.3 short names; the canonical form spells them out.
+        let canonical = std::fs::canonicalize(directory.path())?;
+        let plain = crate::paths::normalize_resolved(canonical.clone()).join("data");
+        assert_ne!(plain, canonical.join("data"));
+
+        assert_eq!(super::prepare_root(&plain, "data_root")?, plain);
+        assert_eq!(super::prepare_root(&plain, "data_root")?, plain);
+        Ok(())
     }
 }

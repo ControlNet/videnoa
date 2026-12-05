@@ -8,6 +8,7 @@ use crate::config::PathConfig;
 mod batch;
 mod batch_pattern;
 mod boundary;
+pub(crate) use boundary::normalize_resolved;
 mod completion;
 pub(crate) use completion::PathSuggestions;
 mod input;
