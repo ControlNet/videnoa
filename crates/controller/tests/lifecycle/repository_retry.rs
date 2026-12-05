@@ -62,6 +62,8 @@ async fn downstream_retry_resumes_same_attempt_without_repeating_compute() -> Te
     assert_eq!(stored_task.attempt_count, 1);
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].attempt.id, attempt_id);
+    assert!(failed_attempt.attempt.completed_at.is_some());
+    assert_eq!(attempts[0].attempt.completed_at, None);
     Ok(())
 }
 
