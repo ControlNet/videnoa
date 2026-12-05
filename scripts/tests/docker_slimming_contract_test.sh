@@ -75,8 +75,10 @@ require_exact_line \
   "$WORKER_DOCKERFILE" \
   'ARG MEDIA_TOOLS_URL=https://github.com/ControlNet/videnoa/releases/download/misc/bin_linux64.zip' \
   'Worker runtime must download the Linux release media tools bundle'
-grep -Eq '^ARG MEDIA_TOOLS_SHA256=[0-9a-f]{64}$' "$WORKER_DOCKERFILE" \
-  || fail 'Worker runtime must pin the media tools bundle SHA256'
+require_exact_line \
+  "$WORKER_DOCKERFILE" \
+  "ARG MEDIA_TOOLS_SHA256=$(awk '$2 == "bin_linux64.zip" { print $1 }' "$REPO_ROOT/scripts/misc_assets.sha256")" \
+  'Worker runtime must pin the media tools bundle SHA256 listed in scripts/misc_assets.sha256'
 grep -Fq 'sha256sum --quiet -c SHA256SUMS' "$WORKER_DOCKERFILE" \
   || fail 'Worker runtime must verify the media tools bundle SHA256SUMS'
 require_exact_line \
