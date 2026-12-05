@@ -386,8 +386,9 @@ fn parse_http_url(raw: &str) -> Result<Url> {
 }
 
 fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
-    let parsed: serde_json::Value = serde_json::from_str(raw)
-        .with_context(|| sanitized_context(format!("headers_json is not valid JSON: {raw}")))?;
+    // The raw text is left out: it holds header values such as cookies.
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).context("headers_json is not valid JSON")?;
 
     let object = parsed
         .as_object()
@@ -500,13 +501,16 @@ fn sleep_unless_cancelled(delay: Duration, ctx: &ExecutionContext) -> Result<()>
 }
 
 fn redacted_url_for_display(url: &Url) -> String {
-    if url.query().is_none() {
-        return url.to_string();
+    let mut shown = url.clone();
+    // Clearing userinfo only fails for URLs that cannot carry it.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    if shown.query().is_none() {
+        return shown.to_string();
     }
 
-    let mut no_query = url.clone();
-    no_query.set_query(None);
-    format!("{}?<redacted>", no_query)
+    shown.set_query(None);
+    format!("{}?<redacted>", shown)
 }
 
 fn sanitized_context(text: impl AsRef<str>) -> String {
@@ -1250,5 +1254,56 @@ mod tests {
         );
         assert_eq!(expect_int(&outputs, "status_code"), 302);
         assert!(!expect_bool(&outputs, "ok"));
+    }
+
+    #[test]
+    fn test_http_request_invalid_headers_json_hides_url_credentials_and_raw_headers() {
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str("https://user:pa55@127.0.0.1:1/x".to_string()),
+            ),
+            (
+                "headers_json".to_string(),
+                PortData::Str(r#"{"Cookie":"sid=s3cr3t""#.to_string()),
+            ),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("invalid headers_json should fail");
+        let msg = format!("{err:#}");
+
+        assert!(
+            msg.contains("HttpRequest invalid headers_json for"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("user") && !msg.contains("pa55"),
+            "error must not leak URL credentials: {msg}"
+        );
+        assert!(
+            !msg.contains("s3cr3t"),
+            "error must not leak raw headers: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_http_request_unsupported_scheme_hides_url_credentials() {
+        let inputs = HashMap::from([(
+            "url".to_string(),
+            PortData::Str("ftp://user:pa55@127.0.0.1/x".to_string()),
+        )]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("ftp is not supported");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unsupported HttpRequest URL scheme"), "{msg}");
+        assert!(
+            !msg.contains("user") && !msg.contains("pa55"),
+            "error must not leak URL credentials: {msg}"
+        );
     }
 }
