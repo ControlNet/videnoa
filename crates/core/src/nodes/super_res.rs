@@ -707,9 +707,17 @@ impl Node for SuperResNode {
 
         let session = build_session(&config)?;
 
-        let input_name = session.inputs()[0].name().to_string();
-        let output_name = session.outputs()[0].name().to_string();
-        let is_fp16 = match session.inputs()[0].dtype() {
+        let input = session
+            .inputs()
+            .first()
+            .context("super-resolution model has no inputs")?;
+        let output = session
+            .outputs()
+            .first()
+            .context("super-resolution model has no outputs")?;
+        let input_name = input.name().to_string();
+        let output_name = output.name().to_string();
+        let is_fp16 = match input.dtype() {
             ort::value::ValueType::Tensor { ty, .. } => *ty == TensorElementType::Float16,
             _ => false,
         };
