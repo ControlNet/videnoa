@@ -18,7 +18,7 @@ describe("task query state", () => {
         source: "api",
         failureStage: "publication",
         workflow: "anime",
-        worker: "node-1",
+        worker: "550e8400-e29b-41d4-a716-446655440001",
         sort: "created_at",
         order: "asc",
         limit: 100,
@@ -38,7 +38,7 @@ describe("task query state", () => {
       source: "api",
       failureStage: "publication",
       workflow: "anime",
-      worker: "node-1",
+      worker: "550e8400-e29b-41d4-a716-446655440001",
       search: "",
       sort: "created_at",
       order: "asc",
@@ -100,7 +100,7 @@ describe("task query state", () => {
   it("parses supported filters and clamps invalid paging values", () => {
     // Given: a URL containing valid filters and invalid paging values.
     const parameters = new URLSearchParams(
-      "status=processing&source=api&failure_stage=publication&workflow=anime&worker=node-1&search=episode&sort=created_at&order=asc&limit=999&offset=-4&columns=priority,input_path,output_path,failure_stage,remote_job_id",
+      "status=processing&source=api&failure_stage=publication&workflow=anime&worker=550e8400-e29b-41d4-a716-446655440001&search=episode&sort=created_at&order=asc&limit=999&offset=-4&columns=priority,input_path,output_path,failure_stage,remote_job_id",
     )
 
     // When: the route parses the query boundary.
@@ -112,7 +112,7 @@ describe("task query state", () => {
       source: "api",
       failureStage: "publication",
       workflow: "anime",
-      worker: "node-1",
+      worker: "550e8400-e29b-41d4-a716-446655440001",
       search: "episode",
       sort: "created_at",
       order: "asc",
@@ -120,6 +120,19 @@ describe("task query state", () => {
       offset: 0,
       columns: ["priority", "input_path", "output_path", "failure_stage", "remote_job_id"],
     })
+  })
+
+  it("drops a worker filter that is not a worker ID", () => {
+    // Given: a hand-typed link and a stored view, both naming a worker by something other than its ID.
+    const storage = { getItem: vi.fn(() => JSON.stringify({ worker: "abc" })) }
+
+    // When: either is read.
+    const fromLink = parseTaskQuery(new URLSearchParams("worker=abc"))
+    const fromStorage = loadTaskQuery(storage)
+
+    // Then: the filter is cleared instead of failing every task request with 400.
+    expect(fromLink.worker).toBe("")
+    expect(fromStorage.worker).toBe("")
   })
 
   it("forwards Source and Failure Stage filters to the bounded task endpoint", () => {
