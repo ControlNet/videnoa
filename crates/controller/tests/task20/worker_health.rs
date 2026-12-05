@@ -371,3 +371,53 @@ async fn disabled_worker_outage_does_not_freeze_its_tasks() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_probe_does_not_hold_the_shutdown_drain() -> TestResult {
+    // Given: a health service, polled the way the Controller binary polls it,
+    // whose probe of an online worker is held at the health response.
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let registered = fixture.register_worker(&worker, "drain-probe").await?;
+    fixture.crash().await?;
+    sqlx::query("UPDATE workers SET next_health_check_at_ms = NULL WHERE id = ?")
+        .bind(registered.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    let health = worker
+        .pause(crate::mock_videnoa::checkpoints::Checkpoint::BeforeHealthResponse)
+        .await;
+    let scheduler = videnoa_controller::scheduler::Scheduler::load(fixture.store.clone())?;
+    let shutdown = videnoa_controller::recovery::ShutdownCoordinator::new();
+    let service = videnoa_controller::workers::WorkerHealthService::new(
+        fixture.store.clone(),
+        scheduler.runtime_settings().clone(),
+        videnoa_controller::remote::PayloadLimits::new(1024 * 1024, 4096)?,
+        shutdown.clone(),
+        &videnoa_controller::operations::EventHub::new(),
+    );
+    let run = service.run();
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => {
+            return Err(std::io::Error::other(format!("health service stopped: {result:?}")).into());
+        }
+        reached = worker.await_checkpoint(&health) => reached?,
+    }
+
+    // When: the probe finishes, and shutdown drains without polling the service again.
+    worker.release(health).await?;
+    let drained = shutdown
+        .shutdown(&scheduler, chrono::Utc::now(), Duration::from_secs(3))
+        .await;
+
+    // Then: the finished probe released its stage, so the drain completes.
+    assert!(
+        matches!(
+            drained,
+            Ok(videnoa_controller::recovery::DrainOutcome::Drained)
+        ),
+        "{drained:?}"
+    );
+    Ok(())
+}

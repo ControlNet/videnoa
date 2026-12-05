@@ -152,14 +152,19 @@ impl WorkerHealthService {
         );
         let was_online = match &outcome {
             ProbeOutcome::Healthy { worker, .. } | ProbeOutcome::Failed { worker, .. } => {
-                worker.record.online
+                worker.online
             }
         };
-        let (update, stage, catalog) = match outcome {
+        // The probe's own stage ended with it; once shutdown has begun, its
+        // result is dropped rather than written.
+        let Some(stage) = self.shutdown.begin_stage() else {
+            return Ok(());
+        };
+        let (update, catalog) = match outcome {
             ProbeOutcome::Healthy { worker, catalog } => (
                 WorkerHealthUpdate {
-                    id: worker.record.id,
-                    expected_version: worker.record.version,
+                    id: worker.id,
+                    expected_version: worker.version,
                     online: true,
                     capabilities: WorkerCapabilities {
                         workflows: catalog.eligible_workflows(),
@@ -172,19 +177,18 @@ impl WorkerHealthService {
                     last_error: None,
                     updated_at: now,
                 },
-                worker.stage,
                 Some(catalog),
             ),
             ProbeOutcome::Failed { worker, failure } => {
-                cache.invalidate(&worker.record.api_url, failure.invalidation());
-                let (retry_count, delay) = retry(&worker.record, &self.runtime_settings);
+                cache.invalidate(&worker.api_url, failure.invalidation());
+                let (retry_count, delay) = retry(&worker, &self.runtime_settings);
                 (
                     WorkerHealthUpdate {
-                        id: worker.record.id,
-                        expected_version: worker.record.version,
+                        id: worker.id,
+                        expected_version: worker.version,
                         online: false,
-                        capabilities: worker.record.capabilities,
-                        last_seen_at: worker.record.last_seen_at,
+                        capabilities: worker.capabilities,
+                        last_seen_at: worker.last_seen_at,
                         health_retry_count: retry_count,
                         // Rejected credentials have no retry deadline: the
                         // worker's tasks wait until a probe succeeds, rather
@@ -199,7 +203,6 @@ impl WorkerHealthService {
                         last_error: Some(failure.message().into_owned()),
                         updated_at: now,
                     },
-                    worker.stage,
                     None,
                 )
             }
