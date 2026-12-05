@@ -159,9 +159,10 @@ def load_svg_image(source_path: Path) -> Image.Image:
         rendered_png = Path(temp_dir) / "source-rendered.png"
         cmd = [
             convert_bin,
-            str(source_path),
+            # The background applies only to images read after it.
             "-background",
             "none",
+            str(source_path),
             "-resize",
             "1024x1024",
             f"PNG32:{rendered_png}",
