@@ -106,12 +106,12 @@ export function useTasksData(apiClient: ApiClient, query: TaskQuery): TasksData 
         if (latestUpdate.generation > requestStartGeneration) {
           const { values, complete } = deltasSince(latestUpdate.recent, requestStartGeneration)
           appliedUpdateGeneration.current = latestUpdate.generation
-          if (!complete) {
-            setRetryGeneration((generation) => generation + 1)
-            return
-          }
-          const reconciled = reconcileTaskDeltas(nextPage, values, queryRef.current)
-          if (reconciled.kind === "refetch") {
+          const reconciled = complete ? reconcileTaskDeltas(nextPage, values, queryRef.current) : null
+          if (reconciled === null || reconciled.kind === "refetch") {
+            // Show this answer while the trailing read runs: under a sort that
+            // never merges in place, discarding it left the page empty for as
+            // long as progress kept arriving.
+            setLoadedPage({ path: pagePath, page: nextPage })
             setRetryGeneration((generation) => generation + 1)
             return
           }

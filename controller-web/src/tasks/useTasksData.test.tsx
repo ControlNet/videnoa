@@ -77,6 +77,32 @@ describe("task data requests", () => {
     // Then: the previous query's rows cannot render under the new URL.
     expect(result.current.page).toBeNull()
   })
+
+  it("shows a page that needs a refetch for deltas that arrived while it loaded", async () => {
+    // Given: a duration-sorted list whose first GET is still in flight.
+    const pageRequests: ((body: unknown) => void)[] = []
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = new URL(new Request(input, init).url)
+      if (url.pathname === "/api/status-counts") return Response.json(emptyCounts)
+      return new Promise<Response>((resolve) => {
+        pageRequests.push((body) => resolve(Response.json(body)))
+      })
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const { result } = renderHook(() => useTasksData(apiClient, parseTaskQuery(new URLSearchParams("sort=duration"))))
+    await waitFor(() => expect(pageRequests).toHaveLength(1))
+
+    // When: progress for a listed task lands before the GET answers.
+    act(() => appTaskUpdateStore.publish({ ...initialTask, version: 2, allowed_actions: [] }))
+    await act(async () => {
+      pageRequests[0]?.({ items: [initialTask], total: 1, limit: 50, offset: 0 })
+      await Promise.resolve()
+    })
+
+    // Then: the rows show at once and one trailing GET picks up the newer version.
+    await waitFor(() => expect(pageRequests).toHaveLength(2))
+    expect(result.current.page?.items[0]?.id).toBe(initialTask.id)
+  })
 })
 
 // Synthetic events model a transition that is outside the active page filter.
