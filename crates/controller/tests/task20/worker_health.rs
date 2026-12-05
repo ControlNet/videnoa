@@ -320,3 +320,54 @@ async fn forbidden_blocks_but_rate_limit_and_capability_failures_retry() -> Test
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabled_worker_outage_does_not_freeze_its_tasks() -> TestResult {
+    // Given: a disabled worker, drained of new work, with one processing task.
+    let mut worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let registered = fixture.register_worker(&worker, "draining").await?;
+    let task = fixture.create_task("draining", b"input-video").await?;
+    wait_for_task(&fixture, &task, |status| status == TaskStatus::Processing).await?;
+    fixture.crash().await?;
+    sqlx::query("UPDATE workers SET enabled = 0, version = version + 1 WHERE id = ?")
+        .bind(registered.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    let reconciler = fixture.reconciler()?;
+
+    // When: the worker stays down for more passes than the health retry bound.
+    worker
+        .set_offline(crate::mock_videnoa::faults::OfflineMode::ServiceUnavailable)
+        .await?;
+    let now = chrono::Utc::now();
+    for _ in 0..8 {
+        reconciler.reconcile_task_id(task.id, now).await?;
+    }
+
+    // Then: the outage backs off to a finite deadline instead of an endless defer.
+    let exhausted = fixture.store.worker(registered.id).await?.expect("worker");
+    assert!(!exhausted.online);
+    assert!(exhausted.health_retry_count > 0);
+    let deadline = exhausted
+        .next_health_check_at
+        .expect("a disabled worker keeps a retry deadline");
+    assert!(deadline > now);
+
+    // When: the worker answers again after that deadline.
+    worker.resume().await?;
+    reconciler.reconcile_task_id(task.id, deadline).await?;
+
+    // Then: its health is reset, so the orchestrator keeps advancing its task.
+    let recovered = fixture.store.worker(registered.id).await?.expect("worker");
+    assert!(recovered.online);
+    assert_eq!(recovered.health_retry_count, 0);
+    assert_eq!(recovered.last_error, None);
+    crate::support::complete_mock_job(&worker, &task, b"enhanced-video").await?;
+    let report = reconciler.reconcile_task_id(task.id, deadline).await?;
+    assert_eq!(
+        report.command_kind(task.id),
+        Some(videnoa_controller::recovery::RecoveryCommandKind::Download)
+    );
+    Ok(())
+}

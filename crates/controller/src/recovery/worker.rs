@@ -7,6 +7,8 @@ use crate::workers::{WorkerRegistry, WorkerRegistryError, AUTHENTICATION_FAILED}
 
 use super::{Reconciler, RecoveryError, RecoveryReport, StagePermit};
 
+const HEALTH_RETRY_EXHAUSTED: &str = "worker health recovery retry bound exhausted";
+
 impl Reconciler {
     /// Defers a task after its worker failed a request with a reply that is
     /// no evidence about the task's job. Transient faults keep the per-task
@@ -76,9 +78,31 @@ impl Reconciler {
         report: &mut RecoveryReport,
     ) -> Result<(), RecoveryError> {
         let (health_initial, health_maximum, health_max_attempts) = self.config.health_retry();
+        let after = |delay: std::time::Duration| {
+            now.checked_add_signed(
+                chrono::Duration::from_std(delay).map_err(|_| RecoveryError::HealthDelayRange)?,
+            )
+            .ok_or(RecoveryError::HealthDelayRange)
+        };
         if worker.health_retry_count >= health_max_attempts {
-            report.defer(task_id);
-            return Ok(());
+            // The health service probes an enabled worker that has no
+            // deadline. Anything else keeps a deadline, so its tasks are
+            // neither retried every second nor deferred forever.
+            if worker
+                .next_health_check_at
+                .map_or(worker.enabled, |deadline| deadline > now)
+            {
+                report.defer(task_id);
+                return Ok(());
+            }
+            let update = offline(
+                worker,
+                worker.health_retry_count,
+                Some(after(health_maximum)?),
+                HEALTH_RETRY_EXHAUSTED,
+                now,
+            );
+            return self.refresh_worker(update, task_id, stage, report).await;
         }
         let retry_count = worker.health_retry_count + 1;
         let exhausted = retry_count >= health_max_attempts;
@@ -87,24 +111,60 @@ impl Reconciler {
         let delay = health_initial
             .saturating_mul(multiplier)
             .min(health_maximum);
-        let next_health_check_at = if exhausted {
-            None
-        } else {
-            Some(
-                now.checked_add_signed(
-                    chrono::Duration::from_std(delay)
-                        .map_err(|_| RecoveryError::HealthDelayRange)?,
-                )
-                .ok_or(RecoveryError::HealthDelayRange)?,
-            )
+        // The health service never probes a disabled worker, so only the
+        // deadline brings its tasks back to a health check.
+        let next_health_check_at = match (exhausted, worker.enabled) {
+            (false, _) => Some(after(delay)?),
+            (true, true) => None,
+            (true, false) => Some(after(health_maximum)?),
         };
         let last_error = if exhausted {
-            "worker health recovery retry bound exhausted"
+            HEALTH_RETRY_EXHAUSTED
         } else {
             "worker health check failed during recovery"
         };
         let update = offline(worker, retry_count, next_health_check_at, last_error, now);
         self.refresh_worker(update, task_id, stage, report).await
+    }
+
+    /// Clears the outage of a disabled worker that answered a task's health
+    /// check. The health service never probes a disabled worker, so without
+    /// this its failures would keep counting while it drains. Rejected
+    /// credentials stay blocked: the public health route proves nothing
+    /// about them.
+    pub(super) async fn recover_disabled_worker(
+        &self,
+        worker: WorkerRecord,
+        now: DateTime<Utc>,
+        stage: &StagePermit,
+    ) -> Result<WorkerRecord, RecoveryError> {
+        if worker.enabled
+            || (worker.online && worker.health_retry_count == 0)
+            || worker.last_error.as_deref() == Some(AUTHENTICATION_FAILED)
+        {
+            return Ok(worker);
+        }
+        let update = WorkerHealthUpdate {
+            id: worker.id,
+            expected_version: worker.version,
+            online: true,
+            capabilities: worker.capabilities.clone(),
+            last_seen_at: Some(now),
+            health_retry_count: 0,
+            next_health_check_at: None,
+            last_error: None,
+            updated_at: now,
+        };
+        let _write = stage.begin_write();
+        match WorkerRegistry::new(self.store.clone())
+            .refresh_health(update)
+            .await
+        {
+            Ok(record) => Ok(record),
+            // A concurrent edit wins; the next pass sees it.
+            Err(WorkerRegistryError::Conflict) => Ok(worker),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn refresh_worker(

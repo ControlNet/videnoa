@@ -180,7 +180,7 @@ impl Reconciler {
             }
         };
         let worker = AssignedWorker {
-            record: worker,
+            record: self.recover_disabled_worker(worker, now, stage).await?,
             client,
             protocol,
         };
