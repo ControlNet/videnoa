@@ -48,6 +48,7 @@ use crate::graph::PipelineGraph;
 use crate::jellyfin::{ItemQuery, JellyfinClient};
 use crate::model_inspect::{self, ModelInspection};
 use crate::model_registry::{ModelEntry, ModelRegistry};
+use crate::node::WorkflowCancelled;
 use crate::nodes::compile_context::{validate_video_workflow, VideoCompileContext};
 use crate::nodes::encoder_availability::validate_workflow_encoders;
 use crate::registry::{register_all_nodes, NodeRegistry};
@@ -4112,14 +4113,14 @@ async fn run_job(state: AppState, job_id: String) {
         };
 
         if cancel_token.is_cancelled() {
-            finish_job(&state, &job_id, Ok(()));
+            finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
             return;
         }
 
         tokio::select! {
             biased;
             _ = cancel_token.cancelled() => {
-                finish_job(&state, &job_id, Ok(()));
+                finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
                 return;
             }
             permit = state.inner.gpu_semaphore.clone().acquire_owned(), if needs_gpu => {
@@ -4147,7 +4148,7 @@ async fn run_job(state: AppState, job_id: String) {
 
     let Some(snapshot) = running_snapshot else {
         drop(permit);
-        finish_job(&state, &job_id, Ok(()));
+        finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
         return;
     };
 
@@ -4319,7 +4320,10 @@ fn finish_job(state: &AppState, job_id: &str, result: Result<()>) {
             return;
         };
         let completed_at = Utc::now();
-        let (status, error, cancel_request) = if job.cancel_token.is_cancelled() {
+        // A cancel that arrives after the pipeline already succeeded came too
+        // late to stop it: the output exists, so the job completed.
+        let (status, error, cancel_request) = if job.cancel_token.is_cancelled() && result.is_err()
+        {
             let request = job.cancel_request.unwrap_or(CancelRequest {
                 requested_at: completed_at,
                 reason: CancelReason::User,
@@ -5321,6 +5325,34 @@ mod tests {
             .persist_job_snapshot(&job)
             .expect("persist source job snapshot");
         state.inner.jobs.insert(job.id.clone(), job);
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_after_the_job_succeeded_reports_completed() {
+        let state = test_state();
+        let job = build_test_job("late-cancel".to_owned(), JobStatus::Running, None);
+        job.cancel_token.cancel();
+        insert_test_job(&state, job);
+
+        finish_job(&state, "late-cancel", Ok(()));
+
+        let job = state.inner.jobs.get("late-cancel").expect("job is kept");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.error.is_none(), "{:?}", job.error);
+        assert!(job.cancel_request.is_none());
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_ran_reports_cancelled() {
+        let state = test_state();
+        let job = build_test_job("early-cancel".to_owned(), JobStatus::Queued, None);
+        job.cancel_token.cancel();
+        insert_test_job(&state, job);
+
+        finish_job(&state, "early-cancel", Err(WorkflowCancelled.into()));
+
+        let job = state.inner.jobs.get("early-cancel").expect("job is kept");
+        assert_eq!(job.status, JobStatus::Cancelled);
     }
 
     struct TestNode {
