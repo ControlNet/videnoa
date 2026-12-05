@@ -135,6 +135,24 @@ describe("same-origin API client", () => {
     await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toEqual(expect.objectContaining({ code: "network_failure" }))
   })
 
+  it("classifies a stalled request that hits the client timeout as a network failure", async () => {
+    // Given: a connection that never answers.
+    vi.useFakeTimers()
+    try {
+      const client = createApiClient({ fetcher: vi.fn<typeof fetch>().mockReturnValue(new Promise<Response>(() => {})), onUnauthorized: vi.fn() })
+
+      // When: the client timeout elapses.
+      const pending = client.request("api/tasks", { method: "POST", json: {}, schema: sessionSchema })
+      const outcome = expect(pending).rejects.toEqual(expect.objectContaining({ code: "network_failure" }))
+      await vi.advanceTimersByTimeAsync(15_001)
+
+      // Then: callers get the same typed classification as any other lost request.
+      await outcome
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each(["required", "invalid_value", "unknown_value", "out_of_range", "conflict"] as const)("accepts the Rust %s field error code", (code) => {
     // Given: one exact Rust field error variant.
     const response = { error: { code: "invalid_request", message: "request validation failed", retryable: false, field_errors: [{ field: "output_path", code, message: "invalid" }] } }

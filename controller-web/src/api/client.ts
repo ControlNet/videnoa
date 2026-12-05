@@ -1,4 +1,4 @@
-import ky from "ky"
+import ky, { TimeoutError } from "ky"
 import type { ZodType } from "zod"
 
 import { apiErrorSchema, type FieldErrorCode, type ServerApiErrorCode } from "./schemas"
@@ -79,7 +79,7 @@ export function createApiClient(options: ClientOptions): ApiClient {
         ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
       })
     } catch (error) {
-      if (error instanceof TypeError || error instanceof DOMException) {
+      if (error instanceof TypeError || error instanceof DOMException || error instanceof TimeoutError) {
         throw new ApiClientError("network_failure", null)
       }
       throw error

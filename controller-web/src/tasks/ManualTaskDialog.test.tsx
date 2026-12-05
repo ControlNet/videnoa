@@ -84,4 +84,46 @@ describe("ManualTaskDialog", () => {
     expect(postRequests).toHaveLength(1)
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it("marks creation uncertain and replays the same key when the request times out", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const postRequests: Request[] = []
+      const fetcher: typeof fetch = (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "POST") {
+          postRequests.push(request)
+          return new Promise<Response>(() => {})
+        }
+        return Promise.resolve(Response.json({ items: [] }))
+      }
+      const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+
+      render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={vi.fn()} />)
+      fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+      fireEvent.change(screen.getByLabelText("Output Path"), { target: { value: "/media/out.mp4" } })
+      fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+      const form = screen.getByRole("button", { name: "Create Task" }).closest("form")
+      if (form === null) throw new Error("expected task dialog form")
+
+      // The first POST stalls until the client timeout fires.
+      act(() => {
+        fireEvent.submit(form)
+      })
+      await waitFor(() => expect(postRequests).toHaveLength(1))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_001)
+      })
+
+      await waitFor(() => expect(screen.getByText(/creation is uncertain/)).toBeTruthy())
+
+      act(() => {
+        fireEvent.submit(form)
+      })
+      await waitFor(() => expect(postRequests).toHaveLength(2))
+      expect(postRequests[1]?.headers.get("Idempotency-Key")).toBe(postRequests[0]?.headers.get("Idempotency-Key"))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
