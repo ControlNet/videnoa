@@ -238,6 +238,9 @@ function New-MediaToolsBundle {
     $roundTrip = Join-Path $work 'roundtrip'
     Expand-Archive -LiteralPath $zip -DestinationPath $roundTrip
     Test-MediaTools (Join-Path $roundTrip 'bin')
+
+    # A failed build keeps its temporary work directory for inspection.
+    if (-not $WorkDir) { Remove-Item -LiteralPath $work -Recurse -Force }
 }
 
 if ($Build -eq $Verify) { Fail 'pass exactly one of -Build or -Verify' }

@@ -214,7 +214,10 @@ extract_zip_into_dir() {
   local temp_extract
   temp_extract="$(mktemp -d -t videnoa-unzip-XXXXXX)"
 
-  unzip -q "$zip_file" -d "$temp_extract"
+  unzip -q "$zip_file" -d "$temp_extract" || {
+    rm -rf "$temp_extract"
+    die "failed to extract archive: $zip_file"
+  }
   mkdir -p "$dest_dir"
 
   if [[ -d "$temp_extract/$expected_root" ]]; then
