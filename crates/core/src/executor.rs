@@ -22,7 +22,10 @@ impl FrameSink for Box<dyn FrameSink> {
         (**self).finish()
     }
 
-    fn finish_unless_cancelled(&mut self, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
+    fn finish_unless_cancelled(
+        &mut self,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::streaming_executor::SinkFinish> {
         (**self).finish_unless_cancelled(cancelled)
     }
 
@@ -1320,11 +1323,12 @@ mod tests {
         fn finish_unless_cancelled(
             &mut self,
             cancelled: &std::sync::atomic::AtomicBool,
-        ) -> Result<()> {
+        ) -> Result<crate::streaming_executor::SinkFinish> {
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(());
+                return Ok(crate::streaming_executor::SinkFinish::Discarded);
             }
-            self.finish()
+            self.finish()?;
+            Ok(crate::streaming_executor::SinkFinish::Published)
         }
     }
 

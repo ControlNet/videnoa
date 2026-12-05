@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 use crate::frame_pool::FramePool;
 use crate::node::{ExecutionContext, Node, PortDefinition, StagedOutputHook};
 use crate::nodes::resize::ResizeAlgorithm;
-use crate::streaming_executor::FrameSink;
+use crate::streaming_executor::{FrameSink, SinkFinish};
 use crate::subprocess::{
     describe_stderr, output_with_timeout, positional_path, wait_or_kill, StderrTail,
     STDERR_TAIL_BYTES,
@@ -602,7 +602,7 @@ fn mux_with_mkvmerge(
     config: &EncoderConfig,
     video_only: TempPath,
     cancelled: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<SinkFinish> {
     let output_path = &config.output_path;
     let extension = output_path
         .extension()
@@ -652,7 +652,7 @@ fn mux_with_mkvmerge(
 
     if cancelled() {
         info!(output = %output_path.display(), "job cancelled; discarding the muxed output");
-        return Ok(());
+        return Ok(SinkFinish::Discarded);
     }
     if let Err(error) = merged.persist(output_path) {
         bail!(
@@ -664,7 +664,7 @@ fn mux_with_mkvmerge(
     if let Err(error) = video_only.close() {
         warn!(%error, "failed to remove the video-only file");
     }
-    Ok(())
+    Ok(SinkFinish::Published)
 }
 
 /// Keeps the encoded video after a failed mux or publish and says where it
@@ -799,12 +799,13 @@ impl VideoEncoder {
 
     pub fn finish(&mut self) -> Result<()> {
         self.finish_unless_cancelled(&AtomicBool::new(false))
+            .map(|_| ())
     }
 
     /// Finishes the encode and publishes the output, unless `cancelled` is
     /// set by the time it would be published: then the encode is discarded
     /// and the output path is left as it was.
-    pub fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    pub fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
         drop(self.stdin.take());
 
         let status = self.child.wait().context("failed to wait for ffmpeg")?;
@@ -827,7 +828,7 @@ impl VideoEncoder {
                 add_mkv_statistics_tags(&staged);
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; discarding the encode");
-                    return Ok(());
+                    return Ok(SinkFinish::Discarded);
                 }
                 if let Err(error) = staged.persist(output_path) {
                     bail!(
@@ -845,14 +846,14 @@ impl VideoEncoder {
             } => {
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; skipping the mux");
-                    return Ok(());
+                    return Ok(SinkFinish::Discarded);
                 }
-                mux_with_mkvmerge(&mut command, &self.config, video_only, &is_cancelled)?
+                return mux_with_mkvmerge(&mut command, &self.config, video_only, &is_cancelled);
             }
             MuxPlan::Done => {}
         }
 
-        Ok(())
+        Ok(SinkFinish::Published)
     }
 }
 
@@ -944,7 +945,7 @@ impl FrameSink for VideoEncoder {
         VideoEncoder::finish(self)
     }
 
-    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
         VideoEncoder::finish_unless_cancelled(self, cancelled)
     }
 
