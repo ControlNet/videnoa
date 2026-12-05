@@ -107,7 +107,7 @@ impl VidenoaClient {
         }
     }
 
-    async fn bounded_body(&self, mut response: Response) -> Result<Vec<u8>, VidenoaClientError> {
+    pub(super) async fn bounded_body(&self, mut response: Response) -> Result<Vec<u8>, VidenoaClientError> {
         if response
             .content_length()
             .is_some_and(|length| length > self.limits.json_bytes as u64)

@@ -46,7 +46,16 @@ impl VidenoaClient {
                 return Err(VidenoaClientError::MalformedPayload);
             }
         };
-        let receipt: RunReceipt = self.json(response).await?;
+        // The Worker accepted the request, so a body that breaks off leaves
+        // acceptance unknown: report it like a dropped connection, so the
+        // caller replays the same key instead of failing the task. A body
+        // that arrives whole but does not decode stays malformed.
+        let body = self.bounded_body(response).await.map_err(|error| match error {
+            VidenoaClientError::MalformedPayload => VidenoaClientError::Network,
+            error => error,
+        })?;
+        let receipt: RunReceipt =
+            serde_json::from_slice(&body).map_err(|_| VidenoaClientError::MalformedPayload)?;
         Ok(RunSubmission { outcome, receipt })
     }
 

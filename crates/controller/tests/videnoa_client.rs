@@ -1346,3 +1346,56 @@ impl MonotonicClock for ManualClock {
         Duration::from_millis(self.millis.load(Ordering::SeqCst))
     }
 }
+
+#[tokio::test]
+async fn run_body_cut_after_acceptance_is_a_network_failure() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Given: a Worker that accepts the submission, then drops the connection mid-body.
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let worker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n\
+                  content-length: 200\r\n\r\n{\"id\":\"0000",
+            )
+            .await?;
+        socket.flush().await?;
+        std::io::Result::Ok(())
+    });
+    let client = VidenoaClient::new(
+        WorkerApiUrl::parse(&format!("http://{address}/"))?,
+        RemoteTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )?,
+        PayloadLimits::new(JSON_LIMIT, CHUNK_BYTES)?,
+    )?;
+
+    // When: the Controller submits.
+    let error = client
+        .run(
+            &WorkflowName::new("eligible-workflow.json"),
+            SubmissionKey::random(),
+            &BTreeMap::new(),
+        )
+        .await
+        .expect_err("a cut body must fail");
+    worker.await??;
+
+    // Then: acceptance is unknown, so the failure is worker-level and replayable.
+    assert_eq!(error, VidenoaClientError::Network);
+    Ok(())
+}
