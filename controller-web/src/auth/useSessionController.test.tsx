@@ -48,3 +48,37 @@ describe("setup race recovery", () => {
     expect(result.current.state).toEqual({ kind: "unauthenticated", notice: setupRaceNotice })
   })
 })
+
+describe("unexpected failures", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("ends startup with a bootstrap error instead of checking forever", async () => {
+    // Given: the request layer fails with an error the API client does not classify.
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(() => Promise.reject(new Error("synthetic failure"))))
+
+    // When: the controller checks the bootstrap state.
+    const { result } = renderHook(() => useSessionController())
+
+    // Then: the operator gets an error screen rather than an endless check.
+    await waitFor(() => expect(result.current.state.kind).toBe("bootstrap_error"))
+  })
+
+  it("reports a failed sign-in instead of rejecting", async () => {
+    // Given: setup is done and the session check answers, but sign-in fails unexpectedly.
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>((input, init) => {
+      const request = new Request(input, init)
+      const path = new URL(request.url).pathname
+      if (path === "/api/auth/setup") return Promise.resolve(response({ initialized: true }))
+      if (path === "/api/auth/session") return Promise.resolve(response({ error: "unauthorized" }, 401))
+      return Promise.reject(new Error("synthetic failure"))
+    }))
+    const { result } = renderHook(() => useSessionController())
+    await waitFor(() => expect(result.current.state.kind).toBe("unauthenticated"))
+
+    // When: the operator signs in.
+    const loginResult = await act(() => result.current.login("synthetic-passphrase"))
+
+    // Then: the page gets a result it can show, so its submit button is released.
+    expect(loginResult).toMatchObject({ ok: false, kind: "recovery" })
+  })
+})
