@@ -403,6 +403,9 @@ async fn server_change_without_listener_capability_is_rejected_before_commit() -
     Ok(())
 }
 
+// Windows lets a wildcard bind share a port with a held specific address, so
+// this host change hot-applies there instead of being rejected.
+#[cfg(unix)]
 #[tokio::test]
 async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> TestResult {
     // Given: settings whose live listener holds 127.0.0.1:P and a live listener capability.

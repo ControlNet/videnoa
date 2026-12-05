@@ -159,7 +159,9 @@ async fn prepare_listener(
     }
     // The new listener is bound before the old one is released so a failed bind
     // leaves the Controller reachable. Moving to an overlapping host on the same
-    // port (for example 127.0.0.1 to 0.0.0.0) therefore cannot be hot-applied.
+    // port (for example 127.0.0.1 to 0.0.0.0) therefore cannot be hot-applied on
+    // Unix. Windows lets that wildcard bind coexist with the held address, so it
+    // hot-applies there; the reverse direction is rejected on both.
     let same_port = current.server.port == request.server.port;
     PreparedListener::bind(SocketAddr::new(request.server.host, request.server.port))
         .await
