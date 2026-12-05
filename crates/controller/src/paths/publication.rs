@@ -78,7 +78,7 @@ impl RootedOutput {
             source_parent,
             self.open_parent(true)?,
             self.leaf.clone(),
-            self.root.display_path().join(&self.parent),
+            self.root.display_path().join(self.destination_parent()),
         ))
     }
 
@@ -95,11 +95,19 @@ impl RootedOutput {
     /// The current root path and no-follow traversal remain enforced.
     pub(crate) fn open_copy_final(&self) -> Result<PublicationArtifact, PathError> {
         self.root.ensure_current()?;
+        self.open_existing_in(
+            &self.leaf,
+            self.root.open_directory(&self.destination_parent()),
+        )
+    }
+
+    /// The output parent relative to its root, including directories publication creates.
+    fn destination_parent(&self) -> PathBuf {
         let mut parent = self.parent.clone();
         for component in &self.missing_directories {
             parent.push(component);
         }
-        self.open_existing_in(&self.leaf, self.root.open_directory(&parent))
+        parent
     }
 
     fn open_existing_in(
@@ -116,7 +124,11 @@ impl RootedOutput {
         };
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
-        let display = self.root.display_path().join(&self.parent).join(leaf);
+        let display = self
+            .root
+            .display_path()
+            .join(self.destination_parent())
+            .join(leaf);
         match directory.open_with(leaf, &options) {
             Ok(file) => {
                 let metadata = file

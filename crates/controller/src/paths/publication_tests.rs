@@ -46,6 +46,9 @@ impl Fixture {
     }
 }
 
+// Only Linux renames through the retained parent handle; Windows renames by path and
+// does not let the held parent directory be renamed.
+#[cfg(target_os = "linux")]
 #[test]
 fn destination_parent_replacement_cannot_redirect_publication(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -135,6 +138,37 @@ fn cross_filesystem_rename_is_typed_and_leaves_media_empty(
         matches!(finalizer.rename_noreplace(), Err(super::PathError::CrossFilesystemPublication { destination: actual, .. }) if actual == destination)
     );
     assert_eq!(std::fs::read_dir(media.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_filesystem_rename_reports_the_created_destination_parent(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let media = TempDir::new_in("/dev/shm")?;
+    let destination = media.path().join("season1/E08.AI.mp4");
+    let output = fixture.capabilities.reopen_output(&destination)?;
+    let source = fixture.source()?;
+    let finalizer = output.prepare_publication(&source)?;
+    assert!(
+        matches!(finalizer.rename_noreplace(), Err(super::PathError::CrossFilesystemPublication { destination: actual, .. }) if actual == destination)
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_into_a_missing_parent_lands_in_that_parent() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = Fixture::new()?;
+    let destination = fixture.root.join("season1/final.bin");
+    let output = fixture.capabilities.reopen_output(&destination)?;
+    let source = fixture.source()?;
+    let finalizer = output.prepare_publication(&source)?;
+    finalizer.rename_noreplace()?;
+    finalizer.sync_parents()?;
+    assert_eq!(std::fs::read(&destination)?, b"durable bytes");
+    assert!(!fixture.root.join("final.bin").exists());
     Ok(())
 }
 
