@@ -448,7 +448,8 @@ build_frontend_assets "$CLONE_DIR"
 log "building release Worker and desktop binaries"
 (
   cd "$CLONE_DIR"
-  cargo build --release --locked -p videnoa-app -p videnoa-desktop
+  # web/dist was just built above; embed it instead of letting build.rs rebuild it.
+  VIDENOA_WEB_PREBUILT=1 cargo build --release --locked -p videnoa-app -p videnoa-desktop
 )
 
 log "downloading release assets from tag '$RELEASE_TAG'"

@@ -112,6 +112,11 @@ function Build-FrontendAssets {
             Fail "prebuilt frontend is missing index.html: $PrebuiltDist"
         }
         Write-Log 'reusing verified frontend assets'
+        # cargo embeds web/dist as is, so drop files left by an earlier build.
+        $distDir = Join-Path -Path $webDir -ChildPath 'dist'
+        if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -LiteralPath $distDir -Recurse -Force
+        }
         Copy-DirectoryContents -SourceDir $PrebuiltDist -DestinationDir (Join-Path $webDir 'dist')
         return
     }
@@ -699,6 +704,8 @@ try {
 
     Write-Log 'building release Worker and desktop binaries'
     Push-Location $cloneDir
+    # web/dist is ready above; embed it instead of letting build.rs rebuild it.
+    $env:VIDENOA_WEB_PREBUILT = '1'
     try {
         & cargo build --release --locked -p videnoa-app -p videnoa-desktop
         if ($LASTEXITCODE -ne 0) {
@@ -712,6 +719,7 @@ try {
         $targetDirectory = ($metadata | ConvertFrom-Json).target_directory
     }
     finally {
+        Remove-Item -Path Env:VIDENOA_WEB_PREBUILT -ErrorAction SilentlyContinue
         Pop-Location
     }
 

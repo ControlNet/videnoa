@@ -23,6 +23,13 @@ if ($buildCommand -ne $expectedCommand) { throw "Unexpected distribution build s
 if (-not (Get-Content (Join-Path $repoRoot 'scripts/package_dist.sh') -Raw).Contains($expectedCommand)) {
     throw 'Linux and Windows distribution build scopes differ'
 }
+# The scripts build the WebUI themselves; cargo must embed it instead of rebuilding it.
+if (-not (Get-Content $packageScript -Raw).Contains("`$env:VIDENOA_WEB_PREBUILT = '1'")) {
+    throw 'package_dist.ps1 lets cargo rebuild the frontend'
+}
+if (-not (Get-Content (Join-Path $repoRoot 'scripts/package_dist.sh') -Raw).Contains("VIDENOA_WEB_PREBUILT=1 $expectedCommand")) {
+    throw 'package_dist.sh lets cargo rebuild the frontend'
+}
 
 $source = (Resolve-Path -LiteralPath $FrontendDist).Path
 if (-not (Test-Path -LiteralPath (Join-Path $source 'index.html') -PathType Leaf)) {
