@@ -212,7 +212,7 @@ fn init_logging(
             let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stderr)
+                        .with_writer(logging::redacting_make_writer(std::io::stderr))
                         .with_filter(console_env_filter),
                 )
                 .with(
@@ -239,7 +239,7 @@ fn init_logging(
             let console_env_filter = parse_env_filter_with_fallback(&console_filter, "console");
             let subscriber = tracing_subscriber::registry().with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::stderr)
+                    .with_writer(logging::redacting_make_writer(std::io::stderr))
                     .with_filter(console_env_filter),
             );
 

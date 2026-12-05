@@ -45,7 +45,9 @@ fn init_logging(data_dir: std::path::PathBuf) {
     });
 
     let console_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(videnoa_core::logging::redacting_make_writer(
+            std::io::stderr,
+        ))
         .with_filter(parse_env_filter_with_fallback(
             &init_plan.filters.console_filter,
             "console",
