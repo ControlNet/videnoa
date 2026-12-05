@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 
 use crate::domain::{FailureCode, FailureStage, RemoteJobId, TaskId, TaskStatus};
-use crate::lifecycle::{LifecycleFailure, LifecycleService, RemoteAmbiguityStage};
+use crate::lifecycle::{
+    LifecycleErrorCode, LifecycleFailure, LifecycleService, RemoteAmbiguityStage,
+};
 use crate::persistence::{AttemptRecord, TaskRecord, WorkerRecord};
 use crate::remote::{JobStatus, VidenoaClientError};
 
@@ -63,12 +65,25 @@ impl Reconciler {
             | VidenoaClientError::InvalidFilePath
             | VidenoaClientError::EndpointUrl => return Err(error.into()),
         };
-        let _write = stage.begin_write();
-        LifecycleService::new(self.store.clone())
+        let write = stage.begin_write();
+        let failed = LifecycleService::new(self.store.clone())
             .fail(task, Some(attempt), task_failure, now)
-            .await?;
-        report.push(task.id, RecoveryCommandKind::Terminal);
-        Ok(())
+            .await;
+        drop(write);
+        match failed {
+            Ok(_) => {
+                report.push(task.id, RecoveryCommandKind::Terminal);
+                Ok(())
+            }
+            // A cancel landed during the request: release the claim so the
+            // cancellation can reconcile this submission.
+            Err(error) if error.code() == LifecycleErrorCode::Conflict => {
+                self.retry_submission(attempt, now, stage, &error).await?;
+                report.defer(task.id);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// A failed poll is no evidence about the job, so it never fails the

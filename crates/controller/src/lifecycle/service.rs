@@ -81,7 +81,8 @@ impl LifecycleService {
     /// Closes the current lifecycle state and attempt with a typed failure.
     ///
     /// # Errors
-    /// Returns an error when the failure does not belong to the current state or CAS conflicts.
+    /// Returns an error when the failure does not belong to the current state,
+    /// and a conflict when a cancel is requested or the CAS misses.
     pub async fn fail(
         &self,
         task: &TaskRecord,
@@ -89,8 +90,13 @@ impl LifecycleService {
         failure: LifecycleFailure,
         occurred_at: DateTime<Utc>,
     ) -> Result<CommittedCommand, LifecycleError> {
-        if task.status != failure.expected_status() || task.cancel_requested_at.is_some() {
+        if task.status != failure.expected_status() {
             return Err(LifecycleError::IllegalCommand);
+        }
+        // A cancel requested meanwhile wins: the caller defers, and the next
+        // pass runs the cancellation instead.
+        if task.cancel_requested_at.is_some() {
+            return Err(LifecycleError::Conflict);
         }
         Lifecycle::destination(task.status, CommandKind::Fail)?;
         let attempt = match attempt {

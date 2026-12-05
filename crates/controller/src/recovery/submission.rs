@@ -57,6 +57,12 @@ impl Reconciler {
                 .current_attempt(task.id)
                 .await?
                 .ok_or(RecoveryError::MissingAttempt)?;
+            // A cancel landed after StartSubmission: the next pass reconciles
+            // it without submitting.
+            if task.cancel_requested_at.is_some() {
+                report.defer(task.id);
+                return Ok(());
+            }
         } else {
             self.checkpoint(crate::scheduler::TransferCheckpointPoint::BeforeRemoteSubmit)
                 .await;

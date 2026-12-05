@@ -1,6 +1,6 @@
-use videnoa_controller::domain::{RemoteJobId, RemotePath, TaskStatus};
+use videnoa_controller::domain::{FailureCode, FailureStage, RemoteJobId, RemotePath, TaskStatus};
 use videnoa_controller::lifecycle::{
-    AdvanceCommand, CancelAction, DurableAction, LifecycleErrorCode,
+    AdvanceCommand, CancelAction, DurableAction, LifecycleErrorCode, LifecycleFailure,
     SubmissionCancellationReconciliation, SubmissionEvidence,
 };
 
@@ -222,5 +222,55 @@ async fn stale_submission_reconciliation_snapshot_cannot_commit_twice() -> TestR
         LifecycleErrorCode::Conflict
     );
     assert_eq!(load_task(&fixture).await?.status, TaskStatus::Staged);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failing_a_cancel_requested_task_defers_to_cancellation() -> TestResult {
+    // Given: a submitting attempt whose fresh snapshot carries a cancel request.
+    let fixture = fixture().await?;
+    let attempt_id = submitting_attempt(&fixture).await?;
+    request_submitting_cancellation(&fixture, attempt_id).await?;
+    let task = load_task(&fixture).await?;
+    let attempt = load_attempt(&fixture, attempt_id).await?;
+    let failure = |status| {
+        LifecycleFailure::terminal(
+            status,
+            FailureStage::Submission,
+            FailureCode::RemoteSubmissionFailed,
+            "rejected",
+        )
+    };
+
+    // When: a stage tries to fail it, for its own status and for another one.
+    let cancelled = fixture
+        .service
+        .fail(
+            &task,
+            Some(&attempt),
+            failure(TaskStatus::Submitting),
+            fixture.now,
+        )
+        .await;
+    let wrong_status = fixture
+        .service
+        .fail(
+            &task,
+            Some(&attempt),
+            failure(TaskStatus::Staged),
+            fixture.now,
+        )
+        .await;
+
+    // Then: the cancel wins as a retryable conflict; a wrong status stays illegal.
+    assert_eq!(
+        cancelled.expect_err("cancel must win").code(),
+        LifecycleErrorCode::Conflict
+    );
+    assert_eq!(
+        wrong_status.expect_err("wrong status must fail").code(),
+        LifecycleErrorCode::IllegalCommand
+    );
+    assert_eq!(load_task(&fixture).await?.status, TaskStatus::Submitting);
     Ok(())
 }

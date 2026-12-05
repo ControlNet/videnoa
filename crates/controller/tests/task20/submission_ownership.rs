@@ -8,7 +8,7 @@ use videnoa_controller::scheduler::{TransferCheckpointObserver, TransferCheckpoi
 
 use crate::mock_videnoa::api::MockClient;
 use crate::mock_videnoa::checkpoints::Checkpoint;
-use crate::mock_videnoa::faults::Fault;
+use crate::mock_videnoa::faults::{Fault, ResponseFault};
 use crate::mock_videnoa::journal::{HeaderValueSnapshot, Route};
 use crate::mock_videnoa::server::MockVidenoa;
 use crate::support::{
@@ -295,4 +295,92 @@ async fn orchestration_recovers_lost_submission_response_without_restart() -> Te
     );
     complete_mock_job(&worker, &task, b"enhanced-video").await?;
     assert_restarted_pipeline(&fixture, &worker, &task, b"enhanced-video").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_submission_with_concurrent_cancel_releases_ownership() -> TestResult {
+    // Given: a staged task whose submission the worker will reject after a cancel lands.
+    let gate = CheckpointGate::new(TransferCheckpointPoint::BeforeRemoteSubmit);
+    let observer: Arc<dyn TransferCheckpointObserver> = gate.clone();
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start_with_checkpoint_observer(Some(observer)).await?;
+    fixture
+        .register_worker(&worker, "rejected-cancellation")
+        .await?;
+    let task = fixture
+        .create_task("rejected-cancellation", b"input-video")
+        .await?;
+    gate.wait().await?;
+    fixture.crash().await?;
+    gate.release();
+    worker
+        .set_fault(Fault::Response(ResponseFault {
+            route: Route::Run,
+            status: 400,
+            body: b"{}".to_vec(),
+        }))
+        .await;
+    let run = worker.pause(Checkpoint::BeforeRunPersistence).await;
+    let reconciler = fixture.reconciler()?;
+    let submission = tokio::spawn({
+        let reconciler = reconciler.clone();
+        let task_id = task.id;
+        async move {
+            reconciler
+                .reconcile_task_id(task_id, chrono::Utc::now())
+                .await
+        }
+    });
+    worker.await_checkpoint(&run).await?;
+
+    // When: the operator cancels while the rejected request is in flight.
+    let (durable_task, durable_attempt) = coherent_task_attempt(
+        &fixture,
+        &task,
+        TaskStatus::Submitting,
+        "cancel an in-flight rejected submission",
+    )
+    .await?;
+    LifecycleService::new(fixture.store.clone())
+        .request_cancellation(&durable_task, Some(&durable_attempt), chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            lifecycle_operation_error(
+                "cancel an in-flight rejected submission",
+                &durable_task,
+                &durable_attempt,
+                error,
+            )
+        })?;
+    worker.release(run).await?;
+    let report = submission.await??;
+
+    // Then: the stage defers and releases its claim, so cancellation can run.
+    assert!(report
+        .deferred()
+        .iter()
+        .any(|deferred| deferred.task_id == task.id));
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT submission_owner FROM task_attempts WHERE task_id = ?")
+            .bind(task.id.to_string())
+            .fetch_one(fixture.store.database().pool())
+            .await?;
+    assert_eq!(owner, None);
+    let retry_at = fixture
+        .store
+        .current_attempt(task.id)
+        .await?
+        .expect("attempt")
+        .attempt
+        .retry
+        .next_retry_at
+        .expect("retry deadline");
+    reconciler.reconcile_task_id(task.id, retry_at).await?;
+    assert_eq!(
+        fixture.store.task(task.id).await?.expect("task").status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(worker.job_count().await, 0);
+    Ok(())
 }
