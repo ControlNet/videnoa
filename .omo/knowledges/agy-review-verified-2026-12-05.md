@@ -137,3 +137,22 @@ relative path starting with `-`; the Controller always sends absolute paths.
 - Herdr `agent read` returns about 1000 lines; ask agy to write a long report
   to a file. agy shows `idle` while its subagents still run; wait until its
   status area lists no `Agent(` rows.
+
+## Windows lessons from the fix rounds (CI only, no local Windows)
+
+- `FlushFileBuffers` on a directory handle opened read-only fails with
+  "Access is denied". The Controller fsynced the config directory after each
+  atomic write, so Windows could not save settings at all. Directory fsync is
+  now a no-op on Windows (`config::atomic_file::sync_directory`), matching
+  `paths::publication_finalizer`.
+- GitHub Windows runners give `%TEMP%` as an 8.3 short path
+  (`C:\Users\RUNNER~1\...`), and the Controller stores roots in resolved long
+  form. Tests must compare `paths::normalize_resolved(canonicalize(p))`, and
+  a "paths unchanged" request must send the stored roots, not ones rebuilt
+  from the temp dir.
+- Windows lets `0.0.0.0:P` bind while another socket holds `127.0.0.1:P`, so
+  a same-port host change from loopback to wildcard hot-applies there. The
+  rejection test is Unix-only; on Windows it waited forever for a listener
+  loop the test does not run, and the job hit its 60-minute timeout.
+- `Path::new(".").join(x)` uses `\` on Windows; build expected strings the
+  same way instead of hard-coding `./`.
