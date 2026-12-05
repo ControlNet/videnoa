@@ -324,10 +324,14 @@ fn copy_destination_created_by_someone_else_is_an_existing_output(
 
     let result = output.open_copy(None);
 
-    assert!(matches!(
-        result,
-        Err(super::PathError::OutputExists { path: actual }) if actual == path
-    ));
+    // The error names the resolved path, which differs from a Windows runner's
+    // 8.3 short %TEMP% spelling.
+    let expected = super::normalize_resolved(std::fs::canonicalize(&path)?);
+    match result {
+        Err(super::PathError::OutputExists { path: actual }) => assert_eq!(actual, expected),
+        Err(other) => panic!("expected OutputExists, got {other:?}"),
+        Ok(_) => panic!("a copy destination opened over a foreign file"),
+    }
     assert_eq!(std::fs::read(&path)?, b"foreign");
     Ok(())
 }

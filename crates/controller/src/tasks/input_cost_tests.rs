@@ -28,15 +28,24 @@ async fn fixture() -> Result<(TempDir, TaskService, Store), Box<dyn std::error::
     Ok((directory, TaskService::new(store.clone(), paths), store))
 }
 
+fn resolved(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    Ok(crate::paths::normalize_resolved(std::fs::canonicalize(
+        path,
+    )?))
+}
+
 #[tokio::test]
 async fn upload_skips_hashing_and_transfer_starts_at_byte_zero() -> TestResult {
     let (directory, service, store) = fixture().await?;
-    let input = directory.path().join("input.mkv");
+    // The Controller records inputs under their resolved spelling, which differs
+    // from a Windows runner's 8.3 short %TEMP% path.
+    let root = resolved(directory.path())?;
+    let input = root.join("input.mkv");
     // Synthetic test-only content spans multiple hashing buffers.
     let bytes = vec![42_u8; 200_000];
     std::fs::write(&input, &bytes)?;
     let request: TaskCreateRequest = serde_json::from_value(json!({
-        "input_path": input, "output_path": directory.path().join("output.mp4"),
+        "input_path": input, "output_path": root.join("output.mp4"),
         "workflow": "test-only-workflow", "priority": 0, "source": "api", "source_reference": null
     }))?;
     let result = service
@@ -65,15 +74,15 @@ async fn upload_skips_hashing_and_transfer_starts_at_byte_zero() -> TestResult {
 #[tokio::test]
 async fn batch_preview_hashes_nothing_and_creation_hashes_each_file_once() -> TestResult {
     let (directory, service, _) = fixture().await?;
-    let inputs = [
-        directory.path().join("one.mkv"),
-        directory.path().join("two.mkv"),
-    ];
+    // The Controller records inputs under their resolved spelling, which differs
+    // from a Windows runner's 8.3 short %TEMP% path.
+    let root = resolved(directory.path())?;
+    let inputs = [root.join("one.mkv"), root.join("two.mkv")];
     for input in &inputs {
         std::fs::write(input, b"test-only media")?;
     }
     let request = json!({
-        "input_pattern": directory.path().join("*.mkv"), "output_mode": "beside_input",
+        "input_pattern": root.join("*.mkv"), "output_mode": "beside_input",
         "output_directory": null, "naming_mode": "insert_extension", "middle_extension": "AI",
         "workflow": "test-only-workflow", "priority": 0
     });
