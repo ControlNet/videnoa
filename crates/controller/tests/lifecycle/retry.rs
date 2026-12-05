@@ -73,6 +73,29 @@ fn automatic_retry_is_bounded_exponential_with_deterministic_jitter() {
 }
 
 #[test]
+fn short_backoff_jitter_keeps_sub_second_resolution() {
+    // Given: a one-second initial delay.
+    let policy = RetryPolicy::from_config(&RetryConfig {
+        initial: Duration::from_secs(1),
+        maximum: Duration::from_secs(10),
+        max_attempts: NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN),
+    });
+    let delay = |raw: u16| match policy.decide(
+        AutomaticRetry::Upload,
+        0,
+        JitterSample::try_from(raw).unwrap_or_default(),
+    ) {
+        RetryDecision::Schedule { delay, .. } => delay,
+        RetryDecision::Exhausted => Duration::MAX,
+    };
+
+    // When/Then: equal jitter spans the upper half of the delay in milliseconds.
+    assert_eq!(delay(0), Duration::from_millis(500));
+    assert_eq!(delay(5_000), Duration::from_millis(750));
+    assert_eq!(delay(10_000), Duration::from_secs(1));
+}
+
+#[test]
 fn jitter_sample_rejects_values_outside_the_closed_unit_interval() {
     // Given/When: jitter samples at and beyond the fixed-point boundary are parsed.
     let minimum = JitterSample::try_from(0_u16);

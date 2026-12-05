@@ -97,10 +97,14 @@ impl RetryPolicy {
             return RetryDecision::Exhausted;
         }
         let multiplier = 1_u64.checked_shl(retry_count.min(63)).unwrap_or(u64::MAX);
+        // Milliseconds, so the jitter of a one- or two-second delay does not
+        // round away.
+        let maximum = self.maximum_seconds.saturating_mul(1_000);
         let base = self
             .initial_seconds
             .saturating_mul(multiplier)
-            .min(self.maximum_seconds);
+            .saturating_mul(1_000)
+            .min(maximum);
         let lower = base / 2;
         let span = base - lower;
         let scaled = u128::from(span) * u128::from(jitter.0) / 10_000;
@@ -111,7 +115,7 @@ impl RetryPolicy {
         RetryDecision::Schedule {
             operation,
             retry_count: retry_count + 1,
-            delay: Duration::from_secs(jittered.min(self.maximum_seconds)),
+            delay: Duration::from_millis(jittered.min(maximum)),
         }
     }
 }
