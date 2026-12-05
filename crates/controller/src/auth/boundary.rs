@@ -45,9 +45,10 @@ pub(crate) async fn authenticate(
         .map(RequestAuth::Session)
 }
 
+/// Rechecks a long-lived stream's credentials without renewing its session
+/// or touching the peer's login failure budget.
 pub(crate) async fn authenticate_passive(
     auth: &AuthService,
-    address: IpAddr,
     headers: &HeaderMap,
     now: DateTime<Utc>,
 ) -> Result<RequestAuth, AuthError> {
@@ -56,7 +57,7 @@ pub(crate) async fn authenticate_passive(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
     {
-        auth.authenticate_bearer(address, password, now).await?;
+        auth.recheck_bearer(password).await?;
         return Ok(RequestAuth::Bearer);
     }
     let token = cookie(headers, super::SESSION_COOKIE).ok_or(AuthError::Unauthorized)?;
@@ -212,5 +213,81 @@ mod tests {
             false
         ));
         assert!(!valid_origin("", "https://example.com", false));
+    }
+
+    mod bearer {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use chrono::Utc;
+        use tempfile::TempDir;
+
+        use super::super::{authenticate, authenticate_passive};
+        use crate::auth::{AuthError, AuthService};
+        use crate::config::ControllerConfig;
+        use crate::domain::SecretString;
+        use crate::persistence::{Database, DatabaseOptions, Store};
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        async fn auth_with(password: &str) -> TestResult<(TempDir, AuthService)> {
+            let directory = TempDir::new()?;
+            let database = Database::open(DatabaseOptions::new(
+                directory.path().join("controller.sqlite3"),
+            ))
+            .await?;
+            let auth = AuthService::new(ControllerConfig::default().auth, Store::new(database))?;
+            auth.setup(SecretString::new(password), Utc::now()).await?;
+            Ok((directory, auth))
+        }
+
+        fn bearer(password: &str) -> TestResult<HeaderMap> {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(format!("Bearer {password}").as_bytes())?,
+            );
+            Ok(headers)
+        }
+
+        #[tokio::test]
+        async fn passive_bearer_recheck_leaves_the_failure_budget_alone() -> TestResult {
+            // Given: a peer one failure short of its budget.
+            let password = "test-only-admin-password";
+            let (_directory, auth) = auth_with(password).await?;
+            let wrong = bearer("not-the-admin-password")?;
+            for _ in 0..4 {
+                let result = authenticate(&auth, PEER, &wrong, Utc::now()).await;
+                assert!(matches!(result, Err(AuthError::Unauthorized)));
+            }
+
+            // When: a stream from that peer passes its periodic Bearer recheck.
+            authenticate_passive(&auth, &bearer(password)?, Utc::now()).await?;
+
+            // Then: the earlier failures still count, so one more exhausts the budget.
+            let result = authenticate(&auth, PEER, &wrong, Utc::now()).await;
+            assert!(matches!(result, Err(AuthError::Unauthorized)));
+            let result = authenticate(&auth, PEER, &bearer(password)?, Utc::now()).await;
+            assert!(matches!(result, Err(AuthError::RateLimited)));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn failed_passive_bearer_recheck_is_not_a_login_failure() -> TestResult {
+            // Given: a peer whose stream rechecks a wrong password repeatedly.
+            let password = "test-only-admin-password";
+            let (_directory, auth) = auth_with(password).await?;
+            let wrong = bearer("not-the-admin-password")?;
+            for _ in 0..6 {
+                let result = authenticate_passive(&auth, &wrong, Utc::now()).await;
+                assert!(matches!(result, Err(AuthError::Unauthorized)));
+            }
+
+            // When / Then: the peer's next request is not rate limited.
+            authenticate(&auth, PEER, &bearer(password)?, Utc::now()).await?;
+            Ok(())
+        }
     }
 }

@@ -1,5 +1,4 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -146,15 +145,7 @@ impl AuthService {
         if self.inner.limiter.is_limited(address, now) {
             return Err(AuthError::RateLimited);
         }
-        let Some(loaded) = self.inner.password.load(&self.inner.store).await? else {
-            return Err(AuthError::Unauthorized);
-        };
-        let password_matches = self
-            .inner
-            .password
-            .verify(Arc::clone(&loaded), SecretString::new(password))
-            .await?;
-        if password_matches {
+        if self.bearer_matches(password).await? {
             self.inner.limiter.clear(address);
             Ok(())
         } else if self.inner.limiter.record_failure(address, now) {
@@ -162,6 +153,30 @@ impl AuthService {
         } else {
             Err(AuthError::Unauthorized)
         }
+    }
+
+    /// Rechecks a raw bearer password for a stream that already authenticated.
+    /// Like cookie sessions, the recheck neither spends nor resets the peer's
+    /// login failure budget.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] when the password no longer matches.
+    pub(crate) async fn recheck_bearer(&self, password: &str) -> Result<(), AuthError> {
+        if self.bearer_matches(password).await? {
+            Ok(())
+        } else {
+            Err(AuthError::Unauthorized)
+        }
+    }
+
+    async fn bearer_matches(&self, password: &str) -> Result<bool, AuthError> {
+        let Some(loaded) = self.inner.password.load(&self.inner.store).await? else {
+            return Err(AuthError::Unauthorized);
+        };
+        self.inner
+            .password
+            .verify(loaded, SecretString::new(password))
+            .await
     }
 
     /// Replaces a session's CSRF digest and returns the new raw proof.
