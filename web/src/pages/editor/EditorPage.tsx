@@ -11,6 +11,7 @@ import {
 	MiniMap,
 	type Node,
 	type NodeChange,
+	type OnDelete,
 	ReactFlow,
 	ReactFlowProvider,
 	useReactFlow,
@@ -183,12 +184,14 @@ function EditorCanvas() {
 		};
 	}, [isDirty]);
 
+	// React Flow reports a deletion as edge removals, then node removals, then
+	// `onDelete`. Removals are applied in `onDelete` alone so one Delete is one
+	// undo step instead of two.
 	const onNodesChange = useCallback(
-		(changes: NodeChange[]) => {
-			const hasStructural = changes.some(
-				(c) => c.type === "remove" || c.type === "add",
-			);
-			if (hasStructural) {
+		(allChanges: NodeChange[]) => {
+			const changes = allChanges.filter((c) => c.type !== "remove");
+			if (changes.length === 0) return;
+			if (changes.some((c) => c.type === "add")) {
 				setNodes(applyNodeChanges(changes, nodes) as Node<PipelineNodeData>[]);
 			} else {
 				useWorkflowStore.setState({
@@ -200,17 +203,26 @@ function EditorCanvas() {
 	);
 
 	const onEdgesChange = useCallback(
-		(changes: EdgeChange[]) => {
-			const hasStructural = changes.some(
-				(c) => c.type === "remove" || c.type === "add",
-			);
-			if (hasStructural) {
+		(allChanges: EdgeChange[]) => {
+			const changes = allChanges.filter((c) => c.type !== "remove");
+			if (changes.length === 0) return;
+			if (changes.some((c) => c.type === "add")) {
 				setEdges(applyEdgeChanges(changes, edges));
 			} else {
 				useWorkflowStore.setState({ edges: applyEdgeChanges(changes, edges) });
 			}
 		},
 		[edges, setEdges],
+	);
+
+	const onDelete: OnDelete = useCallback(
+		({ nodes: deletedNodes, edges: deletedEdges }) => {
+			useWorkflowStore.getState().removeElements(
+				deletedNodes.map((node) => node.id),
+				deletedEdges.map((edge) => edge.id),
+			);
+		},
+		[],
 	);
 
 	const isValidConnection: IsValidConnection = useCallback(
@@ -449,6 +461,7 @@ function EditorCanvas() {
 					edges={styledEdges}
 					onNodesChange={onNodesChange}
 					onEdgesChange={onEdgesChange}
+					onDelete={onDelete}
 					onConnect={onConnect}
 					onDrop={onDrop}
 					onDragOver={onDragOver}

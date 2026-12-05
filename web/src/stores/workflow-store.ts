@@ -64,6 +64,8 @@ interface WorkflowState {
   refreshDerivedParams: (nodeId: string, params: Record<string, NodeParamValue>) => void;
   addEdge: (edge: Edge) => void;
   removeEdge: (edgeId: string) => void;
+  /** Remove nodes (with their connections) and edges as one undo step. */
+  removeElements: (nodeIds: string[], edgeIds: string[]) => void;
   loadWorkflow: (
     workflow: Workflow,
     nodePositions?: Record<string, { x: number; y: number }>,
@@ -579,6 +581,20 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
       future: [],
       edges: state.edges.filter((e) => e.id !== edgeId),
+    });
+  },
+
+  removeElements: (nodeIds, edgeIds) => {
+    const state = get();
+    const removedNodes = new Set(nodeIds);
+    const removedEdges = new Set(edgeIds);
+    set({
+      past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
+      future: [],
+      nodes: state.nodes.filter((n) => !removedNodes.has(n.id)),
+      edges: state.edges.filter(
+        (e) => !removedEdges.has(e.id) && !removedNodes.has(e.source) && !removedNodes.has(e.target),
+      ),
     });
   },
 

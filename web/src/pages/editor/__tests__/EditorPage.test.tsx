@@ -429,6 +429,39 @@ describe("EditorPage drag-and-drop", () => {
 	});
 });
 
+describe("EditorPage deletion", () => {
+	it("undoes a node and its connections deleted together in one step", () => {
+		const first = { id: "n1", type: "pipeline", position: { x: 0, y: 0 }, data: { nodeType: "VideoInput", params: {} } };
+		const second = { id: "n2", type: "pipeline", position: { x: 0, y: 0 }, data: { nodeType: "VideoInput", params: {} } };
+		const edge = { id: "e1", source: "n1", target: "n2", sourceHandle: "frames", targetHandle: "frames" };
+		useWorkflowStore.setState({ nodes: [first, second], edges: [edge] });
+		render(<EditorPage />);
+		const props = reactFlowMock.props as {
+			onEdgesChange: (changes: unknown[]) => void;
+			onNodesChange: (changes: unknown[]) => void;
+			onDelete: (deleted: { nodes: unknown[]; edges: unknown[] }) => void;
+		};
+
+		// React Flow's Delete key: incident edges first, then the node, then onDelete.
+		act(() => {
+			props.onEdgesChange([{ type: "remove", id: "e1" }]);
+			props.onNodesChange([{ type: "remove", id: "n1" }]);
+			props.onDelete({ nodes: [first], edges: [edge] });
+		});
+
+		expect(useWorkflowStore.getState().nodes.map((node) => node.id)).toEqual(["n2"]);
+		expect(useWorkflowStore.getState().edges).toEqual([]);
+		expect(useWorkflowStore.getState().past).toHaveLength(1);
+
+		act(() => {
+			useWorkflowStore.getState().undo();
+		});
+
+		expect(useWorkflowStore.getState().nodes.map((node) => node.id)).toEqual(["n1", "n2"]);
+		expect(useWorkflowStore.getState().edges.map((e) => e.id)).toEqual(["e1"]);
+	});
+});
+
 describe("EditorPage Escape shortcut", () => {
 	it("closes the open modal on Escape", () => {
 		useUIStore.setState({ activeModal: "presets" });
