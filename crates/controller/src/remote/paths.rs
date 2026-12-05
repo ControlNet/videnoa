@@ -34,6 +34,8 @@ impl FileApiPath {
 }
 
 /// Derives a sibling workflow path while preserving remote spelling, including `..` segments.
+/// A Windows Worker reports paths with `\`, so the last `/` or `\` separates the parent and
+/// is reused as written.
 ///
 /// # Errors
 /// Returns [`VidenoaClientError::InvalidFilePath`] when the sibling name is not one path leaf.
@@ -44,8 +46,9 @@ pub fn sibling_output_path(
     if sibling_name.is_empty() || sibling_name.contains(['/', '\\']) {
         return Err(VidenoaClientError::InvalidFilePath);
     }
-    let value = match uploaded_path.as_str().rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{sibling_name}"),
+    let uploaded = uploaded_path.as_str();
+    let value = match uploaded.rfind(['/', '\\']) {
+        Some(index) => format!("{}{sibling_name}", &uploaded[..=index]),
         None => sibling_name.to_owned(),
     };
     Ok(RemotePath::new(value))

@@ -1163,6 +1163,32 @@ fn remote_paths_and_tls_configuration_are_parse_only_and_platform_independent() 
 }
 
 #[test]
+fn sibling_output_path_keeps_the_windows_worker_separator() -> TestResult {
+    // Given: upload paths as a Windows Worker reports them, relative and on another drive.
+    for (uploaded, expected) in [
+        (
+            r"data\workspace\task\input.mkv",
+            r"data\workspace\task\output.mp4",
+        ),
+        (r"C:\w\task\input.mkv", r"C:\w\task\output.mp4"),
+        (
+            r"..\data/workspace\input.mkv",
+            r"..\data/workspace\output.mp4",
+        ),
+    ] {
+        // When: the Controller derives the sibling output path on any platform.
+        let output = sibling_output_path(
+            &videnoa_controller::domain::RemotePath::new(uploaded),
+            "output.mp4",
+        )?;
+
+        // Then: the output stays beside the input, in the Worker's own spelling.
+        assert_eq!(output.as_str(), expected, "{uploaded}");
+    }
+    Ok(())
+}
+
+#[test]
 fn capability_cache_expiry_invalidation_and_evidence_priority_are_deterministic() -> TestResult {
     // Given: a deterministic clock, one worker, and a cached eligible workflow.
     let clock = ManualClock::default();
