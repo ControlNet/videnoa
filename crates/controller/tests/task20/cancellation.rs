@@ -103,3 +103,30 @@ async fn wait_for_status(
     .await
     .map_err(|_| std::io::Error::other("task did not reach cancellation status"))?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciling_a_terminal_task_leaves_it_terminal() -> TestResult {
+    // Given: a task cancelled before any worker took it, so it has no worker or attempt.
+    let fixture = ControllerFixture::start().await?;
+    let task = fixture
+        .create_task("terminal-reconcile", b"input-video")
+        .await?;
+    assert_eq!(fixture.cancel_status(&task).await?, reqwest::StatusCode::OK);
+    wait_for_status(&fixture, &task, TaskStatus::Cancelled).await?;
+
+    // When: a stale stage reconciles it again.
+    let report = fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, chrono::Utc::now())
+        .await?;
+
+    // Then: the terminal outcome stays as it was.
+    assert_eq!(
+        report.command_kind(task.id),
+        Some(videnoa_controller::recovery::RecoveryCommandKind::Terminal)
+    );
+    let durable = fixture.store.task(task.id).await?.expect("task");
+    assert_eq!(durable.status, TaskStatus::Cancelled);
+    assert!(durable.failure.is_none());
+    Ok(())
+}

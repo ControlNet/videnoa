@@ -104,6 +104,12 @@ impl Reconciler {
             report.push(task.id, RecoveryCommandKind::AwaitReservation);
             return Ok(());
         }
+        // A task that turned terminal since its stage started has nothing
+        // left to reconcile; failing it now would rewrite its outcome.
+        if task.status.is_terminal() {
+            report.push(task.id, RecoveryCommandKind::Terminal);
+            return Ok(());
+        }
         let Some(attempt) = self.store.current_attempt(task.id).await? else {
             return self
                 .fail_ambiguous(
