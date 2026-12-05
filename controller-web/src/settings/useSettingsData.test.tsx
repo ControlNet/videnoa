@@ -89,4 +89,43 @@ describe("settings data requests", () => {
     expect(result.current.actionError?.retryable).toBe(true)
     expect(requests.filter((request) => request.method === "GET")).toHaveLength(2)
   })
+
+  it("does not let an older read overwrite the settings a save returned", async () => {
+    // Given: loaded settings and a second read that is still in flight.
+    const pendingReads: ((body: unknown) => void)[] = []
+    let reads = 0
+    const fetcher: typeof fetch = async (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "PUT") return Response.json({ ...testOnlySettings, version: 4 })
+      reads += 1
+      if (reads === 1) return Response.json(testOnlySettings)
+      return new Promise<Response>((resolve) => {
+        pendingReads.push((body) => resolve(Response.json(body)))
+      })
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const { result } = renderHook(() => useSettingsData(apiClient))
+    await waitFor(() => expect(result.current.settings?.version).toBe(3))
+    act(() => result.current.retry())
+    await waitFor(() => expect(pendingReads).toHaveLength(1))
+
+    // When: a save commits version four, then the older read answers with version three.
+    await act(async () => result.current.save({
+      version: 3,
+      paths: testOnlySettings.paths,
+      server: testOnlySettings.server,
+      auth: { secure_cookie: true, session_absolute_seconds: 86_400, session_idle_seconds: 3_600 },
+      scheduler: testOnlySettings.scheduler,
+      timeouts: testOnlySettings.timeouts,
+      retry: testOnlySettings.retry,
+    }))
+    await act(async () => {
+      pendingReads[0]?.(testOnlySettings)
+      await Promise.resolve()
+    })
+
+    // Then: the saved version stays, so the next save does not answer 409.
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.settings?.version).toBe(4)
+  })
 })
