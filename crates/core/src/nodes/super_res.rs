@@ -1525,6 +1525,38 @@ fn run_direct_fp16_inference(
     Ok(output_view.to_owned())
 }
 
+/// Where one tile sits along an axis: it reads input positions `in0..in1`,
+/// and its output replaces positions `start..start + len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TileSpan {
+    start: usize,
+    in0: usize,
+    in1: usize,
+    len: usize,
+}
+
+/// Lays out tiles along an axis of `len` positions (`padded_len` once
+/// padded). Tiles start every `tile_size - 2 * overlap` positions and read at
+/// most `tile_size` positions, starting `overlap` positions before their
+/// start, so an interior tile has `overlap` positions of context on each side
+/// of the part it owns. `tile_size` must be larger than `2 * overlap`.
+fn tile_spans(len: usize, padded_len: usize, tile_size: usize, overlap: usize) -> Vec<TileSpan> {
+    let step = tile_size - 2 * overlap;
+    (0..len)
+        .step_by(step)
+        .map(|start| {
+            let in0 = start.saturating_sub(overlap);
+            let in1 = (in0 + tile_size).min(padded_len);
+            TileSpan {
+                start,
+                in0,
+                in1,
+                len: (in1 - start).min(len - start),
+            }
+        })
+        .collect()
+}
+
 fn run_tiled_inference(
     session_arc: &Arc<Mutex<Session>>,
     input: &Array4<f32>,
@@ -1551,14 +1583,12 @@ fn run_tiled_inference(
         overlap, step, padded_h, padded_w, "Starting tiled inference"
     );
 
-    let mut y = 0usize;
-    while y < shape.height {
-        let mut x = 0usize;
-        while x < shape.width {
-            let in_y0 = y.saturating_sub(overlap);
-            let in_x0 = x.saturating_sub(overlap);
-            let in_y1 = (y + tile_size).min(padded_h);
-            let in_x1 = (x + tile_size).min(padded_w);
+    let row_spans = tile_spans(shape.height, padded_h, tile_size, overlap);
+    let col_spans = tile_spans(shape.width, padded_w, tile_size, overlap);
+    for rows in &row_spans {
+        for cols in &col_spans {
+            let (y, in_y0, in_y1) = (rows.start, rows.in0, rows.in1);
+            let (x, in_x0, in_x1) = (cols.start, cols.in0, cols.in1);
 
             let tile_h = in_y1 - in_y0;
             let tile_w = in_x1 - in_x0;
@@ -1607,8 +1637,8 @@ fn run_tiled_inference(
             let crop_y0 = (y - in_y0) * shape.scale;
             let crop_x0 = (x - in_x0) * shape.scale;
 
-            let usable_h = (tile_h - (y - in_y0)).min(shape.height - y);
-            let usable_w = (tile_w - (x - in_x0)).min(shape.width - x);
+            let usable_h = rows.len;
+            let usable_w = cols.len;
             let out_tile_h = usable_h * shape.scale;
             let out_tile_w = usable_w * shape.scale;
 
@@ -1625,10 +1655,7 @@ fn run_tiled_inference(
                     crop_y0..crop_y0 + actual_h,
                     crop_x0..crop_x0 + actual_w
                 ]));
-
-            x += step;
         }
-        y += step;
     }
 
     Ok(output)
@@ -1692,14 +1719,12 @@ fn run_tiled_f16_inference(
         overlap, step, padded_h, padded_w, "Starting tiled f16 inference"
     );
 
-    let mut y = 0usize;
-    while y < shape.height {
-        let mut x = 0usize;
-        while x < shape.width {
-            let in_y0 = y.saturating_sub(overlap);
-            let in_x0 = x.saturating_sub(overlap);
-            let in_y1 = (y + tile_size).min(padded_h);
-            let in_x1 = (x + tile_size).min(padded_w);
+    let row_spans = tile_spans(shape.height, padded_h, tile_size, overlap);
+    let col_spans = tile_spans(shape.width, padded_w, tile_size, overlap);
+    for rows in &row_spans {
+        for cols in &col_spans {
+            let (y, in_y0, in_y1) = (rows.start, rows.in0, rows.in1);
+            let (x, in_x0, in_x1) = (cols.start, cols.in0, cols.in1);
 
             let tile_h = in_y1 - in_y0;
             let tile_w = in_x1 - in_x0;
@@ -1739,8 +1764,8 @@ fn run_tiled_f16_inference(
             let crop_y0 = (y - in_y0) * shape.scale;
             let crop_x0 = (x - in_x0) * shape.scale;
 
-            let usable_h = (tile_h - (y - in_y0)).min(shape.height - y);
-            let usable_w = (tile_w - (x - in_x0)).min(shape.width - x);
+            let usable_h = rows.len;
+            let usable_w = cols.len;
             let out_tile_h = usable_h * shape.scale;
             let out_tile_w = usable_w * shape.scale;
 
@@ -1757,10 +1782,7 @@ fn run_tiled_f16_inference(
                     crop_y0..crop_y0 + actual_h,
                     crop_x0..crop_x0 + actual_w
                 ]));
-
-            x += step;
         }
-        y += step;
     }
 
     Ok(output)
@@ -1857,6 +1879,43 @@ mod tests {
         let planes = vec![0.0_f32; 3 * 8];
         let err = nchw_f32_to_f16_padded(&planes, 1, 8).expect_err("one row cannot be reflected");
         assert!(err.to_string().contains("at least 2x2"), "{err:#}");
+    }
+
+    #[test]
+    fn tile_spans_read_one_tile_and_keep_which_tile_writes_each_row() {
+        for (len, tile_size, overlap) in [
+            (1080, 256, 16),
+            (100, 64, 16),
+            (64, 64, 16),
+            (40, 64, 16),
+            (97, 40, 8),
+            (130, 48, 0),
+        ] {
+            let padded_len = len + pad_amount(len);
+            let step = tile_size - 2 * overlap;
+            let spans = tile_spans(len, padded_len, tile_size, overlap);
+
+            for span in &spans {
+                let read = span.in1 - span.in0;
+                assert!(read <= tile_size, "{span:?} reads more than {tile_size}");
+                if span.start >= overlap && span.start + step + overlap <= padded_len {
+                    // Interior tiles read exactly one tile: `overlap` of
+                    // context on each side of the `step` they own.
+                    assert_eq!(read, tile_size, "{span:?}");
+                }
+            }
+
+            // Every row is written, last by the tile that starts at its step,
+            // as before tiles were limited to `tile_size`.
+            let mut writer = vec![None; len];
+            for (index, span) in spans.iter().enumerate() {
+                assert!(span.in0 <= span.start && span.start + span.len <= span.in1);
+                writer[span.start..span.start + span.len].fill(Some(index));
+            }
+            for (row, writer) in writer.iter().enumerate() {
+                assert_eq!(*writer, Some(row / step), "row {row} of {len}");
+            }
+        }
     }
 
     #[test]
