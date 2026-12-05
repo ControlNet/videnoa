@@ -83,6 +83,9 @@ require_exact_line \
   "$WORKER_DOCKERFILE" \
   "COPY --from=media-tools $MEDIA_TOOLS_DIR/ /app/bin/" \
   'Worker runtime must install the media tools bundle into /app/bin'
+# The documented Worker state mount is /app/data.
+grep -Eq '^RUN mkdir -p .*/app/data( |$)' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must create /app/data'
 
 require_exact_line \
   "$WORKER_DOCKERFILE" \

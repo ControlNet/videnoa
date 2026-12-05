@@ -156,7 +156,7 @@ RUN ldconfig
 COPY --from=media-tools /media-tools/ /app/bin/
 ENV PATH="/app/bin:${PATH}"
 
-RUN mkdir -p /app/models /app/trt_cache /app/config /app/presets /data
+RUN mkdir -p /app/models /app/trt_cache /app/data /app/presets /data
 
 COPY presets/ /app/presets/
 
