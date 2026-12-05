@@ -264,6 +264,38 @@ async fn respond(send: &mut iroh::endpoint::SendStream, response: &[u8]) -> Resu
     }
 }
 
+/// Sends the authenticated CONNECT on `conn` and waits for the answer.
+async fn open_tunnel(
+    conn: &Connection,
+    password: &str,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let value = http::HeaderValue::from_bytes(format!("Bearer {password}").as_bytes())
+            .map_err(|_| TunnelError::Unauthorized)?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(
+            format!("CONNECT {TARGET} HTTP/1.1\r\nHost: {TARGET}\r\nProxy-Authorization: ")
+                .as_bytes(),
+        )
+        .await?;
+        send.write_all(value.as_bytes()).await?;
+        send.write_all(b"\r\n\r\n").await?;
+        let bytes = read_headers(&mut recv).await?;
+        let response =
+            iroh_proxy_utils::HttpResponse::parse(&bytes)?.ok_or(TunnelError::Protocol)?;
+        match response.status.as_u16() {
+            200 => Ok(tokio::io::join(recv, send)),
+            // The worker could not parse this CONNECT: another tunnel dialect.
+            400 => Err(TunnelError::Protocol.into()),
+            401 | 403 => Err(TunnelError::Unauthorized.into()),
+            429 => Err(TunnelError::RateLimited.into()),
+            _ => Err(TunnelError::Unavailable.into()),
+        }
+    })
+    .await
+    .context("iroh authentication timeout")?
+}
+
 /// Whether a QUIC handshake failed because the peer runs another tunnel
 /// protocol: it refused the tunnel ALPN, or shares no QUIC version.
 fn incompatible_handshake(error: &iroh::endpoint::ConnectError) -> bool {
@@ -323,53 +355,54 @@ impl Client {
             let mut connections = self.connections.lock().await;
             connections.entry(peer.id).or_default().clone()
         };
-        let conn = {
-            let mut stored = slot.lock().await;
-            if let Some(conn) = stored.as_ref().filter(|c| c.close_reason().is_none()) {
-                conn.clone()
-            } else {
-                let conn =
-                    tokio::time::timeout(HANDSHAKE_TIMEOUT, self.endpoint.connect(peer, ALPN))
-                        .await
-                        .context("iroh connection timeout")?
-                        .map_err(|error| {
-                            let incompatible = incompatible_handshake(&error);
-                            let error = anyhow::Error::from(error);
-                            if incompatible {
-                                error.context(TunnelError::Protocol)
-                            } else {
-                                error
-                            }
-                        })?;
-                *stored = Some(conn.clone());
-                conn
+        let (conn, reused) = self.connection(&slot, &peer).await?;
+        match open_tunnel(&conn, password).await {
+            // A cached connection can be dead without a close, for example
+            // after the worker crashed; only a fresh one can tell. Leave the
+            // old one to its other streams, and retry once.
+            Err(error) if reused && error.downcast_ref::<TunnelError>().is_none() => {
+                {
+                    let mut stored = slot.lock().await;
+                    if stored
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() == conn.stable_id())
+                    {
+                        *stored = None;
+                    }
+                }
+                let (conn, _) = self.connection(&slot, &peer).await?;
+                open_tunnel(&conn, password).await
             }
-        };
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let value = http::HeaderValue::from_bytes(format!("Bearer {password}").as_bytes())
-                .map_err(|_| TunnelError::Unauthorized)?;
-            let (mut send, mut recv) = conn.open_bi().await?;
-            send.write_all(
-                format!("CONNECT {TARGET} HTTP/1.1\r\nHost: {TARGET}\r\nProxy-Authorization: ")
-                    .as_bytes(),
-            )
-            .await?;
-            send.write_all(value.as_bytes()).await?;
-            send.write_all(b"\r\n\r\n").await?;
-            let bytes = read_headers(&mut recv).await?;
-            let response =
-                iroh_proxy_utils::HttpResponse::parse(&bytes)?.ok_or(TunnelError::Protocol)?;
-            match response.status.as_u16() {
-                200 => Ok(tokio::io::join(recv, send)),
-                // The worker could not parse this CONNECT: another tunnel dialect.
-                400 => Err(TunnelError::Protocol.into()),
-                401 | 403 => Err(TunnelError::Unauthorized.into()),
-                429 => Err(TunnelError::RateLimited.into()),
-                _ => Err(TunnelError::Unavailable.into()),
-            }
-        })
-        .await
-        .context("iroh authentication timeout")?
+            result => result,
+        }
+    }
+
+    /// Returns the cached connection to `peer`, or a new one, and whether it
+    /// was cached.
+    async fn connection(
+        &self,
+        slot: &ConnectionSlot,
+        peer: &EndpointAddr,
+    ) -> Result<(Connection, bool)> {
+        let mut stored = slot.lock().await;
+        if let Some(conn) = stored.as_ref().filter(|c| c.close_reason().is_none()) {
+            return Ok((conn.clone(), true));
+        }
+        let conn =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.endpoint.connect(peer.clone(), ALPN))
+                .await
+                .context("iroh connection timeout")?
+                .map_err(|error| {
+                    let incompatible = incompatible_handshake(&error);
+                    let error = anyhow::Error::from(error);
+                    if incompatible {
+                        error.context(TunnelError::Protocol)
+                    } else {
+                        error
+                    }
+                })?;
+        *stored = Some(conn.clone());
+        Ok((conn, false))
     }
 
     /// Binds a local listener without placing credentials in URLs or logs.
@@ -899,6 +932,74 @@ mod relay_tests {
         origin.await??;
         client.shutdown().await;
         server.shutdown().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stale_connection_tests {
+    use super::*;
+    use iroh::endpoint::presets;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_reused_connection_that_fails_without_a_status_is_replaced() -> Result<()> {
+        // Given: a peer on the tunnel ALPN whose first connection accepts one
+        // CONNECT and then resets every later stream, as a dead connection
+        // fails, while later connections accept normally.
+        let worker = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        let address = worker.addr();
+        let acceptor = worker.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = acceptor.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                let first_connection = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    let mut kept = Vec::new();
+                    let mut answered = 0;
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let _ = read_headers(&mut recv).await;
+                        if first_connection && answered > 0 {
+                            let _ = send.reset(0u32.into());
+                            let _ = recv.stop(0u32.into());
+                            continue;
+                        }
+                        answered += 1;
+                        let _ = send
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        kept.push((send, recv));
+                    }
+                });
+            }
+        });
+        // Synthetic test credential; no production peers.
+        let root = tempfile::tempdir()?;
+        let client = Client {
+            endpoint: Endpoint::bind(presets::Minimal).await?,
+            connections: Default::default(),
+            network: Network::default(),
+            _identity: Identity::open(root.path())?,
+        };
+        let _first = client
+            .tunnel(address.clone(), "stale connection test credential")
+            .await?;
+
+        // When: the next tunnel reuses the cached connection and fails.
+        let second = client
+            .tunnel(address, "stale connection test credential")
+            .await;
+
+        // Then: it is retried once on a fresh connection.
+        assert!(second.is_ok(), "{:?}", second.err());
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        client.shutdown().await;
+        worker.close().await;
         Ok(())
     }
 }
