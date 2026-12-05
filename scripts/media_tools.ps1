@@ -219,10 +219,11 @@ function New-MediaToolsBundle {
         '  MKVToolNix, GPL-2.0. License: MKVTOOLNIX-LICENSE.txt. Project: https://mkvtoolnix.download/'
     ) | Set-Content -LiteralPath (Join-Path $bin 'README-windows-tools.txt') -Encoding utf8
 
-    $sums = Get-ChildItem -LiteralPath $bin -File | Sort-Object Name | ForEach-Object {
+    # Skip a SHA256SUMS left in a reused -WorkDir, and write LF line endings so sha256sum -c accepts the file.
+    $sums = Get-ChildItem -LiteralPath $bin -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name | ForEach-Object {
         "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
     }
-    $sums | Set-Content -LiteralPath (Join-Path $bin 'SHA256SUMS') -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $bin 'SHA256SUMS') -Value (($sums -join "`n") + "`n") -NoNewline -Encoding ascii
 
     Test-MediaTools $bin
 
@@ -230,7 +231,7 @@ function New-MediaToolsBundle {
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     Compress-Archive -LiteralPath $bin -DestinationPath $zip -CompressionLevel Optimal
     $zipSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$zipSha  bin_win64.zip" | Set-Content -LiteralPath (Join-Path $OutputDir 'bin_win64.zip.sha256') -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $OutputDir 'bin_win64.zip.sha256') -Value "$zipSha  bin_win64.zip`n" -NoNewline -Encoding ascii
     Write-Log "wrote $zip ($((Get-Item -LiteralPath $zip).Length) bytes, SHA-256 $zipSha)"
 
     # Round-trip: the packaged archive must extract to bin/ and verify again.
