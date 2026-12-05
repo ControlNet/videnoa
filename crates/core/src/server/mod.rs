@@ -2585,6 +2585,15 @@ async fn create_batch(
         ));
     }
 
+    // A batch the queue can never hold is refused before any per-entry work.
+    if payload.file_paths.len() > MAX_ACTIVE_JOBS {
+        return Err(AppError::ServiceUnavailable(format!(
+            "batch of {} files exceeds the job queue limit of {MAX_ACTIVE_JOBS}",
+            payload.file_paths.len()
+        ))
+        .with_code(ErrorCode::QueueFull));
+    }
+
     let base_workflow: serde_json::Value = payload.workflow;
     let workflow_name = workflow_name_from_request(&base_workflow, DEFAULT_WORKFLOW_NAME_API_BATCH);
 
@@ -8998,6 +9007,29 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
         assert_eq!(json["code"], "shutting_down", "{json}");
+    }
+
+    /// A batch larger than the queue is refused before any entry is cloned
+    /// and validated, so an oversized body costs no per-entry work.
+    #[tokio::test]
+    async fn oversized_batch_is_refused_before_validation() {
+        let mut app = test_router();
+        let file_paths: Vec<String> = (0..=MAX_ACTIVE_JOBS)
+            .map(|index| format!("/media/{index}.mkv"))
+            .collect();
+        // This workflow fails validation, so a 400 would show that entries
+        // were validated before the size check.
+        let (status, json) = post_json(
+            &mut app,
+            "/api/batch",
+            serde_json::json!({
+                "file_paths": file_paths,
+                "workflow": {"nodes": [{"id": "x", "node_type": "NoSuchNode", "params": {}}], "connections": []}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "queue_full", "{json}");
     }
 
     #[tokio::test]
