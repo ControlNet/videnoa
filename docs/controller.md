@@ -58,7 +58,7 @@ Environment variables:
 | Variable | When | Effect |
 |---|---|---|
 | `RUST_LOG` | Runtime | Console log filter (stderr). Default `warn,videnoa_controller=info`; an invalid value falls back to the default with a warning. |
-| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
+| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set to `1`, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
 
 Use [`controller.example.toml`](../controller.example.toml) as a field reference,
 not as a required installation step. Raw TOML accepts exactly these sections:

@@ -32,6 +32,7 @@ fn controller_web_directory() -> PathBuf {
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=migrations");
+    println!("cargo:rerun-if-env-changed=VIDENOA_CONTROLLER_WEB_PREBUILT");
 
     if std::env::var("PROFILE").as_deref() != Ok("release") {
         return Ok(());
@@ -60,7 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    if std::env::var_os("VIDENOA_CONTROLLER_WEB_PREBUILT").is_none() {
+    if std::env::var("VIDENOA_CONTROLLER_WEB_PREBUILT").as_deref() != Ok("1") {
         run_npm(&web_directory, &["ci", "--no-fund"])?;
         run_npm(&web_directory, &["run", "build"])?;
     }
