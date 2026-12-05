@@ -9,6 +9,10 @@ use crate::domain::{TaskId, TaskStatus};
 
 use super::{advance_task, OrchestrationError, Orchestrator, StageError, StageOutcome};
 
+/// Most task stages run at once. Each holds a worker client and makes
+/// remote requests, so a large backlog is worked through in bounded waves.
+const MAX_ACTIVE_STAGES: usize = 64;
+
 impl Orchestrator {
     /// Advances durable task state until shutdown intake closes.
     ///
@@ -106,6 +110,10 @@ impl Orchestrator {
                     || self.worker_health_deferred(task.worker_id, now).await?
                 {
                     continue;
+                }
+                // The rest wait for a stage to finish; the next fill finds them.
+                if stages.len() >= MAX_ACTIVE_STAGES {
+                    return Ok(());
                 }
                 let Some(stage) = self.shutdown.begin_stage() else {
                     continue;
