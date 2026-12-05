@@ -44,6 +44,40 @@ async fn existing_session_obeys_tightened_absolute_lifetime() -> TestResult {
 }
 
 #[tokio::test]
+async fn existing_session_obeys_tightened_idle_lifetime() -> TestResult {
+    // Given: a session issued under a one-hour idle lifetime.
+    let fixture = Fixture::new().await?;
+    let (cookie, _) = setup(&fixture).await?;
+    let token = cookie
+        .strip_prefix(&format!("{SESSION_COOKIE}="))
+        .ok_or_else(|| std::io::Error::other("unexpected cookie name"))?;
+    let issued = fixture
+        .auth
+        .validate_session_at(token, chrono::Utc::now())
+        .await?;
+    let mut tightened = ControllerConfig::default().auth;
+    tightened.secure_cookie = false;
+    tightened.session_absolute = Duration::from_hours(24);
+    tightened.session_idle = Duration::from_secs(300);
+
+    // When: idle lifetime is tightened to five minutes.
+    fixture.auth.reconfigure(tightened)?;
+    let recent = fixture
+        .auth
+        .validate_session_at(token, issued.last_used_at + ChronoDuration::minutes(2))
+        .await;
+    let idle = fixture
+        .auth
+        .validate_session_at(token, issued.last_used_at + ChronoDuration::minutes(30))
+        .await;
+
+    // Then: the session lives within the new idle window, not the stored one.
+    assert!(recent.is_ok());
+    assert!(matches!(idle, Err(AuthError::Unauthorized)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unrepresentable_lifetime_fails_instead_of_panicking() -> TestResult {
     // Given: a session, then a policy whose deadlines fall past chrono's date range.
     let fixture = Fixture::new().await?;

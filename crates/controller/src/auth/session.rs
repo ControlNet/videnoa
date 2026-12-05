@@ -111,6 +111,10 @@ impl AuthService {
             session.absolute_expires_at,
             deadline(session.created_at, policy.session_absolute)?,
         );
+        session.idle_expires_at = std::cmp::min(
+            session.idle_expires_at,
+            deadline(session.last_used_at, policy.session_idle)?,
+        );
         let current_fingerprint = policy_fingerprint(current.fingerprint(), policy.secure_cookie);
         let fingerprint_matches = bool::from(
             session
