@@ -25,7 +25,8 @@ Package Videnoa distribution folder (PowerShell).
 This script will:
 1) clone ControlNet/videnoa (or use -SourceDir)
 2) run cargo build --release --locked -p videnoa-app -p videnoa-desktop
-3) download platform assets from GitHub release (lib/bin/models)
+3) download platform assets from GitHub release (lib/bin/models) and
+   check them against scripts/misc_assets.sha256
 4) assemble a distribution folder named "videnoa"
 
 Usage:
@@ -220,6 +221,37 @@ function Test-DownloadedAsset {
     return $true
 }
 
+function Read-PinnedDigests {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Fail "missing pinned asset digests: $Path"
+    }
+
+    $digests = @{}
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        if ($line -match '^([0-9a-f]{64})  (\S+)$') {
+            $digests[$Matches[2]] = $Matches[1]
+        }
+    }
+    return $digests
+}
+
+function Test-AssetSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256
+    )
+
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -eq $ExpectedSha256) {
+        return $true
+    }
+
+    Write-WarnLog ("checksum mismatch for {0}: expected {1}, got {2}" -f $Path, $ExpectedSha256, $actual)
+    return $false
+}
+
 function Remove-DownloadArtifacts {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -242,7 +274,13 @@ function Invoke-DownloadWithAria2 {
     $outputName = Split-Path -Leaf $OutputFile
 
     & $aria2.Source '--allow-overwrite=true' '--auto-file-renaming=false' '--continue=true' '--max-tries=8' '--retry-wait=3' '--timeout=120' '--connect-timeout=30' '--max-connection-per-server=8' '--split=8' '--min-split-size=16M' '--summary-interval=0' '--console-log-level=warn' '--download-result=hide' '--file-allocation=none' '--dir' $outputDir '--out' $outputName $Uri | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    if ($LASTEXITCODE -eq 0) {
+        return $true
+    }
+
+    # A failed split download leaves holes; a curl resume would keep them.
+    Remove-DownloadArtifacts -Path $OutputFile
+    return $false
 }
 
 function Resolve-CurlCommand {
@@ -311,8 +349,13 @@ function Download-ReleaseAsset {
         [Parameter(Mandatory = $true)][string]$Repository,
         [Parameter(Mandatory = $true)][string]$Tag,
         [Parameter(Mandatory = $true)][string]$AssetName,
-        [Parameter(Mandatory = $true)][string]$OutputFile
+        [Parameter(Mandatory = $true)][string]$OutputFile,
+        [string]$ExpectedSha256 = ''
     )
+
+    if ($ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+        Fail "no pinned SHA-256 for asset: $AssetName"
+    }
 
     $releaseUrl = "https://github.com/$Repository/releases/download/$Tag/$AssetName"
     Write-Log "downloading asset: $AssetName"
@@ -330,9 +373,12 @@ function Download-ReleaseAsset {
     $maxAttempts = 4
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         if (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength) {
-            $existingBytes = (Get-Item -LiteralPath $OutputFile).Length
-            Write-Log ("using existing downloaded asset {0}: {1:N1} MiB" -f $AssetName, ($existingBytes / 1MB))
-            return
+            if (Test-AssetSha256 -Path $OutputFile -ExpectedSha256 $ExpectedSha256) {
+                $existingBytes = (Get-Item -LiteralPath $OutputFile).Length
+                Write-Log ("using existing downloaded asset {0}: {1:N1} MiB" -f $AssetName, ($existingBytes / 1MB))
+                return
+            }
+            Remove-DownloadArtifacts -Path $OutputFile
         }
 
         if ($null -ne $expectedLength -and (Test-Path -LiteralPath $OutputFile -PathType Leaf)) {
@@ -360,13 +406,16 @@ function Download-ReleaseAsset {
             $downloaded = $true
         }
 
-        if ($downloaded -and (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength)) {
+        if ($downloaded -and (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength) -and (Test-AssetSha256 -Path $OutputFile -ExpectedSha256 $ExpectedSha256)) {
             $elapsedSeconds = [math]::Max(((Get-Date) - $attemptStartedAt).TotalSeconds, 0.01)
             $bytes = (Get-Item -LiteralPath $OutputFile).Length
             $sizeMiB = $bytes / 1MB
             $speedMiB = $sizeMiB / $elapsedSeconds
             Write-Log ("downloaded {0} using {1}: {2:N1} MiB in {3:N1}s ({4:N1} MiB/s)" -f $AssetName, $backend, $sizeMiB, $elapsedSeconds, $speedMiB)
             return
+        }
+        if ($downloaded) {
+            Remove-DownloadArtifacts -Path $OutputFile
         }
 
         if ($attempt -lt $maxAttempts) {
@@ -557,6 +606,7 @@ Require-Command -Name 'npm'
 Require-Command -Name 'protoc'
 Require-Command -Name 'Invoke-WebRequest'
 Enable-Tls12ForWebRequests
+$pinnedSha256 = Read-PinnedDigests -Path (Join-Path $PSScriptRoot 'misc_assets.sha256')
 
 $resolvedPlatform = Resolve-Platform -InputPlatform $Platform
 
@@ -666,10 +716,10 @@ try {
     }
 
     Write-Log "downloading release assets from tag '$ReleaseTag'"
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $binAsset -OutputFile (Join-Path $downloadDir $binAsset)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName 'models.zip' -OutputFile (Join-Path $downloadDir 'models.zip')
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $binAsset -OutputFile (Join-Path $downloadDir $binAsset) -ExpectedSha256 $pinnedSha256[$binAsset]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1) -ExpectedSha256 $pinnedSha256[$libPart1]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2) -ExpectedSha256 $pinnedSha256[$libPart2]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName 'models.zip' -OutputFile (Join-Path $downloadDir 'models.zip') -ExpectedSha256 $pinnedSha256['models.zip']
 
     Write-Log 'merging split lib archive'
     $mergedLibZip = Join-Path -Path $downloadDir -ChildPath ("lib_{0}.zip" -f $resolvedPlatform)
@@ -681,8 +731,8 @@ try {
         Remove-DownloadArtifacts -Path (Join-Path $downloadDir $libPart2)
         Remove-DownloadArtifacts -Path $mergedLibZip
 
-        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1)
-        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2)
+        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1) -ExpectedSha256 $pinnedSha256[$libPart1]
+        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2) -ExpectedSha256 $pinnedSha256[$libPart2]
         Join-BinaryFiles -InputFiles @((Join-Path $downloadDir $libPart1), (Join-Path $downloadDir $libPart2)) -OutputFile $mergedLibZip
 
         if (-not (Test-ZipArchiveIntegrity -ZipFile $mergedLibZip)) {
@@ -695,7 +745,7 @@ try {
         if (-not (Test-ZipArchiveIntegrity -ZipFile $archivePath)) {
             Write-WarnLog ("archive failed integrity check, re-downloading once: {0}" -f $archiveName)
             Remove-DownloadArtifacts -Path $archivePath
-            Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $archiveName -OutputFile $archivePath
+            Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $archiveName -OutputFile $archivePath -ExpectedSha256 $pinnedSha256[$archiveName]
             if (-not (Test-ZipArchiveIntegrity -ZipFile $archivePath)) {
                 Fail "archive failed integrity check after retry: $archiveName"
             }

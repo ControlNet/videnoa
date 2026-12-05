@@ -1,7 +1,8 @@
 name: Windows media tools
 
 # Builds a candidate misc/bin_win64.zip and verifies the encoders Videnoa
-# uses. Publishing the candidate to the misc release is a manual step.
+# uses. Publishing the candidate to the misc release is a manual step; update
+# its digest in scripts/misc_assets.sha256 in the same change.
 on:
   push:
     branches: [dev, master]

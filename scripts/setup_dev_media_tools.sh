@@ -7,6 +7,7 @@ set -euo pipefail
 
 readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly DEFAULT_URL="https://github.com/ControlNet/videnoa/releases/download/misc/bin_linux64.zip"
+readonly PINNED_DIGESTS="$REPO_ROOT/scripts/misc_assets.sha256"
 
 DEST="$REPO_ROOT/bin"
 ZIP_PATH=""
@@ -27,6 +28,8 @@ Options:
   --dest <dir>    Install directory (default: <repo>/bin)
   --force         Replace an existing install directory
   -h, --help      Show this help message
+
+The zip must match the bin_linux64.zip digest in scripts/misc_assets.sha256.
 EOF
 }
 
@@ -90,6 +93,12 @@ if [[ -z "$ZIP_PATH" ]]; then
   wget -q --tries=4 --timeout=120 -O "$ZIP_PATH" "$URL" || die "download failed: $URL"
 fi
 [[ -s "$ZIP_PATH" ]] || die "bundle is missing or empty: $ZIP_PATH"
+
+expected_sha256="$(awk '$2 == "bin_linux64.zip" { print $1 }' "$PINNED_DIGESTS")"
+[[ "$expected_sha256" =~ ^[0-9a-f]{64}$ ]] || die "no pinned SHA-256 for bin_linux64.zip in $PINNED_DIGESTS"
+actual_sha256="$(sha256sum "$ZIP_PATH" | cut -d ' ' -f 1)"
+[[ "$actual_sha256" == "$expected_sha256" ]] \
+  || die "checksum mismatch for $ZIP_PATH: expected $expected_sha256, got $actual_sha256"
 
 unzip -q "$ZIP_PATH" -d "$WORK_DIR/extract"
 staged="$WORK_DIR/extract/bin"
