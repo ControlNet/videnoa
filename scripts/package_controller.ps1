@@ -238,11 +238,17 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
         if ($LASTEXITCODE -ne 0) {
             Fail 'cargo build failed'
         }
+        # Honor CARGO_TARGET_DIR and build.target-dir instead of assuming ./target.
+        $metadata = & cargo metadata --no-deps --format-version 1
+        if ($LASTEXITCODE -ne 0) {
+            Fail 'cargo metadata failed'
+        }
+        $targetDirectory = ($metadata | ConvertFrom-Json).target_directory
     }
     finally {
         Pop-Location
     }
-    $BinaryPath = Join-Path $resolvedSource "target/$Target/release/videnoa-controller.exe"
+    $BinaryPath = Join-Path $targetDirectory "$Target/release/videnoa-controller.exe"
 }
 $resolvedBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 Test-WindowsBinary -Path $resolvedBinary -Version $version

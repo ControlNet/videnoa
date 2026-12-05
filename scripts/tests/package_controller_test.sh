@@ -87,6 +87,19 @@ main() {
     --output-dir "$temporary/out-a" --force >/dev/null \
     || fail "a binary path with a space was rejected"
 
+  # A build takes the binary from Cargo's configured target directory, not ./target.
+  mkdir -p "$temporary/fake-bin" "$temporary/custom-target/x86_64-unknown-linux-gnu/release"
+  cp "$binary" "$temporary/custom-target/x86_64-unknown-linux-gnu/release/videnoa-controller"
+  cat >"$temporary/fake-bin/cargo" <<EOF
+#!/bin/sh
+if [ "\$1" = metadata ]; then
+  printf '{"target_directory":"%s"}\n' "$temporary/custom-target"
+fi
+EOF
+  chmod +x "$temporary/fake-bin/cargo"
+  PATH="$temporary/fake-bin:$PATH" "$PACKAGE_SCRIPT" --output-dir "$temporary/out-a" --force >/dev/null \
+    || fail "the build did not use Cargo's configured target directory"
+
   make_binary "$temporary/wrong-version" "9.9.9"
   assert_fails_with "binary version mismatch" \
     "$PACKAGE_SCRIPT" --binary-path "$temporary/wrong-version" --output-dir "$temporary/out-a" --force
