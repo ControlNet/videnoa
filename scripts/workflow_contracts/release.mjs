@@ -23,6 +23,7 @@ export function validateReleaseWorkflow(workflow) {
 	requireText(requireJob(jobs, "version-gate"), "version-gate", [
 		"crates/controller/Cargo.toml",
 		"Version mismatch detected across crates",
+		"Workspace version is not semver",
 	]);
 	for (const step of requireJob(jobs, "release-skipped").steps) {
 		requireValue(
