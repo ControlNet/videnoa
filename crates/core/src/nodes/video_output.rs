@@ -661,9 +661,9 @@ fn mux_with_mkvmerge(
     Ok(())
 }
 
-/// Keeps the encoded video after a failed mux and says where it is. It is
-/// renamed from the staged "video" role to "kept", which the restart sweep
-/// (`server/staged_outputs.rs`) never removes.
+/// Keeps the encoded video after a failed mux or publish and says where it
+/// is. It is renamed from its staged "video" or "direct" role to "kept",
+/// which the restart sweep (`server/staged_outputs.rs`) never removes.
 fn keep_encoded_video(video_only: TempPath) -> String {
     let path = match video_only.keep() {
         Ok(path) => path,
@@ -672,13 +672,25 @@ fn keep_encoded_video(video_only: TempPath) -> String {
     let kept = path
         .file_name()
         .and_then(|name| name.to_str())
-        .map(|name| path.with_file_name(name.replacen(".videnoa-video", ".videnoa-kept", 1)));
+        .map(|name| path.with_file_name(kept_file_name(name)));
     match kept {
         Some(kept) if std::fs::rename(&path, &kept).is_ok() => {
             format!("is kept at {}", kept.display())
         }
         _ => format!("is kept at {}", path.display()),
     }
+}
+
+/// Renames the staged role (a Direct encode or a video-only file) in `name`
+/// to the "kept" role, which the restart sweep never removes.
+fn kept_file_name(name: &str) -> String {
+    [".videnoa-video", ".videnoa-direct"]
+        .into_iter()
+        .find(|role| name.contains(role))
+        .map_or_else(
+            || name.to_string(),
+            |role| name.replacen(role, ".videnoa-kept", 1),
+        )
 }
 
 /// How long a failed encoder may take to exit before it is killed so its
@@ -1323,7 +1335,7 @@ mod tests {
     /// Where `keep_encoded_video` moves a staged video-only file.
     fn kept_path(video_only: &Path) -> PathBuf {
         let name = video_only.file_name().unwrap().to_string_lossy();
-        video_only.with_file_name(name.replacen(".videnoa-video", ".videnoa-kept", 1))
+        video_only.with_file_name(kept_file_name(&name))
     }
 
     fn default_config() -> EncoderConfig {
@@ -2094,6 +2106,29 @@ mod tests {
         // to the "kept" role, which the restart sweep never removes.
         assert!(name.starts_with(".Episode 01.job-7."), "{name}");
         let kept_name = name.replace(".videnoa-video.", ".videnoa-kept.");
+        let kept = dir.path().join(&kept_name);
+        assert!(kept.is_file(), "{} must exist", kept.display());
+        assert!(!dir.path().join(&name).exists(), "{name} must be renamed");
+        assert_eq!(message, format!("is kept at {}", kept.display()));
+    }
+
+    #[test]
+    fn a_kept_direct_encode_leaves_the_staged_roles() {
+        // Given: a Direct encode staged for job "job-7" whose publish failed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode 01.mp4");
+        config.staging_owner = Some("job-7".to_string());
+        let direct = config.reserve_temp_beside_output("direct", "mp4").unwrap();
+        let name = direct.file_name().unwrap().to_string_lossy().into_owned();
+
+        // When: the encode is kept.
+        let message = keep_encoded_video(direct);
+
+        // Then: it is renamed to the "kept" role, which the restart sweep
+        // never removes.
+        let kept_name = name.replace(".videnoa-direct.", ".videnoa-kept.");
+        assert_ne!(kept_name, name);
         let kept = dir.path().join(&kept_name);
         assert!(kept.is_file(), "{} must exist", kept.display());
         assert!(!dir.path().join(&name).exists(), "{name} must be renamed");
