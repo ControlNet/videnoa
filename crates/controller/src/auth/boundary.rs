@@ -31,11 +31,7 @@ pub(crate) async fn authenticate(
     headers: &HeaderMap,
     now: DateTime<Utc>,
 ) -> Result<RequestAuth, AuthError> {
-    if let Some(password) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    {
+    if let Some(password) = bearer_password(headers) {
         auth.authenticate_bearer(address, password, now).await?;
         return Ok(RequestAuth::Bearer);
     }
@@ -52,11 +48,7 @@ pub(crate) async fn authenticate_passive(
     headers: &HeaderMap,
     now: DateTime<Utc>,
 ) -> Result<RequestAuth, AuthError> {
-    if let Some(password) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    {
+    if let Some(password) = bearer_password(headers) {
         auth.recheck_bearer(password).await?;
         return Ok(RequestAuth::Bearer);
     }
@@ -64,6 +56,16 @@ pub(crate) async fn authenticate_passive(
     auth.validate_session_at(token, now)
         .await
         .map(RequestAuth::Session)
+}
+
+/// The password of an `Authorization: Bearer` header. The header is read as
+/// UTF-8, not visible ASCII, because an administrator password may be any
+/// UTF-8 text.
+fn bearer_password(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    std::str::from_utf8(value.as_bytes())
+        .ok()?
+        .strip_prefix("Bearer ")
 }
 
 pub(crate) async fn authorize_mutation(
@@ -250,6 +252,19 @@ mod tests {
                 HeaderValue::from_bytes(format!("Bearer {password}").as_bytes())?,
             );
             Ok(headers)
+        }
+
+        #[tokio::test]
+        async fn non_ascii_bearer_password_authenticates() -> TestResult {
+            // Given: an administrator password with non-ASCII characters.
+            let password = "pässwort-ünïcode-12345";
+            let (_directory, auth) = auth_with(password).await?;
+            let headers = bearer(password)?;
+
+            // When / Then: both Bearer checks accept the UTF-8 header bytes.
+            authenticate(&auth, PEER, &headers, Utc::now()).await?;
+            authenticate_passive(&auth, &headers, Utc::now()).await?;
+            Ok(())
         }
 
         #[tokio::test]
