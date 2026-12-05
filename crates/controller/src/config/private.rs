@@ -25,6 +25,14 @@ pub(super) fn prepare_root(path: &Path, field: &'static str) -> Result<PathBuf, 
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Never create directories through a symbolic link in an existing ancestor.
+            if let Some(ancestor) = path
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
+            {
+                require_canonical(ancestor, field)?;
+            }
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -41,8 +49,8 @@ pub(super) fn prepare_root(path: &Path, field: &'static str) -> Result<PathBuf, 
             });
         }
     }
-    make_private_directory(path)?;
     require_canonical(path, field)?;
+    make_private_directory(path)?;
     Ok(path.to_path_buf())
 }
 
@@ -113,6 +121,41 @@ fn redirected(field: &'static str, path: &Path) -> ConfigError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn root_under_a_symlinked_ancestor_is_rejected_before_any_change(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::TempDir::new()?;
+        let base = std::fs::canonicalize(directory.path())?;
+        let real = base.join("real");
+        std::fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, base.join("link"))?;
+
+        // A missing root is not created through the link.
+        let missing = super::prepare_root(&base.join("link/new/data"), "data_root");
+        assert!(matches!(
+            missing,
+            Err(super::ConfigError::InvalidRoot { .. })
+        ));
+        assert!(!real.join("new").exists());
+
+        // An existing directory behind the link keeps its mode.
+        let existing = real.join("media");
+        std::fs::create_dir(&existing)?;
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))?;
+        let result = super::prepare_root(&base.join("link/media"), "paths.cache_root");
+        assert!(matches!(
+            result,
+            Err(super::ConfigError::InvalidRoot { .. })
+        ));
+        assert_eq!(
+            std::fs::metadata(&existing)?.permissions().mode() & 0o777,
+            0o755
+        );
+        Ok(())
+    }
     // A plain absolute root such as `D:\videnoa` must work even though Windows
     // `canonicalize` spells it `\\?\D:\videnoa`.
     #[cfg(windows)]
