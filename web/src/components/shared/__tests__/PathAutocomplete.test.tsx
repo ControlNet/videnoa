@@ -224,4 +224,54 @@ describe("PathAutocomplete", () => {
 		});
 		expect(screen.queryByText("No entries found")).not.toBeInTheDocument();
 	});
+
+	it("stays closed after Escape while a lookup is still pending", async () => {
+		vi.mocked(browseDirectory).mockResolvedValue(MOCK_ENTRIES);
+		render(<PathAutocomplete value="/home/" onChange={vi.fn()} />);
+		const input = screen.getByPlaceholderText("path/to/file");
+
+		// The user types, then dismisses the popup before the debounce fires.
+		fireEvent.change(input, { target: { value: "/home/D" } });
+		fireEvent.keyDown(input, { key: "Escape" });
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(300);
+		});
+
+		expect(screen.queryByText("Documents")).not.toBeInTheDocument();
+	});
+
+	it("stays closed after picking a file while a lookup is in flight", async () => {
+		let finishLookup: (entries: FsEntry[]) => void = () => {};
+		vi.mocked(browseDirectory)
+			.mockResolvedValueOnce(MOCK_ENTRIES)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					finishLookup = resolve;
+				}),
+			);
+		const onChange = vi.fn();
+		render(<PathAutocomplete value="/home/" onChange={onChange} />);
+		const input = screen.getByPlaceholderText("path/to/file");
+		await act(async () => {
+			fireEvent.focus(input);
+			await vi.advanceTimersByTimeAsync(300);
+		});
+		await waitFor(() => {
+			expect(screen.getByText("photo.jpg")).toBeInTheDocument();
+		});
+
+		// A second lookup starts, then the user picks a file before it answers.
+		fireEvent.change(input, { target: { value: "/home/p" } });
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(300);
+		});
+		fireEvent.click(screen.getByText("photo.jpg"));
+		await act(async () => {
+			finishLookup(MOCK_ENTRIES);
+			await Promise.resolve();
+		});
+
+		expect(onChange).toHaveBeenLastCalledWith("/home/photo.jpg");
+		expect(screen.queryByText("photo.jpg")).not.toBeInTheDocument();
+	});
 });

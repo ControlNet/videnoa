@@ -69,6 +69,15 @@ export function PathAutocomplete({
 		};
 	}, []);
 
+	// Closing on purpose also drops any pending or in-flight lookup, which
+	// would otherwise reopen the popup when it answers.
+	const dismiss = useCallback(() => {
+		if (debounceRef.current) clearTimeout(debounceRef.current);
+		fetchIdRef.current += 1;
+		setLoading(false);
+		setOpen(false);
+	}, []);
+
 	const handleInputChange = useCallback(
 		(e: React.ChangeEvent<HTMLInputElement>) => {
 			const v = e.target.value;
@@ -86,19 +95,22 @@ export function PathAutocomplete({
 				fetchSuggestions(dirPath);
 			} else {
 				onChange(entry.path);
-				setOpen(false);
+				dismiss();
 			}
 		},
-		[onChange, fetchSuggestions],
+		[onChange, fetchSuggestions, dismiss],
 	);
 
 	const handleFocus = useCallback(() => {
 		fetchSuggestions(value);
 	}, [fetchSuggestions, value]);
 
-	const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-		if (e.key === "Escape") setOpen(false);
-	}, []);
+	const handleKeyDown = useCallback(
+		(e: React.KeyboardEvent) => {
+			if (e.key === "Escape") dismiss();
+		},
+		[dismiss],
+	);
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
