@@ -121,8 +121,11 @@ impl JellyfinClient {
             HeaderValue::from_str(api_key).context("invalid API key characters")?,
         );
 
+        // The API routes that call Jellyfin have no timeout of their own.
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::custom(same_origin_redirects))
             .build()
             .context("failed to build HTTP client")?;
