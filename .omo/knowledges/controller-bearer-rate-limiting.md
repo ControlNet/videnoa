@@ -2,7 +2,11 @@
 
 - Controller login and Bearer authentication share one `LoginLimiter` owned by `AuthService`.
 - The limiter key is the direct peer IP from Axum `ConnectInfo<SocketAddr>`. Forwarded headers are not trusted.
-- `authenticate`, `authenticate_passive`, and `authorize_mutation` require the peer IP so every protected route uses the same policy.
+- `authenticate` and `authorize_mutation` require the peer IP so every protected route uses the same policy.
+- `authenticate_passive` (the 30-second SSE recheck) takes no peer IP: its Bearer branch calls
+  `AuthService::recheck_bearer`, which verifies the password without `is_limited`, `clear` or
+  `record_failure`. A periodic recheck therefore cannot reset a peer's failure count, and a
+  stream that already authenticated stays open while its peer is limited.
 - Order of operations (`auth/service.rs` `login`, `auth/session.rs` `authenticate_bearer`):
   1. `LoginLimiter::is_limited(peer, now)` runs first. A peer with five recorded failures inside the
      five-minute window receives the typed `rate_limited` response immediately; no credential is
