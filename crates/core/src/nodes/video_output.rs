@@ -45,6 +45,35 @@ const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest `mkvmerge --identify` may take on the source (it may sit on slow
 /// network storage).
 const MKVMERGE_IDENTIFY_TIMEOUT: Duration = Duration::from_secs(120);
+/// The random part of a staged output name.
+pub(crate) const STAGED_RANDOM_LEN: usize = 6;
+/// The longest file name, in bytes, on ext4, btrfs and XFS. NTFS allows 255
+/// UTF-16 units, which a 255-byte UTF-8 name never exceeds.
+const FILE_NAME_MAX: usize = 255;
+
+/// The output stem as written into a staged name
+/// `.<stem>[.<owner>].<random>.videnoa-<role>[.<ext>]`, shortened at a
+/// character boundary so that the whole name fits in [`FILE_NAME_MAX`] bytes.
+/// The restart sweep recomputes it from the name's role and extension.
+pub(crate) fn staged_stem<'a>(
+    stem: &'a str,
+    owner: Option<&str>,
+    role: &str,
+    extension: &str,
+) -> &'a str {
+    let owner_len = owner.map_or(0, |owner| owner.len() + 1);
+    let extension_len = if extension.is_empty() {
+        0
+    } else {
+        extension.len() + 1
+    };
+    let fixed = 2 + owner_len + STAGED_RANDOM_LEN + ".videnoa-".len() + role.len() + extension_len;
+    let mut end = FILE_NAME_MAX.saturating_sub(fixed).min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    &stem[..end]
+}
 
 /// The encoder settings an NVENC probe exercises.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -156,11 +185,12 @@ impl EncoderConfig {
         if let Some(hook) = &self.staged_output_hook {
             hook.record(&self.output_path)?;
         }
-        let stem = self
+        let full_stem = self
             .output_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let stem = staged_stem(&full_stem, self.staging_owner.as_deref(), role, extension);
         let dir = match self.output_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
@@ -175,7 +205,10 @@ impl EncoderConfig {
             format!(".videnoa-{role}.{extension}")
         };
         let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix).suffix(&suffix);
+        builder
+            .prefix(&prefix)
+            .suffix(&suffix)
+            .rand_bytes(STAGED_RANDOM_LEN);
         // The mux file becomes the output: give it the umask-based mode of
         // any new file rather than a temp file's owner-only one.
         #[cfg(unix)]
@@ -2113,6 +2146,26 @@ mod tests {
             assert!(name.starts_with(".Episode 01 - AI."), "{name}");
             assert!(name.ends_with(".videnoa-video.mkv"), "{name}");
             assert!(temp.exists(), "{name} must be reserved on disk");
+        }
+    }
+
+    #[test]
+    fn staged_names_of_long_outputs_stay_within_the_file_name_limit() {
+        // Given: a valid 244-byte output name and a job id as staging owner.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join(format!("{}.mkv", "あ".repeat(80)));
+        config.staging_owner = Some("0b6f1a52-3c1d-4f4e-9a57-2f9c1e7d8b10".to_string());
+
+        for role in ["direct", "video", "mux"] {
+            // When: it reserves each staged role.
+            let temp = config.reserve_temp_beside_output(role, "mkv").unwrap();
+
+            // Then: the name fits in 255 bytes and keeps a shortened stem.
+            let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+            assert!(name.starts_with(".ああ"), "{name}");
+            assert!(name.ends_with(&format!(".videnoa-{role}.mkv")), "{name}");
         }
     }
 

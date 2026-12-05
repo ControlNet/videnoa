@@ -8,7 +8,8 @@
 //! still finalize such a file after the worker is gone. On the next start the
 //! worker removes, beside each output of a job that was running, exactly the
 //! files with that naming scheme for that output and that job:
-//! `.<output stem>.<job id>.<6 letters or digits>.videnoa-<direct|video|mux>[.<ext>]`.
+//! `.<output stem>.<job id>.<6 letters or digits>.videnoa-<direct|video|mux>[.<ext>]`,
+//! where a long stem is shortened so that the name fits in 255 bytes.
 //! The job id keeps another job's files with the same output name, including
 //! another worker's, out of reach. A relative output path is taken from the
 //! working directory, as the job opened it. An encode kept after a failed mux is
@@ -22,10 +23,9 @@ use tracing::{debug, info, warn};
 
 use super::persistence::{capture_dir_identity, RecordedStagedFile, StagedDirIdentity};
 use super::Job;
+use crate::nodes::video_output::{staged_stem, STAGED_RANDOM_LEN as RANDOM_LEN};
 
 const STAGED_ROLES: &[&str] = &["direct", "video", "mux"];
-/// The random part `tempfile` puts in each name.
-const RANDOM_LEN: usize = 6;
 
 pub(super) struct SweepReport {
     pub removed: usize,
@@ -385,9 +385,24 @@ fn is_staged_filename_for_owner(name: &str, owner: &str) -> bool {
     before_owner.ends_with('.')
 }
 
-/// Whether `name` is `.<stem>.<owner>.<random>.videnoa-<role>[.<ext>]`.
+/// Whether `name` is `.<stem>.<owner>.<random>.videnoa-<role>[.<ext>]`, with
+/// `<stem>` shortened exactly as [`staged_stem`] shortens it for that role and
+/// extension.
 fn is_staged_file_of(name: &str, stem: &str, owner: &str) -> bool {
-    let Some(rest) = name
+    let Some((before_marker, role_and_ext)) = name.rsplit_once(".videnoa-") else {
+        return false;
+    };
+    let (role, extension) = match role_and_ext.split_once('.') {
+        Some((role, extension)) => (role, Some(extension)),
+        None => (role_and_ext, None),
+    };
+    if !STAGED_ROLES.contains(&role)
+        || !extension.is_none_or(|ext| !ext.is_empty() && !ext.contains('.'))
+    {
+        return false;
+    }
+    let stem = staged_stem(stem, Some(owner), role, extension.unwrap_or_default());
+    let Some(random) = before_marker
         .strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(stem))
         .and_then(|rest| rest.strip_prefix('.'))
@@ -396,21 +411,7 @@ fn is_staged_file_of(name: &str, stem: &str, owner: &str) -> bool {
     else {
         return false;
     };
-    let Some((random, rest)) = rest.split_at_checked(RANDOM_LEN) else {
-        return false;
-    };
-    if !random.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return false;
-    }
-    let Some(rest) = rest.strip_prefix(".videnoa-") else {
-        return false;
-    };
-    let (role, extension) = match rest.split_once('.') {
-        Some((role, extension)) => (role, Some(extension)),
-        None => (rest, None),
-    };
-    STAGED_ROLES.contains(&role)
-        && extension.is_none_or(|ext| !ext.is_empty() && !ext.contains('.'))
+    random.len() == RANDOM_LEN && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -497,6 +498,37 @@ mod tests {
         ] {
             assert!(!is_staged_filename_for_owner(name, "job-1"), "{name}");
         }
+    }
+
+    #[test]
+    fn staged_names_with_a_shortened_stem_still_sweep() {
+        // A 240-byte stem leaves room for 192 bytes in a 255-byte "video"/"mkv"
+        // name and 189 bytes in a "direct" one.
+        let owner = "0b6f1a52-3c1d-4f4e-9a57-2f9c1e7d8b10";
+        let stem = "あ".repeat(80);
+        let video = format!(".{}.{owner}.a1B2c3.videnoa-video.mkv", "あ".repeat(64));
+        let direct = format!(".{}.{owner}.Zz9900.videnoa-direct.mkv", "あ".repeat(63));
+        assert_eq!(video.len(), 255);
+        assert!(is_staged_file_of(&video, &stem, owner), "{video}");
+        assert!(is_staged_file_of(&direct, &stem, owner), "{direct}");
+        // Only the exact shortening of this stem matches.
+        let shorter = format!(".{}.{owner}.a1B2c3.videnoa-video.mkv", "あ".repeat(63));
+        assert!(!is_staged_file_of(&shorter, &stem, owner), "{shorter}");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join(format!("{stem}.mkv"));
+        let staged = dir.path().join(&video);
+        std::fs::write(&staged, b"fixture").unwrap();
+        let recorded = vec![RecordedStagedFile {
+            job_id: owner.to_string(),
+            path: output.clone(),
+            dir_identity: super::super::persistence::capture_parent_dir_identity(&output),
+        }];
+
+        let report = sweep_interrupted_jobs_with_recorded(std::iter::empty(), &recorded);
+
+        assert!(!staged.exists());
+        assert_eq!(report.removed, 1);
     }
 
     #[test]
