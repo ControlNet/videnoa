@@ -453,11 +453,10 @@ impl Node for FrameInterpolationNode {
         };
 
         if let Some(PortData::Int(m)) = inputs.get("multiplier") {
-            let m = *m as u32;
-            if m < 2 {
-                bail!("multiplier must be >= 2, got {m}");
-            }
-            self.multiplier = m;
+            self.multiplier = u32::try_from(*m)
+                .ok()
+                .filter(|m| *m >= 2)
+                .ok_or_else(|| anyhow!("multiplier must be >= 2, got {m}"))?;
         }
 
         if let Some(PortData::Str(b)) = inputs.get("backend") {
@@ -1627,6 +1626,31 @@ mod tests {
     fn test_timesteps_4x() {
         let steps = timesteps_for_multiplier(4);
         assert_eq!(steps, vec![0.25, 0.5, 0.75]);
+    }
+
+    #[test]
+    fn execute_rejects_multipliers_that_do_not_fit_before_loading_the_model() {
+        for multiplier in [-1, (1_i64 << 32) + 2] {
+            let mut node = FrameInterpolationNode::new();
+            let inputs = HashMap::from([
+                (
+                    "model_path".to_string(),
+                    PortData::Path(PathBuf::from("missing-model.onnx")),
+                ),
+                ("multiplier".to_string(), PortData::Int(multiplier)),
+                // An invalid device stops the node before any session is
+                // built, should the multiplier be wrongly accepted.
+                ("device_id".to_string(), PortData::Int(-1)),
+            ]);
+            let err = node
+                .execute(&inputs, &ExecutionContext::default())
+                .err()
+                .expect("the multiplier must be rejected");
+            assert!(
+                err.to_string().contains("multiplier must be >= 2"),
+                "{multiplier}: {err:#}"
+            );
+        }
     }
 
     #[test]

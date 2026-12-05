@@ -667,12 +667,13 @@ impl VideoCompileContext {
     }
 
     fn create_fi_stages(&self, inputs: &HashMap<String, PortData>) -> Result<Vec<PipelineStage>> {
+        // Checked before the model loads, which can mean a TensorRT build.
+        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
         let node = self.create_fi_node(inputs)?;
         let model_format = node.model_format();
         let num_workers = node.num_workers();
         let use_parallel_inference = should_use_parallel_fi(num_workers, model_format);
 
-        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
         self.output_fps_num
             .set(self.output_fps_num.get().saturating_mul(multiplier));
         if let Some(total) = self.total_output_frames.get() {
@@ -1227,7 +1228,7 @@ fn read_positive_u32(inputs: &HashMap<String, PortData>, key: &str, default: u32
             if *value <= 0 {
                 bail!("{key} must be positive, got {value}");
             }
-            Ok(*value as u32)
+            u32::try_from(*value).with_context(|| format!("{key} is too large: {value}"))
         }
         Some(_) => bail!("{key} must be Int"),
         None => Ok(default),
@@ -1464,6 +1465,16 @@ mod tests {
     fn test_video_compile_context_fi_only() {
         assert_eq!(fi_stage_count(ModelFormat::ThreeInput, false), 1);
         assert_eq!(fi_stage_count(ModelFormat::Concatenated, false), 3);
+    }
+
+    #[test]
+    fn positive_u32_inputs_reject_values_that_do_not_fit() {
+        let inputs = HashMap::from([("scale".to_string(), PortData::Int(1 << 32))]);
+        let err = read_positive_u32(&inputs, "scale", 2).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+
+        let inputs = HashMap::from([("scale".to_string(), PortData::Int(4))]);
+        assert_eq!(read_positive_u32(&inputs, "scale", 2).unwrap(), 4);
     }
 
     #[test]
