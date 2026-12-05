@@ -552,13 +552,12 @@ function Validate-SourceTree {
     }
 
     if ($missing.Count -gt 0) {
-        Write-Error '[package_dist][error] source tree is missing required files:'
-        foreach ($relativePath in $missing) {
-            Write-Error "  - $relativePath"
-        }
-        Write-Error '[package_dist][error] this usually means the selected ref is missing recently added frontend files (or they were ignored and never committed).'
-        Write-Error '[package_dist][error] fix by packaging from a local source checkout with -SourceDir, or commit/push missing files first.'
-        exit 1
+        # Under ErrorActionPreference Stop only one error is reported, so build a single message.
+        $lines = @('source tree is missing required files:')
+        $lines += $missing | ForEach-Object { "  - $_" }
+        $lines += 'this usually means the selected ref is missing recently added frontend files (or they were ignored and never committed).'
+        $lines += 'fix by packaging from a local source checkout with -SourceDir, or commit/push missing files first.'
+        Fail ($lines -join [System.Environment]::NewLine)
     }
 }
 
