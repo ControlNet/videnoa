@@ -611,6 +611,26 @@ describe('subscribeToProgress()', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it('stays silent after an explicit close', () => {
+    const onProgress = vi.fn();
+    const onClose = vi.fn();
+    const subscription = subscribeToProgress('job-1', onProgress, onClose);
+    const socket = FakeWebSocket.instances[0];
+
+    // The owner already reset its state; a late close event or message from
+    // this socket must not touch the subscription that replaced it.
+    subscription.close();
+    socket.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({ type: 'progress', current_frame: 1, total_frames: 2, fps: 1, eta_seconds: 1 }),
+      }),
+    );
+    socket.onclose?.();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+
   it('still reconnects while subscribed', () => {
     subscribeToProgress('job-1', vi.fn(), vi.fn());
 

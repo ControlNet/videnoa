@@ -354,6 +354,10 @@ export function subscribeToProgress(
     ws = new WebSocket(`${proto}//${window.location.host}/api/jobs/${jobId}/ws`);
 
     ws.onmessage = (event: MessageEvent) => {
+      // After an explicit close the owner has moved on; drop late events.
+      if (closed) {
+        return;
+      }
       try {
         const parsed = parseJobWsEvent(JSON.parse(String(event.data)));
         if (!parsed) {
@@ -379,7 +383,6 @@ export function subscribeToProgress(
 
     ws.onclose = () => {
       if (closed) {
-        onClose();
         return;
       }
       if (retries < maxRetries) {
