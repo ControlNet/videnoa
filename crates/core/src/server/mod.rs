@@ -3671,7 +3671,10 @@ async fn extract_frames(
 /// can pick the stream a job decodes. The probe reads container metadata
 /// only: `-count_frames` would decode the whole file, which alone can exceed
 /// the extraction budget on long or 4K sources.
-fn preview_probe_args(video_path: &str) -> [&str; 9] {
+fn preview_probe_args(video_path: &str) -> Vec<String> {
+    let video_path = crate::subprocess::positional_path(StdPath::new(video_path))
+        .to_string_lossy()
+        .into_owned();
     [
         "-v",
         "error",
@@ -3682,8 +3685,10 @@ fn preview_probe_args(video_path: &str) -> [&str; 9] {
          stream_disposition=default,attached_pic:format=duration",
         "-of",
         "json",
-        video_path,
+        &video_path,
     ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// Frame count used when the preview probe gives nothing usable.
@@ -4771,7 +4776,7 @@ mod tests {
     #[test]
     fn preview_probe_reads_container_metadata_without_decoding() {
         let args = preview_probe_args("/media/input.mkv");
-        assert!(!args.contains(&"-count_frames"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-count_frames"), "{args:?}");
         assert!(
             args.windows(2).any(|pair| pair
                 == [
@@ -4783,8 +4788,14 @@ mod tests {
         );
         // Every video stream is listed so the preview can pick the one jobs decode.
         assert!(args.windows(2).any(|pair| pair == ["-select_streams", "v"]));
-        assert_eq!(args.last(), Some(&"/media/input.mkv"));
+        assert_eq!(args.last().map(String::as_str), Some("/media/input.mkv"));
         assert!(PREVIEW_PROBE_TIMEOUT < preview_cache::EXTRACTION_TIMEOUT);
+    }
+
+    #[test]
+    fn preview_probe_keeps_an_option_like_relative_path_a_path() {
+        let args = preview_probe_args("-clip.mkv");
+        assert_eq!(args.last().map(String::as_str), Some("./-clip.mkv"));
     }
 
     #[test]
