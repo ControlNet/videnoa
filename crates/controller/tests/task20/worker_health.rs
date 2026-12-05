@@ -421,3 +421,89 @@ async fn finished_probe_does_not_hold_the_shutdown_drain() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lowered_health_cadence_still_refreshes_the_catalog() -> TestResult {
+    // Given: a health service started with a 3 s cadence against an online worker.
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let registered = fixture.register_worker(&worker, "cadence-change").await?;
+    fixture.crash().await?;
+    sqlx::query("UPDATE workers SET next_health_check_at_ms = NULL WHERE id = ?")
+        .bind(registered.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    let scheduler = videnoa_controller::scheduler::Scheduler::load(fixture.store.clone())?;
+    let set_health_seconds = |seconds| {
+        let scheduler = scheduler.clone();
+        let store = fixture.store.clone();
+        async move {
+            let settings = store.config_manager().settings()?;
+            let mut timeouts = settings.timeouts;
+            timeouts.health_seconds = seconds;
+            scheduler
+                .update_settings(videnoa_controller::persistence::SettingsUpdate {
+                    expected_version: settings.version,
+                    scheduler: settings.scheduler,
+                    timeouts,
+                    retry: settings.retry,
+                    updated_at: chrono::Utc::now(),
+                })
+                .await?;
+            TestResult::Ok(())
+        }
+    };
+    set_health_seconds(3).await?;
+    let probed = worker.counters().await.get(Route::Workflows);
+    let shutdown = videnoa_controller::recovery::ShutdownCoordinator::new();
+    // Kept alive: a closed wakeup channel stops the service.
+    let events = videnoa_controller::operations::EventHub::new();
+    let service = videnoa_controller::workers::WorkerHealthService::new(
+        fixture.store.clone(),
+        scheduler.runtime_settings().clone(),
+        videnoa_controller::remote::PayloadLimits::new(1024 * 1024, 4096)?,
+        shutdown.clone(),
+        &events,
+    );
+    let health = tokio::spawn(service.run());
+    wait_for(|| async { (worker.counters().await.get(Route::Workflows) > probed).then_some(()) })
+        .await?;
+
+    // When: the operator lowers the cadence, the catalog is fetched once
+    // more, and then the worker's catalog changes.
+    set_health_seconds(1).await?;
+    let probed = worker.counters().await.get(Route::Workflows);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while worker.counters().await.get(Route::Workflows) == probed {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("the catalog was not fetched again"))?;
+    for route in [Route::Workflows, Route::Presets] {
+        worker
+            .set_fault(Fault::Response(ResponseFault {
+                route,
+                status: 200,
+                body: b"[]".to_vec(),
+            }))
+            .await;
+    }
+
+    // Then: the cached catalog expires and the changed one is stored.
+    let changed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = fixture.store.worker(registered.id).await?.expect("worker");
+            if record.capabilities.workflows.is_empty() {
+                return TestResult::Ok(record);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("the cached catalog was never refreshed"))??;
+    assert!(changed.online);
+    shutdown.stop_stage_intake();
+    health.await??;
+    Ok(())
+}

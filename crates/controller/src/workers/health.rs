@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 use crate::domain::{WorkerCapabilities, WorkerId};
 use crate::operations::EventHub;
@@ -72,13 +72,19 @@ impl WorkerHealthService {
     /// Returns when worker persistence fails or a probe task terminates unexpectedly.
     pub async fn run(mut self) -> Result<(), WorkerHealthError> {
         let cancellation = self.shutdown.cancellation_token();
-        let cadence = self.health_cadence();
+        let mut cadence = self.health_cadence();
         let mut cache = CapabilityCache::new(SystemClock::new(), cadence);
-        let mut poll = interval(cadence);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        poll.tick().await;
+        let mut poll = ticker(cadence);
 
         loop {
+            // The cadence is a live setting: follow it, and keep the catalog
+            // lifetime equal to it.
+            let live = self.health_cadence();
+            if live != cadence {
+                cadence = live;
+                cache = CapabilityCache::new(SystemClock::new(), cadence);
+                poll = ticker(cadence);
+            }
             self.refresh_due(&mut cache).await?;
             tokio::select! {
                 () = cancellation.cancelled() => return Ok(()),
@@ -161,15 +167,25 @@ impl WorkerHealthService {
             return Ok(());
         };
         let (update, catalog) = match outcome {
-            ProbeOutcome::Healthy { worker, catalog } => (
+            ProbeOutcome::Healthy {
+                worker,
+                catalog,
+                fetched,
+            } => (
                 WorkerHealthUpdate {
                     id: worker.id,
                     expected_version: worker.version,
                     online: true,
-                    capabilities: WorkerCapabilities {
-                        workflows: catalog.eligible_workflows(),
-                        invalid_workflows: catalog.invalid_workflows(),
-                        refreshed_at: Some(now),
+                    // A cached catalog is the one already stored, with the
+                    // time it was really fetched.
+                    capabilities: if fetched {
+                        WorkerCapabilities {
+                            workflows: catalog.eligible_workflows(),
+                            invalid_workflows: catalog.invalid_workflows(),
+                            refreshed_at: Some(now),
+                        }
+                    } else {
+                        worker.capabilities.clone()
                     },
                     last_seen_at: Some(now),
                     health_retry_count: 0,
@@ -177,7 +193,9 @@ impl WorkerHealthService {
                     last_error: None,
                     updated_at: now,
                 },
-                Some(catalog),
+                // Re-inserting a cached catalog would renew its lifetime, so
+                // it would never be fetched again.
+                fetched.then_some(catalog),
             ),
             ProbeOutcome::Failed { worker, failure } => {
                 cache.invalidate(&worker.api_url, failure.invalidation());
@@ -244,6 +262,13 @@ impl WorkerHealthService {
     fn health_cadence(&self) -> Duration {
         Duration::from_secs(self.runtime_settings.timeout_settings().health_seconds)
     }
+}
+
+/// Ticks every `cadence`, starting one `cadence` from now.
+fn ticker(cadence: Duration) -> Interval {
+    let mut poll = interval_at(Instant::now() + cadence, cadence);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    poll
 }
 
 fn due(worker: &WorkerRecord, now: DateTime<Utc>) -> bool {

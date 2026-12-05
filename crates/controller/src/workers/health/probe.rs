@@ -12,6 +12,8 @@ pub(super) enum ProbeOutcome {
     Healthy {
         worker: WorkerRecord,
         catalog: CompatibilityCatalog,
+        /// Whether the catalog was fetched now rather than taken from the cache.
+        fetched: bool,
     },
     Failed {
         worker: WorkerRecord,
@@ -117,6 +119,7 @@ pub(super) async fn probe(
             };
         }
     }
+    let fetched = cached.is_none();
     let catalog = match cached {
         Some(catalog) => catalog,
         None => match client.capabilities().await {
@@ -130,7 +133,11 @@ pub(super) async fn probe(
             }
         },
     };
-    ProbeOutcome::Healthy { worker, catalog }
+    ProbeOutcome::Healthy {
+        worker,
+        catalog,
+        fetched,
+    }
 }
 
 fn classify_error(error: &VidenoaClientError, fallback: ProbeFailure) -> ProbeFailure {
