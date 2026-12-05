@@ -109,8 +109,11 @@ impl TempWorkspace {
         })
     }
 
-    pub(crate) async fn remove_all(&self) -> Result<(), PathError> {
+    /// Consumes the workspace: Windows opens directories without `FILE_SHARE_DELETE`,
+    /// so the workspace's own handle must be closed before the directory is removed.
+    pub(crate) async fn remove_all(self) -> Result<(), PathError> {
         self.current_directory()?;
+        drop(self.directory);
         let root = self.root.clone_directory()?;
         let sync_root = root
             .try_clone()

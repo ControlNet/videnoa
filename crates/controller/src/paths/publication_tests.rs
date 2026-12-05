@@ -295,6 +295,25 @@ async fn temp_artifact_parent_sync_and_rename_succeed() -> Result<(), Box<dyn st
     Ok(())
 }
 
+// Windows refuses to delete a directory while its own handle is still open.
+#[tokio::test]
+async fn temp_workspace_removal_deletes_its_directory() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let task = TaskId::random();
+    let workspace = fixture
+        .capabilities
+        .temp_workspace(task, true)?
+        .ok_or_else(|| std::io::Error::other("temporary workspace was not created"))?;
+    let artifact = workspace.artifact("output.bin.part")?;
+    artifact.create_truncated()?.write_all(b"partial")?;
+    drop(artifact);
+
+    workspace.remove_all().await?;
+
+    assert!(fixture.capabilities.temp_workspace(task, false)?.is_none());
+    Ok(())
+}
+
 #[test]
 fn copy_destination_created_by_someone_else_is_an_existing_output(
 ) -> Result<(), Box<dyn std::error::Error>> {
