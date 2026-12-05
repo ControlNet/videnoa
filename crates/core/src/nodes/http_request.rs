@@ -236,6 +236,7 @@ impl Node for HttpRequestNode {
                 body.clone(),
                 max_response_bytes,
                 &request_context,
+                ctx,
             ) {
                 Ok(outputs) => return Ok(outputs),
                 Err(attempt_error) => {
@@ -277,6 +278,7 @@ fn execute_once(
     body: String,
     max_response_bytes: usize,
     request_context: &str,
+    ctx: &ExecutionContext,
 ) -> std::result::Result<HashMap<String, PortData>, RequestAttemptError> {
     let resend_safe = is_idempotent(&method);
     let attempt_redirected = redirect_tracker.begin_attempt();
@@ -312,8 +314,11 @@ fn execute_once(
         .to_string();
     let response_url = response.url().to_string();
 
-    let response_body =
-        read_response_body_limited(&mut response, max_response_bytes).map_err(|err| {
+    let response_body = read_response_body_limited(&mut response, max_response_bytes, ctx)
+        .map_err(|err| {
+            if crate::node::is_cancellation(&err) {
+                return RequestAttemptError::fatal(err);
+            }
             let wrapped = anyhow!(
                 "HttpRequest failed reading body for {}: {}",
                 request_context,
@@ -413,11 +418,13 @@ fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
 fn read_response_body_limited(
     response: &mut reqwest::blocking::Response,
     max_response_bytes: usize,
+    ctx: &ExecutionContext,
 ) -> Result<String> {
     let mut bytes = Vec::with_capacity(max_response_bytes.min(16 * 1024));
     let mut buffer = [0u8; 8192];
 
     loop {
+        ctx.check_cancelled()?;
         let read_count = response
             .read(&mut buffer)
             .context("failed to read HTTP response body")?;
@@ -1305,5 +1312,48 @@ mod tests {
             !msg.contains("user") && !msg.contains("pa55"),
             "error must not leak URL credentials: {msg}"
         );
+    }
+
+    #[test]
+    fn test_http_request_cancel_stops_reading_the_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (first_sent_tx, first_sent_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd",
+            );
+            let _ = stream.flush();
+            first_sent_tx.send(()).unwrap();
+            // The rest of the body arrives only after the job was cancelled.
+            let _ = cancelled_rx.recv();
+            let _ = stream.write_all(b"efghij");
+            let _ = stream.flush();
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_sent_rx.recv().unwrap();
+            cancel_tx.send(true).unwrap();
+            cancelled_tx.send(()).unwrap();
+        });
+
+        let inputs = HashMap::from([
+            ("url".to_string(), PortData::Str(format!("http://{addr}/"))),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        canceller.join().unwrap();
+        server.join().unwrap();
+
+        let error = result.err().expect("a cancelled read must not complete");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
     }
 }
