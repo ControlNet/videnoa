@@ -21,8 +21,8 @@ impl AuthService {
         now: DateTime<Utc>,
     ) -> Result<IssuedSession, AuthError> {
         let policy = self.policy();
-        let absolute_expires_at = now + duration(policy.session_absolute)?;
-        let idle_expires_at = now + duration(policy.session_idle)?;
+        let absolute_expires_at = deadline(now, policy.session_absolute)?;
+        let idle_expires_at = deadline(now, policy.session_idle)?;
         let password_hash_fingerprint =
             policy_fingerprint(password_hash_fingerprint, policy.secure_cookie);
         let token = random_secret();
@@ -64,9 +64,9 @@ impl AuthService {
         now: DateTime<Utc>,
     ) -> Result<SessionRecord, AuthError> {
         let mut session = self.valid_session(token, now).await?;
-        let idle = duration(self.policy().session_idle)?;
+        let idle_expires_at = deadline(now, self.policy().session_idle)?;
         session.last_used_at = now;
-        session.idle_expires_at = std::cmp::min(now + idle, session.absolute_expires_at);
+        session.idle_expires_at = std::cmp::min(idle_expires_at, session.absolute_expires_at);
         if !self
             .inner
             .store
@@ -109,7 +109,7 @@ impl AuthService {
         let policy = self.policy();
         session.absolute_expires_at = std::cmp::min(
             session.absolute_expires_at,
-            session.created_at + duration(policy.session_absolute)?,
+            deadline(session.created_at, policy.session_absolute)?,
         );
         let current_fingerprint = policy_fingerprint(current.fingerprint(), policy.secure_cookie);
         let fingerprint_matches = bool::from(
@@ -196,6 +196,16 @@ impl AuthService {
                 .ct_eq(digest(csrf.as_bytes()).as_bytes()),
         )
     }
+}
+
+/// `start + lifetime`, or [`AuthError::InvalidLifetime`] past chrono's date range.
+fn deadline(
+    start: DateTime<Utc>,
+    lifetime: std::time::Duration,
+) -> Result<DateTime<Utc>, AuthError> {
+    start
+        .checked_add_signed(duration(lifetime)?)
+        .ok_or(AuthError::InvalidLifetime)
 }
 
 fn random_secret() -> String {
