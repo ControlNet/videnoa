@@ -76,7 +76,7 @@ validate_linux_binary() {
   file "$binary" | grep -q 'ELF 64-bit.*x86-64' \
     || die "Controller binary is not a Linux x86_64 executable: $binary"
   local actual_version
-  actual_version="$($binary --version 2>&1)" \
+  actual_version="$("$binary" --version 2>&1)" \
     || die "Controller binary version command failed: $binary --version"
   [[ "$actual_version" == "videnoa-controller $version" ]] \
     || die "binary version mismatch: expected 'videnoa-controller $version', got '$actual_version'"

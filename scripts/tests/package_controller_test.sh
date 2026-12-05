@@ -81,6 +81,12 @@ main() {
   [[ "$actual_manifest" == "$expected_manifest" ]] || fail "unexpected archive manifest: $actual_manifest"
   "$PACKAGE_SCRIPT" --verify-archive "$archive_a"
 
+  mkdir "$temporary/with space"
+  cp "$binary" "$temporary/with space/videnoa-controller"
+  "$PACKAGE_SCRIPT" --binary-path "$temporary/with space/videnoa-controller" \
+    --output-dir "$temporary/out-a" --force >/dev/null \
+    || fail "a binary path with a space was rejected"
+
   make_binary "$temporary/wrong-version" "9.9.9"
   assert_fails_with "binary version mismatch" \
     "$PACKAGE_SCRIPT" --binary-path "$temporary/wrong-version" --output-dir "$temporary/out-a" --force
