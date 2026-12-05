@@ -1,0 +1,100 @@
+# Antigravity (agy) review, verified (2026-12-05)
+
+An `agy` (Antigravity CLI, Gemini 4 Neon xhigh) read-only review of `dev` at
+`9a7cb6f` reported 66 findings (4 P0, 26 P1, 31 P2, 5 bundled P3). Seven
+read-only subagents checked every item against the code. Most severities were
+overstated; several items were false. Nothing below is fixed yet.
+
+## Confirmed, by real severity
+
+### P1
+
+- **Windows Worker paths (#2).** `crates/controller/src/remote/paths.rs`
+  `sibling_output_path` splits only on `/`; a Windows Worker reports `\`
+  paths (`crates/core/src/server/files.rs`), so the Controller sends a bare
+  `output.<ext>`, the Worker writes into its cwd and the download 404s. Every
+  task with a Linux Controller and a Windows Worker fails. The protocol does
+  not carry the Worker's path style.
+- **Windows Controller directory sync (#8.1).** The Windows directory sync
+  calls `sync_all` (FlushFileBuffers) on a directory cap-std opened
+  read-only: access denied, so every download fails at the evidence sync.
+  `videnoa-controller-task-12.md` said Windows directory sync is a no-op;
+  `cebf70a`/`ac9f105` replaced that. Same platform: `TempWorkspace::remove_all`
+  holds its own handle on the directory it deletes (sharing violation, #8.2,
+  P2); `RootedOutput::prepare_publication` skips `missing_directories` (#3,
+  P2, latent behind #8.1); `config/private.rs` `canonical != path` rejects
+  every plain Windows data/cache dir such as `D:\videnoa` because
+  `canonicalize` returns `\\?\` (not in the agy report).
+  Root cause: Controller Rust tests run only on Linux CI.
+- **Worker Bearer cache oracle (#1).** After 5 failures from a peer, a wrong
+  password gets 429 without Argon2 while the right one still gets 200 from the
+  cached hash (`crates/core/src/server/auth/mod.rs`). Fix: check the limiter
+  before the cache, as the Controller's `LoginLimiter` does. This reverses
+  `worker-bearer-auth-correction-2026-09-07.md`, so it needs the owner's call.
+
+### P2
+
+- iroh tunnel: all 64 connection permits are taken before authentication with
+  no deadline, and rejected streams do not close the connection
+  (`crates/transport/src/tunnel.rs`, #7). Fix: auth deadline per connection,
+  close on rejection. A per-peer cap is useless (identities are free).
+- Cancel during `/api/run` plus a 4xx leaks `submission_owner`; the task keeps
+  its compute slot until restart (#4a). Must ship together with any fix that
+  makes `fail()` return `Conflict` for a requested cancel (#12/#4b).
+- Disabled (draining) workers are never probed; after 5 failures
+  `next_health_check_at` becomes None and their tasks freeze, across restarts
+  (`recovery/worker.rs`, #15a).
+- A directory fsync error during publication is fatal and recovery repeats it
+  on every start: crash loop (#13a).
+- A body dropped after the 201 headers of `POST /api/run` is classed
+  `MalformedPayload`; the task fails ambiguous and the GPU job runs unwatched
+  (#16). Fix in `run()` only; a test pins truncated downloads to
+  `MalformedPayload`.
+- `session_*_seconds` accept huge values; chrono `+` then panics on every
+  login/cookie request, larger values break the next start (#14). Bound both
+  validators (keep above 31,536,000, used by task14) and use
+  `checked_add_signed` in `auth/session.rs`.
+- controller-web: ky 1.14 `TimeoutError` is not an `HTTPError`, so a timed-out
+  manual task is not marked uncertain and a second click creates a duplicate
+  (#26).
+- web: deleting a non-last WorkflowInput/Output port remaps edges by position
+  and keeps edges on the deleted port (#28).
+- web: the Save button sits inside the Save-as `PopoverTrigger`, so Save also
+  opens Save-as (#58.3; from the Radix source, not clicked in a browser).
+
+### Cheap P3 fixes worth bundling
+
+- `StringTemplate`: an outer JSON `{` swallows `{str0}` (#54).
+- `registry.rs:110` ignores Print `value_type` (#22).
+- `keep_encoded_video` does not rename `.videnoa-direct` (#20).
+- ffmpeg `\r` progress accumulates in `StderrTail` (~0.9 MB/h): add
+  `-nostats` (#21).
+- Rescale preview factor is uncapped; 50-100x allocates tens of GB and can
+  abort the Worker (#50, the only process crash found in the nodes).
+- `release.yaml` summaries use `\\` + backtick, so bash runs `v0.1.11\` as a
+  command (#24; visible in the v0.1.11 release log, job stays green).
+- Packaging scripts do not set `VIDENOA_WEB_PREBUILT=1`, so the frontend is
+  rebuilt (#60.1); core `build.rs` misses the two `tsconfig.*.json` paths.
+- `scripts/sync_icons.py` puts `-background none` after the SVG input, so
+  committed icons have white corners.
+- Controller shutdown waits on `close_tx.closed()` with no deadline (#37); a
+  finished health probe holds its permit through the drain, so drain always
+  waits 30 s (#5.1, must not be fixed by polling `runtime`, see #5.3).
+- `download`/`delete_file` skip `forbidden()` for 403 (#64).
+
+Decisions for the owner: #1 above; Docker Worker image runs as root (#61.2:
+switching user makes existing root-owned `./data` and `./trt_cache` mounts
+unwritable).
+
+## False or not reproducible
+
+#5.3, #8.3, #13d, #17, #39, #46.2, #47b, #64 split Cookie headers and
+`touch_session`, #57.1 `endpoint_id`. #24 is not an injection risk: only
+maintainers can trigger it. #19 (CLI option injection) needs an operator-typed
+relative path starting with `-`; the Controller always sends absolute paths.
+
+## Process notes
+
+- Herdr `agent read` returns about 1000 lines; ask agy to write a long report
+  to a file. agy shows `idle` while its subagents still run; wait until its
+  status area lists no `Agent(` rows.
