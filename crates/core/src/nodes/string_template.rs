@@ -151,6 +151,14 @@ fn render_template_v1(
                 let end = cursor + 1 + end_rel;
                 let token = &template[cursor + 1..end];
 
+                // Another `{` opens before this one closes, as in a JSON body
+                // like `{"file": "{str0}"}`: this `{` is literal text.
+                if token.contains('{') {
+                    result.push('{');
+                    cursor += 1;
+                    continue;
+                }
+
                 if let Some(index) = parse_placeholder_index(token) {
                     let port_name = format!("str{index}");
 
@@ -361,6 +369,30 @@ mod tests {
         match outputs.get("value") {
             Some(PortData::Str(value)) => assert_eq!(value, "prefix-A-{str1}"),
             _ => panic!("expected rendered string output"),
+        }
+    }
+
+    #[test]
+    fn test_placeholder_inside_literal_braces_is_substituted() {
+        for strict in [true, false] {
+            let mut node = StringTemplateNode::new();
+            let inputs = HashMap::from([
+                ("num_input".to_string(), PortData::Int(1)),
+                (
+                    "template".to_string(),
+                    PortData::Str(r#"{"file": "{str0}"}"#.to_string()),
+                ),
+                ("strict".to_string(), PortData::Bool(strict)),
+                ("str0".to_string(), PortData::Str("a.mkv".to_string())),
+            ]);
+
+            let outputs = node
+                .execute(&inputs, &ExecutionContext::default())
+                .expect("a JSON body with a placeholder should render");
+            match outputs.get("value") {
+                Some(PortData::Str(value)) => assert_eq!(value, r#"{"file": "a.mkv"}"#),
+                _ => panic!("expected rendered string output"),
+            }
         }
     }
 
