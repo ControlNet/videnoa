@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(
-	path.dirname(new URL(import.meta.url).pathname),
+	path.dirname(fileURLToPath(import.meta.url)),
 	"../..",
 );
 const require = createRequire(
