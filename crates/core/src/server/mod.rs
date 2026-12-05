@@ -655,13 +655,17 @@ impl AppState {
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .value()
             .clone();
-        let guard = Arc::clone(&mutex).lock_owned().await;
-        IdempotencyKeyGuard {
+        // Built before waiting, so a caller cancelled while waiting still runs
+        // the pruning Drop. The pending lock future, declared later, is
+        // dropped first and releases its own reference.
+        let mut entry = IdempotencyKeyGuard {
             state: self,
             key: key.to_owned(),
             mutex,
-            _guard: Some(guard),
-        }
+            _guard: None,
+        };
+        entry._guard = Some(Arc::clone(&entry.mutex).lock_owned().await);
+        entry
     }
 
     fn is_creating_job(&self, job_id: &str) -> bool {
@@ -10848,6 +10852,21 @@ mod tests {
         let percent =
             compute_cpu_util_percent(previous, current).expect("deltas should produce percent");
         assert!((percent - 70.0).abs() < 1e-6);
+    }
+
+    /// A waiter dropped after the lock was handed to it, before it ran again,
+    /// must not leave the key's entry behind.
+    #[tokio::test]
+    async fn cancelled_idempotency_key_waiter_does_not_leak_the_lock_entry() {
+        let state = test_state();
+        let holder = state.lock_idempotency_key("leak-key").await;
+        let mut waiter = Box::pin(state.lock_idempotency_key("leak-key"));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(waiter.as_mut(), &mut context).is_pending());
+        // Hands the lock to the queued waiter, which is never polled again.
+        drop(holder);
+        drop(waiter);
+        assert!(state.inner.idempotency_key_locks.is_empty());
     }
 
     /// A hung driver makes nvidia-smi hang; the query gives up instead.
