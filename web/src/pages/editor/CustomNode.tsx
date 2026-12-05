@@ -91,7 +91,9 @@ function ensureCache(): Promise<void> {
       cachedModels = models;
     })
     .catch(() => {
-      cachedModels = [];
+      // Leave the cache empty so the next node to mount asks again: a
+      // failure here is usually a Worker restart, not "no models".
+      fetchPromise = null;
     });
   return fetchPromise;
 }
