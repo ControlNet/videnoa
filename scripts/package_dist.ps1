@@ -36,7 +36,8 @@ Options:
   -Repo <owner/name>       GitHub repository (default: ControlNet/videnoa)
   -ReleaseTag <tag>        Release tag for large assets (default: misc)
   -Platform <auto|linux64|win64>
-                           Asset platform selector (default: win64)
+                           Asset platform selector (default: win64).
+                           linux64 is refused: use scripts/package_dist.sh
   -OutputDir <path>        Parent directory for output folder "videnoa" (default: current directory)
   -WorkDir <path>          Working directory (default: temporary directory)
   -SourceDir <path>        Use a local source checkout instead of cloning from GitHub
@@ -617,12 +618,8 @@ $resolvedPlatform = Resolve-Platform -InputPlatform $Platform
 
 switch ($resolvedPlatform) {
     'linux64' {
-        $binAsset = 'bin_linux64.zip'
-        $libPart1 = 'lib_linux64.zip.001'
-        $libPart2 = 'lib_linux64.zip.002'
-        $exeSuffix = ''
-        $distBinaryName = 'videnoa'
-        $distDesktopBinaryName = 'videnoa-desktop'
+        # This script does not add the cuDNN libraries a Linux bundle needs.
+        Fail 'linux64 bundles are built by scripts/package_dist.sh'
     }
     'win64' {
         $binAsset = 'bin_win64.zip'
