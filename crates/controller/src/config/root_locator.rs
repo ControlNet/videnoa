@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use super::{private, ConfigError};
+use super::{atomic_file, private, ConfigError};
 
 const LOCATOR_FILE: &str = ".videnoa-data-root.toml";
 const LOCATOR_PENDING: &str = ".videnoa-data-root.toml.pending";
@@ -209,9 +209,7 @@ fn replace_private_file(
             std::io::Error::other("private file has no parent"),
         )
     })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_error(parent.to_path_buf(), error))
+    atomic_file::sync_directory(parent).map_err(|error| io_error(parent.to_path_buf(), error))
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> {
@@ -266,8 +264,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             });
         }
     }
-    File::open(destination)
-        .and_then(|directory| directory.sync_all())
+    atomic_file::sync_directory(destination)
         .map_err(|error| io_error(destination.to_path_buf(), error))
 }
 
