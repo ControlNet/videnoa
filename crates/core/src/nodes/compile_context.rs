@@ -833,7 +833,8 @@ impl CompileContext for VideoCompileContext {
             extract_metadata(&probe, &source_path).context("failed to parse input metadata")?;
 
         let (fps_num, fps_den) = fps_to_rational(video_info.fps);
-        let total_frames = estimate_total_frames(&source_path, video_info.fps);
+        let total_frames =
+            estimate_total_frames(&source_path, video_info.stream_index, video_info.fps);
 
         let mut decoder = VideoDecoder::new(&source_path, &video_info, Some("none"))
             .context("failed to create video decoder")?;
@@ -1320,20 +1321,28 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn estimate_total_frames(input: &Path, fps: f64) -> Option<u64> {
+/// FFprobe arguments that read the frame count of the decoded video stream,
+/// by its absolute index: `v:0` can be cover art.
+fn total_frames_probe_args(stream_index: usize) -> Vec<String> {
+    [
+        "-v",
+        "quiet",
+        "-select_streams",
+        &stream_index.to_string(),
+        "-show_entries",
+        "stream=nb_frames,duration",
+        "-show_entries",
+        "format=duration",
+        "-print_format",
+        "json",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn estimate_total_frames(input: &Path, stream_index: usize, fps: f64) -> Option<u64> {
     let output = crate::runtime::command_for("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=nb_frames,duration",
-            "-show_entries",
-            "format=duration",
-            "-print_format",
-            "json",
-        ])
+        .args(total_frames_probe_args(stream_index))
         .arg(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1455,6 +1464,17 @@ mod tests {
     fn test_video_compile_context_fi_only() {
         assert_eq!(fi_stage_count(ModelFormat::ThreeInput, false), 1);
         assert_eq!(fi_stage_count(ModelFormat::Concatenated, false), 3);
+    }
+
+    #[test]
+    fn total_frame_probe_selects_the_decoded_video_stream() {
+        // Cover art can be the first video stream; the decoded one is not.
+        let args = total_frames_probe_args(2);
+        let select = args
+            .iter()
+            .position(|arg| arg == "-select_streams")
+            .unwrap();
+        assert_eq!(args[select + 1], "2");
     }
 
     #[test]

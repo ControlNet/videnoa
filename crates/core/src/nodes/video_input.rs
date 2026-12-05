@@ -271,10 +271,19 @@ pub fn extract_metadata(
         (width, height)
     };
 
-    let fps_str = video_stream
-        .r_frame_rate
-        .as_deref()
-        .or(video_stream.avg_frame_rate.as_deref())
+    // A stream can report r_frame_rate "0/0" next to a valid avg_frame_rate.
+    let is_usable_rate =
+        |rate: &&str| parse_frame_rate(rate).is_some_and(|fps| fps.is_finite() && fps > 0.0);
+    let r_frame_rate = video_stream.r_frame_rate.as_deref();
+    let fps_str = r_frame_rate
+        .filter(is_usable_rate)
+        .or_else(|| {
+            video_stream
+                .avg_frame_rate
+                .as_deref()
+                .filter(is_usable_rate)
+        })
+        .or(r_frame_rate)
         .unwrap_or("0/0");
     let fps = parse_frame_rate(fps_str).unwrap_or(0.0);
     if fps <= 0.0 {
@@ -1089,6 +1098,34 @@ pub(crate) mod tests {
         assert!((metadata.chapters[0].end_time - 89.964).abs() < 0.001);
         assert_eq!(metadata.chapters[0].title.as_deref(), Some("Opening"));
         assert_eq!(metadata.chapters[1].title.as_deref(), Some("Episode"));
+    }
+
+    fn single_video_stream_probe(stream_fields: &str) -> FfprobeOutput {
+        let json = format!(
+            r#"{{
+            "streams": [{{
+                "index": 0,
+                "codec_name": "h264",
+                "codec_type": "video",
+                "pix_fmt": "yuv420p",
+                {stream_fields},
+                "tags": {{}}, "disposition": {{}}
+            }}],
+            "chapters": [],
+            "format": {{ "format_name": "matroska,webm", "tags": {{}} }}
+        }}"#
+        );
+        parse_ffprobe_json(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn test_zero_r_frame_rate_falls_back_to_avg_frame_rate() {
+        let probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "0/0", "avg_frame_rate": "25/1""#,
+        );
+        let (video_info, _) = extract_metadata(&probe, &test_mkv_path()).unwrap();
+        assert_eq!(video_info.fps, 25.0);
     }
 
     #[test]
