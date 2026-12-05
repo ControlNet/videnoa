@@ -18,6 +18,10 @@ use crate::{Identity, Network};
 const ALPN: &[u8] = iroh_proxy_utils::ALPN;
 const TARGET: &str = "videnoa.internal:80";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may stay open before one of its streams is
+/// authorized. Longer than one CONNECT admission, which takes up to
+/// `HANDSHAKE_TIMEOUT`.
+const AUTH_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_HEADERS: usize = 8192;
 
 pub type Authorizer = Arc<
@@ -81,7 +85,7 @@ impl Server {
             .alpns(vec![ALPN.to_vec()])
             .bind()
             .await?;
-        Self::with_endpoint(endpoint, target, auth, peers)
+        Self::with_endpoint(endpoint, target, auth, peers, AUTH_DEADLINE)
     }
 
     fn with_endpoint(
@@ -89,6 +93,7 @@ impl Server {
         target: SocketAddr,
         auth: Authorizer,
         peers: PeerMap,
+        auth_deadline: Duration,
     ) -> Result<Self> {
         anyhow::ensure!(
             target.ip().is_loopback(),
@@ -121,25 +126,41 @@ impl Server {
                         result = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => result,
                     };
                     let Ok(Ok(conn)) = connected else { return; };
-                    loop {
+                    // A connection holds its permit on credit until one of its
+                    // streams is authorized: it must authorize one before the
+                    // deadline, and a rejected stream closes it (see serve_stream).
+                    let authorized = CancellationToken::new();
+                    let expired = {
+                        let authorized = authorized.clone();
+                        async move {
+                            tokio::select! {
+                                _ = tokio::time::sleep(auth_deadline) => {},
+                                _ = authorized.cancelled() => std::future::pending().await,
+                            }
+                        }
+                    };
+                    tokio::pin!(expired);
+                    let reason: &[u8] = loop {
                         let stream = tokio::select! {
-                            _ = stop.cancelled() => break,
-                            stream = conn.accept_bi() => match stream { Ok(v) => v, Err(_) => break },
+                            _ = stop.cancelled() => break b"service stopped",
+                            _ = &mut expired => break b"tunnel authentication timed out",
+                            stream = conn.accept_bi() => match stream { Ok(v) => v, Err(_) => break b"service stopped" },
                         };
                         let Ok(permit) = streams.clone().try_acquire_owned() else { drop(stream); continue; };
                         let auth = auth.clone();
                         let peers = peers.clone();
                         let stop = stop.clone();
-                        let remote = conn.remote_id();
+                        let conn = conn.clone();
+                        let authorized = authorized.clone();
                         tracker_inner.spawn(async move {
                             let _permit = permit;
                             tokio::select! {
                                 _ = stop.cancelled() => {},
-                                _ = serve_stream(stream, remote, target, auth, peers) => {},
+                                _ = serve_stream(stream, conn, authorized, target, auth, peers) => {},
                             }
                         });
-                    }
-                    conn.close(0u32.into(), b"service stopped");
+                    };
+                    conn.close(0u32.into(), reason);
                 });
             }
         });
@@ -183,11 +204,13 @@ async fn read_headers(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> 
 
 async fn serve_stream(
     (mut send, mut recv): (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
-    remote: EndpointId,
+    conn: Connection,
+    authorized: CancellationToken,
     target: SocketAddr,
     auth: Authorizer,
     peers: PeerMap,
 ) -> Result<()> {
+    let remote = conn.remote_id();
     let admission = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let bytes = read_headers(&mut recv)
             .await
@@ -229,8 +252,14 @@ async fn serve_stream(
         let response = format!("HTTP/1.1 {status} Tunnel rejected\r\nContent-Length: 0\r\n\r\n");
         respond(&mut send, response.as_bytes()).await?;
         send.finish()?;
+        if !authorized.is_cancelled() {
+            // Let the rejection arrive before closing, which drops unsent data.
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, send.stopped()).await;
+            conn.close(0u32.into(), b"tunnel rejected");
+        }
         return Ok(());
     }
+    authorized.cancel();
     let socket = if target.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -476,7 +505,8 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
         let target = tcp.local_addr()?;
         let endpoint = Endpoint::bind(iroh::endpoint::presets::Minimal).await?;
-        let server = Server::with_endpoint(endpoint, target, auth, PeerMap::default())?;
+        let server =
+            Server::with_endpoint(endpoint, target, auth, PeerMap::default(), AUTH_DEADLINE)?;
         let root = tempfile::tempdir()?;
         let identity = Identity::open(root.path())?;
         let client = Client {
@@ -553,6 +583,7 @@ mod streaming_tests {
             target,
             auth,
             PeerMap::default(),
+            AUTH_DEADLINE,
         )?;
         let root = tempfile::tempdir()?;
         let client = Client {
@@ -687,6 +718,7 @@ mod permit_exhaustion_tests {
             target,
             auth,
             PeerMap::default(),
+            AUTH_DEADLINE,
         )?;
         let server_addr = server.addr();
 
@@ -1000,6 +1032,100 @@ mod stale_connection_tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         client.shutdown().await;
         worker.close().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authentication_deadline_tests {
+    use super::*;
+    use iroh::endpoint::presets;
+
+    // Synthetic test credential; no production peers.
+    const PASSWORD: &str = "deadline test credential";
+
+    fn authorizer() -> Authorizer {
+        Arc::new(|_, supplied| {
+            Box::pin(async move {
+                if supplied == PASSWORD {
+                    Ok(())
+                } else {
+                    Err(TunnelError::Unauthorized)
+                }
+            })
+        })
+    }
+
+    async fn client(root: &std::path::Path) -> Result<Client> {
+        Ok(Client {
+            endpoint: Endpoint::bind(presets::Minimal).await?,
+            connections: Default::default(),
+            network: Network::default(),
+            _identity: Identity::open(root)?,
+        })
+    }
+
+    #[tokio::test]
+    async fn idle_unauthenticated_connections_lose_their_permits_at_the_deadline() -> Result<()> {
+        // Given: a worker whose connection permits are all held by a peer
+        // that never opens a stream.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = Server::with_endpoint(
+            Endpoint::bind(presets::Minimal).await?,
+            listener.local_addr()?,
+            authorizer(),
+            PeerMap::default(),
+            Duration::from_millis(500),
+        )?;
+        let attacker = Endpoint::bind(presets::Minimal).await?;
+        let mut idle = Vec::new();
+        for _ in 0..64 {
+            idle.push(attacker.connect(server.addr(), ALPN).await?);
+        }
+
+        // When: the authentication deadline passes.
+        // Then: the idle connections are closed, and a real client gets in.
+        for conn in &idle {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed()).await?;
+        }
+        let root = tempfile::tempdir()?;
+        let legit = client(root.path()).await?;
+        legit.tunnel(server.addr(), PASSWORD).await?;
+        legit.shutdown().await;
+        attacker.close().await;
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_stream_closes_a_never_authorized_connection() -> Result<()> {
+        // Given: a worker with a deadline far beyond this test.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = Server::with_endpoint(
+            Endpoint::bind(presets::Minimal).await?,
+            listener.local_addr()?,
+            authorizer(),
+            PeerMap::default(),
+            Duration::from_secs(600),
+        )?;
+        let attacker = Endpoint::bind(presets::Minimal).await?;
+        let conn = attacker.connect(server.addr(), ALPN).await?;
+
+        // When: its first CONNECT carries a wrong password.
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(
+            format!(
+                "CONNECT {TARGET} HTTP/1.1\r\nHost: {TARGET}\r\nProxy-Authorization: Bearer wrong\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+
+        // Then: the 403 still arrives, and the connection is closed.
+        assert!(read_headers(&mut recv).await?.starts_with(b"HTTP/1.1 403"));
+        tokio::time::timeout(Duration::from_secs(5), conn.closed()).await?;
+        attacker.close().await;
+        server.shutdown().await;
         Ok(())
     }
 }
