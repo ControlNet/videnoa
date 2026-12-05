@@ -63,6 +63,17 @@ describe("task live model", () => {
     expect(canMergeTaskUpdate(task, incoming, query)).toBe(false)
   })
 
+  it("merges progress in place under a completion-time sort", () => {
+    // Given: a page sorted by completion time, where an active row has none yet.
+    const query = parseTaskQuery(new URLSearchParams("sort=completed_at"))
+
+    // When: a newer update changes only progress.
+    const incoming = { ...task, version: 4, progress: { ...task.progress, percent: 42 } }
+
+    // Then: the sort key is unchanged, so no page refetch is needed.
+    expect(canMergeTaskUpdate(task, incoming, query)).toBe(true)
+  })
+
   it("matches live updates against Source and Failure Stage filters", () => {
     // Given: a failed manual task inside a server-filtered view.
     const query = parseTaskQuery(new URLSearchParams("source=manual&failure_stage=processing"))
