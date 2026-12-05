@@ -396,10 +396,13 @@ async fn run_server(
         );
     }
     let _ = stop_accepting.send(());
-    // WebSockets and event streams never finish by themselves.
-    if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, server)
-        .await
-        .is_err()
+    // WebSockets and event streams never finish by themselves. Closing iroh
+    // in the same grace tells tunnel peers right away that this worker is gone.
+    if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, async {
+        tokio::join!(server, shutdown_state.shutdown_iroh())
+    })
+    .await
+    .is_err()
     {
         info!("Closing connections that are still open");
     }

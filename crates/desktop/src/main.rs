@@ -17,6 +17,8 @@ use videnoa_core::server::{app_router_with_static, app_state_with_config, AppSta
 
 /// How long closing the app waits for running jobs to stop.
 const JOB_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
+/// How long closing the app then waits for iroh to tell its peers.
+const IROH_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn init_logging(data_dir: std::path::PathBuf) {
     let panic_hook_plan = install_panic_hook(Some(data_dir.as_path()));
@@ -299,5 +301,8 @@ fn stop_jobs(state: AppState) {
                 "Jobs still running at exit; the next start marks them cancelled and removes their staged outputs"
             );
         }
+        // Tell tunnel peers this worker is gone instead of leaving them a
+        // connection that only times out.
+        let _ = tokio::time::timeout(IROH_SHUTDOWN_GRACE, state.shutdown_iroh()).await;
     });
 }
