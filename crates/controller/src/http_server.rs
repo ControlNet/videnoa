@@ -32,6 +32,11 @@ use tower::ServiceExt as _;
 /// including the head of the next request on an idle keep-alive connection.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest time shutdown waits for open connections to finish after asking
+/// them to close. A peer that never sends the body it announced would
+/// otherwise hold shutdown open forever; such connections are abandoned.
+pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Pause after a non-transient accept error such as `EMFILE`, matching axum.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -44,6 +49,7 @@ pub struct HttpServer {
     listener: TcpListener,
     router: Router,
     header_read_timeout: Duration,
+    connection_drain_timeout: Duration,
 }
 
 impl HttpServer {
@@ -53,6 +59,7 @@ impl HttpServer {
             listener,
             router,
             header_read_timeout: HEADER_READ_TIMEOUT,
+            connection_drain_timeout: CONNECTION_DRAIN_TIMEOUT,
         }
     }
 
@@ -60,6 +67,13 @@ impl HttpServer {
     #[must_use]
     pub fn header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
+        self
+    }
+
+    /// Overrides [`CONNECTION_DRAIN_TIMEOUT`], for example to keep tests fast.
+    #[must_use]
+    pub fn connection_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_drain_timeout = timeout;
         self
     }
 
@@ -73,8 +87,9 @@ impl HttpServer {
         Ok(())
     }
 
-    /// Serves until `signal` completes, then stops accepting and waits for
-    /// in-flight connections to finish after asking them to close gracefully.
+    /// Serves until `signal` completes, then stops accepting and waits up to
+    /// [`CONNECTION_DRAIN_TIMEOUT`] for in-flight connections to finish after
+    /// asking them to close gracefully.
     ///
     /// # Errors
     /// Never returns an error; accept errors are logged and retried like
@@ -95,6 +110,7 @@ impl HttpServer {
             listener,
             router,
             header_read_timeout,
+            connection_drain_timeout,
         } = self;
         let mut builder = http1::Builder::new();
         builder
@@ -150,7 +166,15 @@ impl HttpServer {
             "waiting for {} connection(s) to finish",
             close_tx.receiver_count()
         );
-        close_tx.closed().await;
+        if tokio::time::timeout(connection_drain_timeout, close_tx.closed())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "abandoning {} connection(s) still open after shutdown",
+                close_tx.receiver_count()
+            );
+        }
     }
 }
 
