@@ -19,6 +19,15 @@ use crate::scheduler::Scheduler;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The roots as the Controller stored them: on Windows they are the resolved
+/// spelling, not a runner's 8.3 short %TEMP% path.
+fn unchanged_paths(state: &OperationsState) -> SettingsPaths {
+    SettingsPaths {
+        data_root: state.config.paths.data_root.clone(),
+        cache_root: state.config.paths.temp_root.clone(),
+    }
+}
+
 async fn assert_hot_runtime(
     workspace: &TempDir,
     store: &Store,
@@ -310,10 +319,7 @@ async fn toml_failure_changes_neither_runtime_nor_generation() -> TestResult {
     let current = store.config_manager().settings()?;
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -372,10 +378,7 @@ async fn server_change_without_listener_capability_is_rejected_before_commit() -
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -438,10 +441,7 @@ async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> Te
     let current_server = current.server.clone();
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
