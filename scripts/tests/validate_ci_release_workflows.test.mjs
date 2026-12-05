@@ -38,6 +38,20 @@ validateRepositoryWorkflows(repoRoot);
 console.log("[workflow-contracts][positive] complete CI/release matrix: PASS");
 
 {
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const summary = workflow.jobs["release-verify"].steps.find((step) => step.run?.includes("GITHUB_STEP_SUMMARY"));
+	assert.ok(summary, "release-verify: missing step summary");
+	summary.run = summary.run.replace("\\`${RELEASE_TAG}", "\\\\`${RELEASE_TAG}");
+	expectContractFailure("double-escaped backticks run as commands", () => validateReleaseWorkflow(workflow), /release-verify.*single backslash/);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const step = workflow.jobs["release-skipped"].steps[0];
+	step.run = step.run.replace("${RELEASE_TAG}", "${{ needs.version-gate.outputs.tag }}");
+	expectContractFailure("release-skipped interpolates outputs into run", () => validateReleaseWorkflow(workflow), /release-skipped.*env/);
+}
+
+{
 	const workflow = structuredClone(loadWorkflow(unitPath));
 	workflow.jobs["controller-fault-load"].steps = workflow.jobs[
 		"controller-fault-load"

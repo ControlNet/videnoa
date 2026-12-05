@@ -543,13 +543,16 @@ jobs:
     if: needs.version-gate.outputs.publish != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.version-gate.outputs.tag }}
+      RELEASE_PUBLISH: ${{ needs.version-gate.outputs.publish }}
     steps:
       - name: Publish skipped release summary
         run: |
           {
             echo "## Release Outcome"
-            echo "- tag: \\`${{ needs.version-gate.outputs.tag }}\\`"
-            echo "- publish flag: \\`${{ needs.version-gate.outputs.publish }}\\`"
+            echo "- tag: \`${RELEASE_TAG}\`"
+            echo "- publish flag: \`${RELEASE_PUBLISH}\`"
             echo "- result: **skipped**"
             echo
             echo "Action: No release was published because the publish gate evaluated to false (for example existing tag, non-master manual dispatch, or no force override)."
@@ -617,8 +620,8 @@ jobs:
 
           {
             echo "## Release Outcome"
-            echo "- tag: \\`${RELEASE_TAG}\\`"
-            echo "- publish flag: \\`${RELEASE_PUBLISH}\\`"
+            echo "- tag: \`${RELEASE_TAG}\`"
+            echo "- publish flag: \`${RELEASE_PUBLISH}\`"
             echo "- result: **verified**"
             echo
             echo "Checks passed: GitHub release contains Videnoa and Controller assets, and both products' Docker tags are pullable (version + latest)."

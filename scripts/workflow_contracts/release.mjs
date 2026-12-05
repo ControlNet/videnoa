@@ -24,6 +24,12 @@ export function validateReleaseWorkflow(workflow) {
 		"crates/controller/Cargo.toml",
 		"Version mismatch detected across crates",
 	]);
+	for (const step of requireJob(jobs, "release-skipped").steps) {
+		requireValue(
+			!step.run?.includes("${{"),
+			"release-skipped must pass job outputs through env, not run interpolation",
+		);
+	}
 	const quality = requireJob(jobs, "quality-gate");
 	requireNeeds(quality, "quality-gate", ["version-gate"]);
 	requireText(quality, "quality-gate", [
