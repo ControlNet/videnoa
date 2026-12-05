@@ -80,6 +80,9 @@ impl StreamEncoderConfig {
         let mut args: Vec<String> = vec![
             "-nostdin".into(),
             "-y".into(),
+            // Progress records end in `\r`, never `\n`, so they would pile up
+            // as one ever-growing line in the stderr tail.
+            "-nostats".into(),
             "-f".into(),
             "rawvideo".into(),
             "-pix_fmt".into(),
@@ -539,6 +542,8 @@ mod tests {
 
         assert_eq!(args[0], "-nostdin");
         assert_eq!(args[1], "-y");
+        // FFmpeg's `\r`-separated progress would pile up in the stderr tail.
+        assert!(args.contains(&"-nostats".to_string()));
         assert!(args.contains(&"rawvideo".to_string()));
         assert!(args.contains(&"pipe:0".to_string()));
         assert!(args.contains(&"rgb24".to_string()));
