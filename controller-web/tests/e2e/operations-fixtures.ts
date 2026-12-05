@@ -169,7 +169,7 @@ export async function installOperationalApi(page: Page): Promise<OperationalApi>
         await json(route, { worker_id: id, deleted: true })
         return
       }
-      await json(route, { error: { code: "conflict", message: "worker is referenced by tasks", retryable: false, field_errors: [] } }, 409)
+      await json(route, { error: { code: "conflict", message: "worker still has unfinished tasks", retryable: false, field_errors: [] } }, 409)
       return
     }
     if (url.pathname.endsWith("/enable") || url.pathname.endsWith("/disable")) {
