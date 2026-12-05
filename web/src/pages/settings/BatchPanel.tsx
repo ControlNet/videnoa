@@ -605,7 +605,7 @@ export function BatchPanel() {
 							</div>
 							<Link
 								to="/jobs"
-								onClick={() => closeModal()}
+								onClick={() => handleOpenChange(false)}
 								className="inline-block text-xs text-primary hover:underline"
 							>
 								{t("batch.actions.viewJobsPage")}
@@ -615,7 +615,7 @@ export function BatchPanel() {
 				</div>
 
 				<DialogFooter>
-					<Button variant="secondary" onClick={() => closeModal()}>
+					<Button variant="secondary" onClick={() => handleOpenChange(false)}>
 						{t("batch.actions.close")}
 					</Button>
 					<Button

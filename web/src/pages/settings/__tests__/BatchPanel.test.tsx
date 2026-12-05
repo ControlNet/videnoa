@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { submitJob, submitJobWithParams } from "@/api/client";
@@ -318,5 +318,40 @@ describe("BatchPanel", () => {
 			expect(screen.getByText("1 job submitted")).toBeInTheDocument();
 		});
 		expect(submitJob).toHaveBeenCalledTimes(1);
+	});
+
+	it("clears the last error when closed with the Close button", async () => {
+		renderBatchPanel([
+			{ name: "alpha", port_type: "Str" },
+			{ name: "beta", port_type: "Str" },
+		]);
+		fireEvent.change(screen.getByLabelText("alpha values (one per line)"), {
+			target: { value: "a1\na2" },
+		});
+		fireEvent.change(screen.getByLabelText("beta values (one per line)"), {
+			target: { value: "b1" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+		await waitFor(() => {
+			expect(
+				screen.getByText(/1 row has mismatched line counts across ports\./),
+			).toBeInTheDocument();
+		});
+
+		// The footer button, not the dialog's corner X (which already resets).
+		const [footerClose] = screen
+			.getAllByRole("button", { name: "Close" })
+			.filter((button) => !button.className.includes("absolute"));
+		fireEvent.click(footerClose);
+		act(() => {
+			useUIStore.setState({ activeModal: "batch" });
+		});
+
+		expect(
+			await screen.findByLabelText("alpha values (one per line)"),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText(/1 row has mismatched line counts across ports\./),
+		).not.toBeInTheDocument();
 	});
 });
