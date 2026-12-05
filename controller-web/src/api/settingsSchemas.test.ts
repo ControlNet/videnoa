@@ -96,7 +96,7 @@ describe("settings API schemas", () => {
       timeouts: { health_seconds: 604_800, poll_seconds: 604_800, transfer_seconds: 604_800 },
       retry: { initial_seconds: 604_800, maximum_seconds: 604_800, max_attempts: 100 },
       server: { host: "::", port: 65_535 },
-      auth: { secure_cookie: false, session_absolute_seconds: 31_536_000, session_idle_seconds: 2_592_000 },
+      auth: { secure_cookie: false, session_absolute_seconds: 3_153_600_000, session_idle_seconds: 3_153_600_000 },
     }
 
     // When: the update is parsed.
@@ -144,6 +144,7 @@ describe("settings API schemas", () => {
     ["zero absolute session", { auth: { secure_cookie: true, session_absolute_seconds: 0, session_idle_seconds: 1 } }],
     ["excess idle session", { auth: { secure_cookie: true, session_absolute_seconds: 604_800, session_idle_seconds: 604_801 } }],
     ["idle session above absolute", { auth: { secure_cookie: true, session_absolute_seconds: 60, session_idle_seconds: 61 } }],
+    ["absolute session over one hundred years", { auth: { secure_cookie: true, session_absolute_seconds: 3_153_600_001, session_idle_seconds: 60 } }],
     ["non-http relay", { iroh: { relay_urls: ["ftp://relay.example.test"], use_public_relays: false } }],
     ["unparseable relay", { iroh: { relay_urls: ["relay.example.test"], use_public_relays: false } }],
   ]

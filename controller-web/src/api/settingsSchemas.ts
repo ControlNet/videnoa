@@ -2,7 +2,9 @@ import { z } from "zod"
 
 const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
 const positiveU16Schema = z.number().int().min(1).max(65_535)
-const sessionDurationSchema = z.number().int().min(1)
+// One hundred years, the Controller's MAX_SESSION_SECONDS.
+export const MAX_SESSION_SECONDS = 3_153_600_000
+const sessionDurationSchema = z.number().int().min(1).max(MAX_SESSION_SECONDS)
 const durationSchema = z.number().int().min(1).max(604_800)
 
 // Settings groups are read loosely from responses (a newer Controller may add

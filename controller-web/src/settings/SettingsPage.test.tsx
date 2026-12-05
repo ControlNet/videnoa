@@ -80,8 +80,8 @@ describe("Settings page", () => {
       auth: { secure_cookie: false, session_absolute_seconds: 31536000, session_idle_seconds: 2592000 },
       iroh: { relay_urls: [], use_public_relays: false },
     })
-    expect(screen.getByLabelText("Absolute session seconds")).not.toHaveAttribute("max")
-    expect(screen.getByLabelText("Idle session seconds")).not.toHaveAttribute("max")
+    expect(screen.getByLabelText("Absolute session seconds")).toHaveAttribute("max", "3153600000")
+    expect(screen.getByLabelText("Idle session seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.getByLabelText("Concurrent uploads")).toHaveAttribute("min", "1")
     expect(screen.getByLabelText("Transfer timeout seconds")).toHaveAttribute("max", "604800")
     expect(screen.queryByText("/synthetic/workspace")).not.toBeInTheDocument()
