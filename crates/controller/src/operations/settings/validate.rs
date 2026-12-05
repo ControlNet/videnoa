@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::config::{
     AuthConfig, ControllerConfig, IrohConfig, PathConfig, RetryConfig, SchedulerConfig,
-    ServerConfig, TimeoutConfig,
+    ServerConfig, TimeoutConfig, MAX_SESSION_SECONDS,
 };
 use crate::domain::SettingsUpdateRequest;
 
@@ -147,10 +147,10 @@ fn validate_duration(field: &'static str, value: u64) -> Result<(), OperationsEr
 }
 
 fn validate_session_duration(field: &'static str, value: u64) -> Result<(), OperationsError> {
-    if value == 0 {
+    if value == 0 || value > MAX_SESSION_SECONDS {
         return Err(OperationsError::InvalidField(
             field,
-            "value must be greater than zero",
+            "value must be between one second and one hundred years",
         ));
     }
     Ok(())

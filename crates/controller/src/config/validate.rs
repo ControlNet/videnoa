@@ -5,19 +5,19 @@ use std::time::Duration;
 use super::raw::{RawControllerConfig, RawIrohConfig};
 use super::{
     AuthConfig, ConfigError, ControllerConfig, HistoryConfig, IrohConfig, PathConfig, RetryConfig,
-    SchedulerConfig, ServerConfig, TimeoutConfig,
+    SchedulerConfig, ServerConfig, TimeoutConfig, MAX_SESSION_SECONDS,
 };
 
 pub(super) fn build_config(
     raw: &RawControllerConfig,
     workspace: &Path,
 ) -> Result<ControllerConfig, ConfigError> {
-    let session_absolute = positive_duration(
+    let session_absolute = session_duration(
         "auth.session_absolute_seconds",
         raw.auth.session_absolute_seconds,
     )?;
     let session_idle =
-        positive_duration("auth.session_idle_seconds", raw.auth.session_idle_seconds)?;
+        session_duration("auth.session_idle_seconds", raw.auth.session_idle_seconds)?;
     if session_idle > session_absolute {
         return Err(ConfigError::InvalidSessionBounds);
     }
@@ -132,6 +132,17 @@ fn positive_duration(field: &'static str, value: u64) -> Result<Duration, Config
         return Err(ConfigError::ZeroValue { field });
     }
     Ok(Duration::from_secs(value))
+}
+
+fn session_duration(field: &'static str, value: u64) -> Result<Duration, ConfigError> {
+    if value > MAX_SESSION_SECONDS {
+        return Err(ConfigError::NumericOverflow {
+            field,
+            value,
+            maximum: MAX_SESSION_SECONDS,
+        });
+    }
+    positive_duration(field, value)
 }
 
 fn checked_u16(field: &'static str, value: u64) -> Result<u16, ConfigError> {

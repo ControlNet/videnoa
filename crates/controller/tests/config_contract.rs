@@ -98,6 +98,32 @@ fn invalid_public_values_return_typed_errors() {
 }
 
 #[test]
+fn session_lifetimes_beyond_one_hundred_years_are_rejected() {
+    // Given: lifetimes past the bound that keeps session deadlines representable.
+    let absolute = complete_config().replace(
+        "session_absolute_seconds = 86400",
+        "session_absolute_seconds = 10000000000000",
+    );
+    let both = absolute.replace(
+        "session_idle_seconds = 3600",
+        "session_idle_seconds = 10000000000000",
+    );
+
+    // When / Then: each lifetime field fails at the typed boundary.
+    assert!(matches!(
+        ControllerConfig::from_toml(&absolute),
+        Err(ConfigError::NumericOverflow {
+            field: "auth.session_absolute_seconds",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ControllerConfig::from_toml(&both),
+        Err(ConfigError::NumericOverflow { .. })
+    ));
+}
+
+#[test]
 fn serialization_roundtrip_preserves_every_public_field() -> TestResult {
     // Given: a non-default valid configuration.
     let source = complete_config()

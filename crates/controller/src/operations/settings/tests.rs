@@ -1,7 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use axum::extract::State;
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -465,5 +466,65 @@ async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> Te
     assert_eq!(unchanged.version, current.version);
     assert_eq!(unchanged.server, current_server);
     drop(live);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_lifetime_beyond_bound_is_rejected_before_commit() -> TestResult {
+    // Given: an idle Controller with a saved configuration document.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let database = Database::open(DatabaseOptions::new(
+        workspace.path().join("data/controller.sqlite3"),
+    ))
+    .await?;
+    let store = Store::new(database);
+    let config = bootstrap.initialize(&store)?;
+    let paths = PathCapabilities::open(&config.paths)?;
+    let scheduler = Scheduler::load(store.clone())?;
+    let auth = AuthService::new(config.auth.clone(), store.clone())?;
+    let state = OperationsState::new(OperationsDependencies {
+        auth,
+        store: store.clone(),
+        scheduler,
+        paths,
+        config,
+        events: EventHub::new(),
+        payload_limits: PayloadLimits::new(1024 * 1024, 64 * 1024)?,
+    });
+    let document = std::fs::read_to_string(bootstrap.config_file())?;
+
+    // Past chrono's date range, and past its TimeDelta range.
+    for absolute in [10_000_000_000_000, i64::MAX.unsigned_abs()] {
+        let current = store.config_manager().settings()?;
+        let mut request = SettingsUpdateRequest {
+            version: current.version,
+            paths: SettingsPaths {
+                data_root: workspace.path().join("data"),
+                cache_root: workspace.path().join("data"),
+            },
+            server: current.server,
+            auth: current.auth,
+            scheduler: current.scheduler,
+            timeouts: current.timeouts,
+            retry: current.retry,
+            iroh: None,
+        };
+        request.auth.session_absolute_seconds = absolute;
+
+        // When: the lifetime cannot be represented as a session deadline.
+        let result = super::update(State(state.clone()), Ok(Json(request))).await;
+
+        // Then: it is a field error and nothing is written.
+        assert!(
+            matches!(
+                result,
+                Err(OperationsError::InvalidField("session_absolute_seconds", _))
+            ),
+            "{absolute}"
+        );
+        assert_eq!(store.config_manager().settings()?.version, current.version);
+        assert_eq!(std::fs::read_to_string(bootstrap.config_file())?, document);
+    }
     Ok(())
 }
