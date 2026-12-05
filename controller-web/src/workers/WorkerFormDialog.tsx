@@ -62,6 +62,10 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
     if (!props.open && dialog?.open === true) dialog.close()
   }, [props.open])
 
+  function clearFieldError(field: keyof WorkerFields): void {
+    setFieldErrors((current) => (current[field] === undefined ? current : { ...current, [field]: undefined }))
+  }
+
   async function submit(): Promise<void> {
     const raw = {
       name: fields.name,
@@ -70,6 +74,8 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
       compute_slots: Number(fields.computeSlots),
     }
     const worker = props.worker
+    // A submit re-validates every field, so errors from an earlier attempt go.
+    setFieldErrors({})
     if (worker === null) {
       const parsed = workerCreateRequestSchema.safeParse({ ...raw, ...(fields.password === "" ? {} : { password: fields.password }) })
       if (!parsed.success) {
@@ -119,7 +125,7 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
           <Button variant="outline" size="sm" icon aria-label="Close worker form" onClick={props.onClose}><X size={14} aria-hidden="true" /></Button>
         </header>
         {props.actionError === null ? null : <div className="operation-error alert alert--danger" role="alert">{workerActionMessage(props.actionError)}</div>}
-        <Field ref={firstInputRef} id="worker-name" label="Worker name" name="name" autoComplete="off" spellCheck={false} value={fields.name} error={nameError} onChange={(event) => setFields({ ...fields, name: event.currentTarget.value })} />
+        <Field ref={firstInputRef} id="worker-name" label="Worker name" name="name" autoComplete="off" spellCheck={false} value={fields.name} error={nameError} onChange={(event) => { setFields({ ...fields, name: event.currentTarget.value }); clearFieldError("name") }} />
         <SegmentedField
           name="transport"
           label="Connection type"
@@ -127,14 +133,14 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
           options={[{ value: "http", label: "HTTP / HTTPS" }, { value: "iroh", label: "Iroh" }]}
           onChange={(transport) => setFields((current) => ({ ...current, transport, apiUrl: "", clearPassword: false }))}
         />
-        <Field ref={apiUrlRef} id="worker-api-url" label={fields.transport === "iroh" ? "Worker Endpoint ID" : "Worker API URL"} name={fields.transport === "iroh" ? "endpoint_id" : "api_url"} type={fields.transport === "iroh" ? "text" : "url"} autoComplete="off" spellCheck={false} value={fields.apiUrl} error={urlError} onChange={(event) => setFields({ ...fields, apiUrl: event.currentTarget.value })} />
+        <Field ref={apiUrlRef} id="worker-api-url" label={fields.transport === "iroh" ? "Worker Endpoint ID" : "Worker API URL"} name={fields.transport === "iroh" ? "endpoint_id" : "api_url"} type={fields.transport === "iroh" ? "text" : "url"} autoComplete="off" spellCheck={false} value={fields.apiUrl} error={urlError} onChange={(event) => { setFields({ ...fields, apiUrl: event.currentTarget.value }); clearFieldError("apiUrl") }} />
         <div className="worker-password-field">
-          <Field ref={passwordRef} id="worker-password" label={fields.transport === "iroh" ? "Access password" : "Access password (optional)"} name="password" type={showPassword ? "text" : "password"} autoComplete="new-password" spellCheck={false} value={fields.password} disabled={fields.clearPassword} error={fieldErrors.password ?? serverFields.password} onChange={(event) => setFields({ ...fields, password: event.currentTarget.value })} />
+          <Field ref={passwordRef} id="worker-password" label={fields.transport === "iroh" ? "Access password" : "Access password (optional)"} name="password" type={showPassword ? "text" : "password"} autoComplete="new-password" spellCheck={false} value={fields.password} disabled={fields.clearPassword} error={fieldErrors.password ?? serverFields.password} onChange={(event) => { setFields({ ...fields, password: event.currentTarget.value }); clearFieldError("password") }} />
           <Button variant="outline" size="sm" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)}>{showPassword ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}{showPassword ? "Hide" : "Show"}</Button>
           <p className="text-muted">{props.worker?.has_password ? "A password is saved. Leave blank to keep it, enter a new password to replace it, or clear it below." : fields.transport === "iroh" ? "Enter the password configured on this worker." : "Leave blank if this worker does not require a password."}</p>
           {props.worker?.has_password && fields.transport !== "iroh" && <CheckField id="worker-clear-password" name="clear_password" label="Clear saved password" checked={fields.clearPassword} onChange={(clearPassword) => setFields({ ...fields, clearPassword, password: clearPassword ? "" : fields.password })} />}
         </div>
-        <Field ref={computeSlotsRef} id="worker-slots" label="Compute slots" name="compute_slots" type="number" inputMode="numeric" min={1} max={65535} value={fields.computeSlots} error={slotsError} onChange={(event) => setFields({ ...fields, computeSlots: event.currentTarget.value })} />
+        <Field ref={computeSlotsRef} id="worker-slots" label="Compute slots" name="compute_slots" type="number" inputMode="numeric" min={1} max={65535} value={fields.computeSlots} error={slotsError} onChange={(event) => { setFields({ ...fields, computeSlots: event.currentTarget.value }); clearFieldError("computeSlots") }} />
         <CheckField id="worker-enabled" name="enabled" label="Enabled for scheduling" checked={fields.enabled} onChange={(enabled) => setFields({ ...fields, enabled })} />
         <footer>
           <span className="spacer" />
