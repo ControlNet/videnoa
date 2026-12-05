@@ -5,6 +5,7 @@ import {
   browseDirectory,
   cancelJob,
   deleteJobHistory,
+  deletePreview,
   deleteWorkflow,
   getJob,
   getPerformanceCapabilities,
@@ -638,6 +639,14 @@ describe('subscribeToProgress()', () => {
     vi.advanceTimersByTime(2_000);
 
     expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+});
+
+describe('deletePreview()', () => {
+  it('resolves on the empty 204 the server answers with', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await expect(deletePreview('preview-1')).resolves.toBeUndefined();
   });
 });
 

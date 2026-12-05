@@ -91,6 +91,8 @@ async function request<T>(
     }
     throw new ApiError(resp.status, message, body);
   }
+  // A 204 has no body to parse.
+  if (resp.status === 204) return undefined as T;
   return resp.json() as Promise<T>;
 }
 
