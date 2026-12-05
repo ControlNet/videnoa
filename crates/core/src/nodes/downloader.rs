@@ -428,7 +428,30 @@ fn sanitize_filename_candidate(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(cleaned)
+    Some(cap_filename_length(cleaned))
+}
+
+/// Most file systems allow 255 bytes per name; this leaves room for the
+/// `.part` suffix of the download in progress.
+const MAX_FILENAME_BYTES: usize = 200;
+
+/// Shortens `name` to [`MAX_FILENAME_BYTES`] on a character boundary, keeping
+/// a short extension.
+fn cap_filename_length(name: String) -> String {
+    if name.len() <= MAX_FILENAME_BYTES {
+        return name;
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && ext.len() <= 16)
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    let mut stem_end = MAX_FILENAME_BYTES - extension.len();
+    while !name.is_char_boundary(stem_end) {
+        stem_end -= 1;
+    }
+    format!("{}{extension}", &name[..stem_end])
 }
 
 fn parse_content_disposition_parameters(raw: &str) -> Vec<(String, String)> {
@@ -794,6 +817,24 @@ mod tests {
         );
         assert!(!file_name.contains(".."), "must strip traversal segments");
         assert!(!file_name.contains('?'), "must strip unsafe characters");
+    }
+
+    #[test]
+    fn test_filename_derivation_caps_long_names_and_keeps_the_extension() {
+        // 100 CJK characters are 300 bytes of UTF-8, more than most file
+        // systems allow in one name.
+        let stem = "\u{756a}".repeat(100);
+        let url = Url::parse(&format!("https://example.com/{stem}.mkv")).unwrap();
+
+        let (final_path, part_path) =
+            destination_paths_for_url_and_headers(Path::new("/scratch"), &url, None);
+        let file_name = final_path.file_name().unwrap().to_str().unwrap();
+        let part_name = part_path.file_name().unwrap().to_str().unwrap();
+
+        assert!(file_name.len() <= 200, "{} bytes", file_name.len());
+        assert!(file_name.starts_with("\u{756a}"), "{file_name}");
+        assert!(file_name.ends_with(".mkv"), "{file_name}");
+        assert!(part_name.len() <= 255, "{} bytes", part_name.len());
     }
 
     #[test]
