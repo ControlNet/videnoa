@@ -867,3 +867,44 @@ async fn password_protection_is_unchanged_for_any_host() {
         .unwrap();
     assert!(!auth.0.password_set.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn limited_peer_cannot_use_the_bearer_cache_as_an_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    // A good Bearer warms the cache, as Controller health probes do.
+    service
+        .execute(bearer_context(&password), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    for _ in 0..5 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context(&incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before = service.0.database.lock().unwrap().slow_verifications;
+    for guess in [&incorrect, &password] {
+        assert!(matches!(
+            service
+                .execute(bearer_context(guess), Action::Check { mutation: false })
+                .await,
+            Err(AuthError::RateLimited)
+        ));
+    }
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before
+    );
+}

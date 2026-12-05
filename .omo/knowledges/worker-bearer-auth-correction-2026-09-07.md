@@ -95,3 +95,15 @@ password disable. Both owned smoke processes exited and their ports were release
 
 Final Controller full suite: 557 tests passed across 51 test groups, zero
 failures and zero ignored tests. Final secrets scan and .gitignore audit passed.
+
+## Correction, 2026-12-05: limiter before the cache
+
+The sentence above, "a correct cached credential can authenticate even after bad
+attempts from its peer", is reversed. Once a peer had five failures, every further
+wrong Bearer got a fast 429 without Argon2 while the right one got 200 from the
+SHA-256 cache, so the limiter worked as a cheap guessing oracle. `authenticate`
+now checks the per-peer limiter before the cache compare, the same order as the
+Controller's LoginLimiter. A legitimate client that shares a peer key with an
+attacker gets 429 until the 300 s window passes; that is the trade-off the
+Controller already accepts (`controller-bearer-rate-limiting.md`). Test:
+`server::auth::tests::limited_peer_cannot_use_the_bearer_cache_as_an_oracle`.

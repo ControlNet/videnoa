@@ -385,14 +385,9 @@ struct Identity {
     idle_expires: Option<i64>,
 }
 impl Database {
-    fn verify(
-        &mut self,
-        context: &RequestContext,
-        password: &str,
-        hash: &str,
-    ) -> Result<(), AuthError> {
-        let peer = context.peer.ok_or(AuthError::Unavailable)?;
-        let now = Utc::now().timestamp();
+    /// Drops failures older than the 300 s window and refuses a peer that
+    /// already has five.
+    fn check_rate_limit(&mut self, peer: AuthPeer, now: i64) -> Result<(), AuthError> {
         self.failures.retain(|_, times| {
             times.retain(|time| *time > now - 300);
             !times.is_empty()
@@ -404,6 +399,17 @@ impl Database {
         {
             return Err(AuthError::RateLimited);
         }
+        Ok(())
+    }
+    fn verify(
+        &mut self,
+        context: &RequestContext,
+        password: &str,
+        hash: &str,
+    ) -> Result<(), AuthError> {
+        let peer = context.peer.ok_or(AuthError::Unavailable)?;
+        let now = Utc::now().timestamp();
+        self.check_rate_limit(peer, now)?;
         #[cfg(test)]
         {
             self.slow_verifications += 1;
@@ -433,6 +439,11 @@ impl Database {
                 .ok()
                 .and_then(|s| s.strip_prefix("Bearer "))
                 .ok_or(AuthError::Unauthorized)?;
+            // Check the limiter before the cache, as the Controller does, so a
+            // limited peer cannot test guesses at SHA-256 speed.
+            if let Some(peer) = context.peer {
+                self.check_rate_limit(peer, Utc::now().timestamp())?;
+            }
             let incoming: [u8; 32] = Sha256::digest(password.as_bytes()).into();
             let cached_match = self
                 .cached_password_digest
