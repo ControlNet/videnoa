@@ -53,3 +53,33 @@ async fn replay_after_restart_returns_same_cancelled_job_without_replacement() -
     drop(permit);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_of_a_job_that_did_not_load_is_not_reported_as_shutdown() -> Result<()> {
+    // Given: a keyed job whose stored workflow became undecodable, so the
+    // restarted worker skips it while its row and key stay in the database.
+    let fixture = RunFixture::new(0)?;
+    let params = serde_json::json!({"input": "undecodable.mkv"});
+    let (created_status, created) = response_json(
+        fixture.router(),
+        request(Some("undecodable-key"), params.clone()),
+    )
+    .await?;
+    assert_eq!(created_status, StatusCode::CREATED);
+    let job_id = created["id"].as_str().expect("job id").to_string();
+    rusqlite::Connection::open(fixture.data_dir.join("jobs.db"))?.execute(
+        "UPDATE jobs SET workflow_json = 'not json' WHERE id = ?1",
+        [&job_id],
+    )?;
+    let fixture = fixture.restarted().await?;
+    assert!(fixture.state.inner.jobs.get(&job_id).is_none());
+
+    // When: the same request is replayed.
+    let (status, body) =
+        response_json(fixture.router(), request(Some("undecodable-key"), params)).await?;
+
+    // Then: the error names the job store, not a shutdown to wait out.
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "job_store_unavailable", "{body}");
+    Ok(())
+}

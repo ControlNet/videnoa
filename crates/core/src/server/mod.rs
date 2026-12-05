@@ -2472,10 +2472,12 @@ async fn create_idempotent_job(
         IdempotentJobClaim::Replayed(existing) => {
             drop(admission);
             if !state.is_accepted_idempotent_job(&existing.id) {
-                return Err(
-                    AppError::ServiceUnavailable("worker is shutting down".to_owned())
-                        .with_code(ErrorCode::ShuttingDown),
-                );
+                state.ensure_not_shutting_down()?;
+                // For example, its stored row could not be decoded at startup.
+                return Err(AppError::Internal(
+                    "the job for this idempotency key is stored but not loaded".to_owned(),
+                )
+                .with_code(ErrorCode::JobStoreUnavailable));
             }
             Ok((StatusCode::OK, Json(existing)))
         }
