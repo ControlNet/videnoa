@@ -122,8 +122,10 @@ export function createApiClient(options: ClientOptions): ApiClient {
     return proofRefresh
   }
 
-  function isStaleProofRejection(method: string, response: Response, error: ApiClientError) {
-    return method !== "GET" && response.status === 403 && error.code === "forbidden"
+  // Only a mutation that carried a proof can have been rejected for a stale one;
+  // setup and login never carry one, so their 403 must reach the caller as is.
+  function isStaleProofRejection(sentProof: string | null, response: Response, error: ApiClientError) {
+    return sentProof !== null && response.status === 403 && error.code === "forbidden"
   }
 
   return {
@@ -133,11 +135,12 @@ export function createApiClient(options: ClientOptions): ApiClient {
     csrfProof: () => csrfProof,
     request: async <T>(path: string, requestOptions: RequestOptions<T>): Promise<T> => {
       const method = requestOptions.method ?? "GET"
+      const sentProof = method === "GET" ? null : csrfProof
       let response = await send(path, method, requestOptions)
 
       if (!response.ok) {
         const error = await failure(response)
-        if (!isStaleProofRejection(method, response, error) || (await refreshProof()) === null) throw error
+        if (!isStaleProofRejection(sentProof, response, error) || (await refreshProof()) === null) throw error
         response = await send(path, method, requestOptions)
         if (!response.ok) throw await failure(response)
       }

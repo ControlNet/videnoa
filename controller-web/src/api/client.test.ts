@@ -262,6 +262,22 @@ describe("same-origin API client", () => {
       expect(sent).toHaveLength(1)
     })
 
+    it("does not refetch the session when the rejected mutation carried no proof", async () => {
+      // Given: a fresh client, such as the first-run setup page, that holds no proof yet.
+      const onUnauthorized = vi.fn()
+      const { fetcher, sent } = recorder((entry) =>
+        entry.path === "/api/auth/session"
+          ? new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } })
+          : new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } }),
+      )
+      const client = createApiClient({ fetcher, onUnauthorized })
+
+      // When/Then: the Controller's 403 reaches the caller as is.
+      await expect(client.request("api/auth/setup", { method: "POST", json: {}, schema: sessionSchema })).rejects.toMatchObject({ code: "forbidden", status: 403 })
+      expect(sent).toEqual([{ method: "POST", path: "/api/auth/setup", proof: null }])
+      expect(onUnauthorized).not.toHaveBeenCalled()
+    })
+
     it("shares one session refetch between concurrent rejected mutations", async () => {
       // Given: a session refetch that stays pending while a second mutation is rejected.
       let releaseSession: (response: Response) => void = () => {}
