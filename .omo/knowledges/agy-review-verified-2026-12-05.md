@@ -3,7 +3,46 @@
 An `agy` (Antigravity CLI, Gemini 4 Neon xhigh) read-only review of `dev` at
 `9a7cb6f` reported 66 findings (4 P0, 26 P1, 31 P2, 5 bundled P3). Seven
 read-only subagents checked every item against the code. Most severities were
-overstated; several items were false. Nothing below is fixed yet.
+overstated; several items were false.
+
+## Status: fixed (2026-12-05)
+
+Every confirmed and partial item below was fixed the same day in seven
+parallel worktrees (one per review group) and cherry-picked onto `dev`; the
+group notes are `agy-review-fixes-worker-transport-2026-12-05.md`,
+`agy-review-fixes-controller-lifecycle-2026-12-05.md`,
+`misc-asset-digests-and-icon-render-2026-12-05.md`, plus updates to
+`controller-auth-bootstrap.md` and `controller-bearer-rate-limiting.md`. Behaviour changes worth knowing:
+
+- Worker Bearer: the rate limiter runs before the password cache. Behind a
+  reverse proxy every HTTP client shares one peer key, so five mistyped
+  browser logins also block the Controller's Bearer for up to 300 s.
+- iroh tunnel: a connection that has never authorized a stream must do so
+  within 20 s and is closed after a rejected stream. `PUT /api/config` and
+  `DELETE /api/auth/password` through the tunnel get 403.
+- Worker jobs: a cancel that arrives after the pipeline succeeded reports
+  Completed (`finish_job` gates Cancelled on an error result; jobs cancelled
+  before they run pass `WorkflowCancelled`).
+- HttpRequest: any custom header disables cross-origin redirect following
+  (the 3xx is returned).
+- Controller config: session lifetimes above 3,153,600,000 s and
+  `retention_days` above 36,500 fail at startup. Tightening the idle lifetime
+  applies to existing sessions.
+- Controller publication: a directory fsync failure fails the task
+  resumably (`publication_failed`) instead of stopping the Controller; this
+  reverses `e0d9407`.
+- Transfers refused by the Worker (401/403/host-not-allowed/429) defer the
+  worker instead of spending task retries.
+- Packaging and `setup_dev_media_tools.sh` verify `misc` assets against
+  `scripts/misc_assets.sha256`; replacing a `misc` asset needs that file
+  updated in the same change.
+- Windows: Controller lib tests now run in the Windows `rust-tests` leg; the
+  `cfg(windows)` code was first compiled there (no Windows target locally).
+
+Not done: the Docker image still runs as root (owner's choice); icons were not
+regenerated (local ImageMagick lacks `rsvg-convert`); the preview Resize node
+has the same unbounded-size risk as Rescale had (found during the fixes, not
+part of the verified list).
 
 ## Confirmed, by real severity
 
