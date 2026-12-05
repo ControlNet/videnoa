@@ -74,6 +74,12 @@ jobs:
           cargo test --locked -p videnoa-transport
           cargo test --locked -p videnoa-core --lib --tests
           cargo test --locked -p videnoa-app --lib --tests
+      - name: Run Controller library tests (Windows)
+        # The full Controller suite runs on Linux in controller-rust; this runs
+        # the Controller's Windows path, sync and private storage code natively.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test --locked -p videnoa-controller --lib
 
   web-build-check:
     name: Web build check

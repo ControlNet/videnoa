@@ -280,6 +280,24 @@ for (const name of ["dockerhub-publish", "controller-dockerhub-publish"]) {
 	delete cargoStep.shell;
 	expectContractFailure("Windows pwsh hides earlier cargo failures", () => validateUnitWorkflow(workflow), /rust-tests.*shell: bash/);
 }
+for (const [name, change] of [
+	["Controller tests skipped on Windows", (job) => {
+		job.steps = job.steps.filter((step) => !step.run?.includes("-p videnoa-controller"));
+	}],
+	["Controller tests limited to Linux", (job) => {
+		job.steps.find((step) => step.run?.includes("-p videnoa-controller")).if = "runner.os == 'Linux'";
+	}],
+	["Controller tests in pwsh", (job) => {
+		delete job.steps.find((step) => step.run?.includes("-p videnoa-controller")).shell;
+	}],
+	["Windows dropped from the Rust test matrix", (job) => {
+		job.strategy.matrix.os = ["ubuntu-latest"];
+	}],
+]) {
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	change(workflow.jobs["rust-tests"]);
+	expectContractFailure(name, () => validateUnitWorkflow(workflow), /rust-tests: (must run cargo test --locked -p videnoa-controller --lib on Windows|the matrix must include windows-latest)/);
+}
 for (const name of ["package-linux64-smoke", "package-win64-smoke"]) {
 	const workflow = structuredClone(loadWorkflow(unitPath));
 	workflow.jobs[name].steps = workflow.jobs[name].steps.filter((step) => !step.run?.includes("scripts/media_tools.ps1"));

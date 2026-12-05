@@ -56,6 +56,16 @@ export function validateUnitWorkflow(workflow) {
 	// command's exit code; bash -eo pipefail stops at the first failing crate.
 	const cargoStep = jobs["rust-tests"].steps.find((step) => step.run?.includes("cargo test --locked -p videnoa-core"));
 	requireValue(cargoStep?.shell === "bash", "rust-tests: the Cargo test step must use shell: bash");
+	// Controller code is otherwise tested only on Linux.
+	const controllerStep = jobs["rust-tests"].steps.find((step) => step.run?.includes("cargo test --locked -p videnoa-controller --lib"));
+	requireValue(
+		controllerStep?.if === "runner.os == 'Windows'" && controllerStep.shell === "bash",
+		"rust-tests: must run cargo test --locked -p videnoa-controller --lib on Windows with shell: bash",
+	);
+	requireValue(
+		jobs["rust-tests"].strategy?.matrix?.os?.includes("windows-latest"),
+		"rust-tests: the matrix must include windows-latest",
+	);
 	for (const name of [
 		"package-linux64-smoke",
 		"package-win64-smoke",
