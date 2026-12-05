@@ -1030,6 +1030,44 @@ async fn a_refused_host_name_is_reported_by_every_job_request() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_refused_host_name_is_reported_by_file_downloads_and_deletes() -> TestResult {
+    // Given: a Worker whose file routes refuse the Host this Controller uses.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    let reason = "host 'nas.local' is not allowed; add it to the worker's allowed hosts";
+    let body = format!(r#"{{"error":"{reason}","code":"host_not_allowed"}}"#).into_bytes();
+    let refused = VidenoaClientError::ClientStatus {
+        status: 403,
+        reason: Some(reason.to_owned()),
+        code: Some(ErrorCode::HostNotAllowed),
+    };
+    for route in [Route::Download, Route::DeleteFile] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route,
+                status: 403,
+                body: body.clone(),
+            }))
+            .await;
+    }
+
+    // When: the Controller downloads and deletes a file.
+    let path = FileApiPath::parse("task-992/output.mp4")?;
+    let download = client.download(&path, &mut TrackedWriter::default()).await;
+    let delete = client.delete_file(&path).await;
+
+    // Then: both say the Worker refused the host, not that the password is wrong.
+    assert_eq!(download.expect_err("refused download"), refused);
+    assert_eq!(delete.expect_err("refused delete"), refused);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_request_stall_and_truncation_errors_remain_distinct() -> TestResult {
     // Given: short configured request/stall bounds and one stored multi-chunk file.

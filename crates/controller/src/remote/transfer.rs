@@ -1,3 +1,4 @@
+use reqwest::StatusCode;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::transport::{classify_response_body, ensure_success, stalled};
@@ -26,6 +27,9 @@ impl VidenoaClient {
         )
         .await?
         .map_err(|error| self.transport_failure(classify_download_start(&error)))?;
+        if response.status() == StatusCode::FORBIDDEN {
+            return Err(self.forbidden(response).await);
+        }
         ensure_success(response.status())?;
         self.copy_download(response, writer).await
     }
@@ -52,6 +56,9 @@ impl VidenoaClient {
         let response = self
             .send_authenticated(self.http.delete(self.endpoint(&file_endpoint(path, None))?))
             .await?;
+        if response.status() == StatusCode::FORBIDDEN {
+            return Err(self.forbidden(response).await);
+        }
         ensure_success(response.status())
     }
 
