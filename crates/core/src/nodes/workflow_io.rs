@@ -294,6 +294,8 @@ impl Node for WorkflowNode {
         // here, when the node runs, not when the outer job was submitted. A
         // queued job or a rerun therefore uses the file's current content.
         let graph = load_nested_workflow(&self.workflow_path)?;
+        // The file may have changed since the job was checked at submission.
+        reject_video_frames(&self.workflow_path, &graph)?;
 
         // Build inner registry (same as outer — reuse the standard set)
         let registry = crate::registry::build_default_registry();
@@ -362,6 +364,18 @@ fn load_nested_workflow(workflow_path: &str) -> Result<PipelineGraph> {
         .with_context(|| format!("Workflow node: invalid graph in '{workflow_path}'"))
 }
 
+/// A Workflow node runs its workflow with the sequential executor, which has
+/// no video pipeline.
+fn reject_video_frames(workflow_path: &str, graph: &PipelineGraph) -> Result<()> {
+    if graph.has_video_frames_edges() {
+        bail!(
+            "Workflow node: '{workflow_path}' has VideoFrames connections; a Workflow node can only \
+             run workflows without a video pipeline"
+        );
+    }
+    Ok(())
+}
+
 /// Check, before a job is queued, that a `Workflow` node with these params can
 /// run its target: the target must load, must not nest itself, must pass the
 /// same graph checks as a job, must match the caller's declared input/output
@@ -396,12 +410,7 @@ fn check_nested_workflow(
     }
 
     let graph = load_nested_workflow(workflow_path)?;
-    if graph.has_video_frames_edges() {
-        bail!(
-            "Workflow node: '{workflow_path}' has VideoFrames connections; a Workflow node can only \
-             run workflows without a video pipeline"
-        );
-    }
+    reject_video_frames(workflow_path, &graph)?;
     // Not `validate`: that would restart the nesting chain for each level.
     graph
         .validate_own_nodes(registry)
@@ -1027,6 +1036,47 @@ mod tests {
         let ctx = ExecutionContext::default();
         let result = node.execute(&HashMap::new(), &ctx);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_workflow_node_rejects_a_nested_video_pipeline_at_run_time() {
+        // Given: a nested file that gained a video pipeline after the outer
+        // job was checked at submission.
+        let dir = tempfile::tempdir().unwrap();
+        let wf_path = dir.path().join("inner.json");
+        let missing_video = dir.path().join("missing.mkv");
+        let inner_workflow = serde_json::json!({
+            "nodes": [
+                {"id": "input", "node_type": "VideoInput", "params": {
+                    "path": missing_video.to_string_lossy()
+                }},
+                {"id": "output", "node_type": "VideoOutput", "params": {
+                    "output_path": dir.path().join("out.mkv").to_string_lossy()
+                }}
+            ],
+            "connections": [
+                {"from_node": "input", "from_port": "source_path",
+                 "to_node": "output", "to_port": "source_path", "port_type": "Path"},
+                {"from_node": "input", "from_port": "frames",
+                 "to_node": "output", "to_port": "frames", "port_type": "VideoFrames"}
+            ]
+        });
+        std::fs::write(&wf_path, inner_workflow.to_string()).unwrap();
+        let mut node = WorkflowNode {
+            workflow_path: wf_path.to_string_lossy().to_string(),
+            interface_inputs: vec![],
+            interface_outputs: vec![],
+        };
+
+        // When: the Workflow node runs.
+        let err = node
+            .execute(&HashMap::new(), &ExecutionContext::default())
+            .err()
+            .expect("a nested video pipeline must be rejected");
+
+        // Then: it fails with the submission check's reason, before any node
+        // of the nested workflow runs.
+        assert!(format!("{err:#}").contains("VideoFrames"), "{err:#}");
     }
 
     #[test]
