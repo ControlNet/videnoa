@@ -13,6 +13,9 @@ check_glibc_requirements() {
   local binary="$1"
   local version major minor
   local incompatible=()
+  local symbols
+  # Capture first: inside the process substitution an objdump failure would be ignored.
+  symbols="$(objdump -T "$binary")" || die "objdump failed to read $binary"
 
   while IFS= read -r version; do
     [[ -n "$version" ]] || continue
@@ -22,8 +25,7 @@ check_glibc_requirements() {
       incompatible+=("GLIBC_${version}")
     fi
   done < <(
-    objdump -T "$binary" \
-      | grep -oE 'GLIBC_[0-9]+\.[0-9]+' \
+    grep -oE 'GLIBC_[0-9]+\.[0-9]+' <<<"$symbols" \
       | cut -d_ -f2 \
       | sort -Vu
   )
