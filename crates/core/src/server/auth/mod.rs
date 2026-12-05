@@ -845,6 +845,9 @@ pub(super) async fn disable(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(error) = state.refuse_through_iroh(peer.as_ref().map(|v| v.0 .0)) {
+        return error.into_response();
+    }
     let _settings = state.inner.settings_lock.lock().await;
     let context = RequestContext::new(headers, peer.map(|v| v.0), &state);
     let result = async {

@@ -2191,9 +2191,11 @@ async fn get_config(State(state): State<AppState>) -> Response {
 /// header the write is unconditional, as before.
 async fn update_config(
     State(state): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     Json(payload): Json<AppConfig>,
 ) -> Result<Response, AppError> {
+    state.refuse_through_iroh(peer.map(|v| v.0 .0))?;
     let _settings = state.inner.settings_lock.lock().await;
     if let Some(if_match) = headers.get(axum::http::header::IF_MATCH) {
         let current = config_etag(&*state.inner.config.read().await);

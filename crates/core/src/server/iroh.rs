@@ -169,6 +169,21 @@ impl AppState {
         result
     }
 
+    /// Refuses a request that arrived through the iroh tunnel. Settings changes
+    /// and password removal can stop iroh, which would cut the tunnel carrying
+    /// the request before it is answered.
+    pub(super) fn refuse_through_iroh(
+        &self,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<(), AppError> {
+        if peer.is_some_and(|peer| self.inner.iroh.peers.get(peer).is_some()) {
+            return Err(AppError::Forbidden(
+                "change this from the worker itself, not through iroh".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn shutdown_iroh(&self) {
         let mut runtime = self.inner.iroh.inner.lock().await;
         runtime.shutdown().await;
