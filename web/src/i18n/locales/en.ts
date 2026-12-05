@@ -320,6 +320,7 @@ export const enResources = {
 		"batch.workflow.nodes_one": "{{count}} node",
 		"batch.workflow.nodes_other": "{{count}} nodes",
 		"errors.loadConfig": "Failed to load config",
+		"errors.retry": "Retry",
 		"errors.saveConfig": "Failed to save config",
 		"errors.configChanged": "Settings were changed elsewhere and have been reloaded. Apply your changes again.",
 		"footer.saveSuccess": "Settings saved",

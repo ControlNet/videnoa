@@ -6,6 +6,7 @@ import { PasswordSettings, SessionSettings } from "@/auth/AccessSettings";
 import { toast } from "@/components/shared/Toaster";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { i18n } from "@/i18n";
 import { isDesktopRuntime } from "@/lib/runtime-desktop";
 import type { AppConfig } from "@/types";
 import { DEFAULT_AUTH_CONFIG } from "@/types";
@@ -66,7 +67,13 @@ export function SettingsPage() {
 					setEtag(data.etag);
 					setFormState(structuredClone(normalized));
 				} catch (err) {
-					setError(err instanceof Error ? err.message : t("errors.loadConfig"));
+					// The shared `i18n.t`, not `t`: `t` changes with the language,
+					// and rerunning this effect then would drop unsaved edits.
+					setError(
+						err instanceof Error
+							? err.message
+							: i18n.t("errors.loadConfig", { ns: "settings" }),
+					);
 				} finally {
 					setLoading(false);
 				}
@@ -77,7 +84,7 @@ export function SettingsPage() {
 		return () => {
 			window.removeEventListener("videnoa-password-changed", reload);
 		};
-	}, [normalizeConfig, t]);
+	}, [normalizeConfig]);
 
 	const isDirty = useMemo(() => {
 		if (!config || !formState) return false;
@@ -173,6 +180,23 @@ export function SettingsPage() {
 			</span>
 		</div>
 	);
+
+	if (!loading && !formState) {
+		return (
+			<div className="flex min-h-full flex-col">
+				{commandRow}
+				<div className="flex flex-1 flex-col items-center justify-center gap-3 py-20">
+					<p role="alert" className="text-sm text-destructive">
+						{error ?? t("errors.loadConfig")}
+					</p>
+					<Button variant="outline" size="sm" onClick={() => void handleReset()}>
+						<RotateCcw className="size-3.5" />
+						{t("errors.retry")}
+					</Button>
+				</div>
+			</div>
+		);
+	}
 
 	if (loading || !formState) {
 		return (

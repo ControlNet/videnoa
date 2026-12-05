@@ -312,6 +312,7 @@ export const zhCNResources: MatchingResources = {
 		"batch.workflow.nodes_one": "{{count}} 个节点",
 		"batch.workflow.nodes_other": "{{count}} 个节点",
 		"errors.loadConfig": "加载配置失败",
+		"errors.retry": "重试",
 		"errors.saveConfig": "保存配置失败",
 		"errors.configChanged": "设置已在别处被修改，已重新加载，请重新应用你的修改。",
 		"footer.saveSuccess": "设置已保存",

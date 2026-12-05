@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, getConfig, updateConfig } from "@/api/client";
@@ -276,5 +276,44 @@ describe("SettingsPage server section", () => {
 			expect.objectContaining({ server: { port: 3000, host: "0.0.0.0" } }),
 			'"v1"',
 		);
+	});
+});
+
+describe("SettingsPage loading", () => {
+	it("shows the load error with a retry instead of spinning forever", async () => {
+		vi.mocked(getConfig)
+			.mockRejectedValueOnce(new Error("config unavailable"))
+			.mockResolvedValueOnce({ config: makeConfig(), etag: '"v1"' });
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		expect(await screen.findByRole("alert")).toHaveTextContent("config unavailable");
+		fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+		expect(await screen.findByLabelText("Profiling telemetry")).toBeInTheDocument();
+		expect(getConfig).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps unsaved edits when the language changes", async () => {
+		vi.mocked(getConfig).mockResolvedValue({ config: makeConfig(), etag: '"v1"' });
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+		const profilingToggle = await screen.findByLabelText("Profiling telemetry");
+		fireEvent.click(profilingToggle);
+
+		await act(async () => {
+			await i18n.changeLanguage("zh-CN");
+		});
+
+		expect(getConfig).toHaveBeenCalledTimes(1);
+		expect(document.getElementById("performance-profiling-enabled")).toBeChecked();
 	});
 });
