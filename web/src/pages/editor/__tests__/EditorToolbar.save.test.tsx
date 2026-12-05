@@ -92,6 +92,22 @@ describe("EditorToolbar save", () => {
 		);
 	});
 
+	it("does not open Save as when saving a loaded workflow", async () => {
+		useWorkflowStore.getState().setCurrentFile({
+			filename: "loaded.json",
+			name: "Loaded",
+			description: "",
+		});
+		vi.mocked(saveWorkflow).mockResolvedValue(savedEntry("loaded.json", "Loaded"));
+		renderToolbar();
+
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+		expect(saveWorkflow).toHaveBeenCalledTimes(1);
+		expect(screen.queryByPlaceholderText("Workflow name")).toBeNull();
+	});
+
 	it("asks before Save as replaces an existing workflow", async () => {
 		vi.mocked(saveWorkflow)
 			.mockRejectedValueOnce(

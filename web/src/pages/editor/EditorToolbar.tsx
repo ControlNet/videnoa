@@ -28,8 +28,8 @@ import {
 import { Input } from "@/components/ui/input";
 import {
 	Popover,
+	PopoverAnchor,
 	PopoverContent,
-	PopoverTrigger,
 } from "@/components/ui/popover";
 import {
 	Tooltip,
@@ -242,7 +242,8 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				/>
 
 				<Popover open={savePopoverOpen} onOpenChange={setSavePopoverOpen}>
-					<PopoverTrigger asChild>
+					{/* An anchor, not a trigger: Save opens Save as itself only when no file is loaded. */}
+					<PopoverAnchor asChild>
 						<div>
 							<ToolbarButton
 								icon={Save}
@@ -253,7 +254,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 								disabled={nodeCount === 0}
 							/>
 						</div>
-					</PopoverTrigger>
+					</PopoverAnchor>
 					<PopoverContent className="w-72" side="bottom" align="center">
 						<div className="space-y-2">
 							<p className="text-sm font-medium">
