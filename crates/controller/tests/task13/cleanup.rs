@@ -40,6 +40,38 @@ async fn remote_delete_not_found_is_cleanup_success() -> TestResult {
 }
 
 #[tokio::test]
+async fn remote_delete_refusing_the_controller_spends_no_cleanup_retry() -> TestResult {
+    for refusal in [DeleteOutcome::Unauthorized, DeleteOutcome::RateLimited] {
+        // Given: publication succeeds but the worker refuses the workspace DELETE.
+        let server = MockVidenoa::start().await?;
+        let output = b"refused cleanup".repeat(1024);
+        let (fixture, prepared) = verified_task(&server, &output).await?;
+        server.set_fault(Fault::DeleteScript(vec![refusal])).await;
+
+        // When: publication reaches remote cleanup.
+        let outcome = publish(&fixture, &prepared).await;
+
+        // Then: the task waits in cleanup for the worker, with its retries intact.
+        assert!(
+            matches!(
+                outcome,
+                Err(ref error) if error
+                    .downcast_ref::<videnoa_controller::scheduler::TransferError>()
+                    .is_some_and(|error| matches!(
+                        error,
+                        videnoa_controller::scheduler::TransferError::WorkerRejected(_)
+                    ))
+            ),
+            "{refusal:?}: {outcome:?}"
+        );
+        let task = fixture.task(prepared.task_id).await?;
+        assert_eq!(task.status, TaskStatus::RemoteCleanup);
+        assert_eq!(task.retry.retry_count, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn remote_delete_server_error_retries_after_local_cleanup() -> TestResult {
     // Given: publication succeeds but the first remote workspace DELETE returns 500.
     let server = MockVidenoa::start().await?;

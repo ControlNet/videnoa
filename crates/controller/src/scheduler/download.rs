@@ -143,7 +143,7 @@ impl TransferExecutor {
             worker.password.as_ref(),
         )?;
         let remote_path = FileApiPath::parse(&format!("{}/{output_name}", task.id))?;
-        let Some(stat) = download_stat(&client, &remote_path, task.id).await else {
+        let Some(stat) = download_stat(&client, &remote_path, task.id).await? else {
             return self
                 .download_retry(task, attempt, self.observed_now(now, started), jitter)
                 .await
@@ -159,6 +159,9 @@ impl TransferExecutor {
         .await;
         match artifact {
             Ok(artifact) => Ok(RemoteFetchOutcome::Verified(artifact)),
+            Err(TransferError::Remote(error)) if TransferError::rejects_controller(&error) => {
+                Err(TransferError::WorkerRejected(error))
+            }
             Err(error) => {
                 log_download_failure(task, attempt, error);
                 self.download_retry(task, attempt, self.observed_now(now, started), jitter)
@@ -257,16 +260,19 @@ async fn download_stat(
     client: &VidenoaClient,
     path: &FileApiPath,
     task_id: TaskId,
-) -> Option<crate::remote::FileStat> {
+) -> Result<Option<crate::remote::FileStat>, TransferError> {
     match client.stat(path).await {
-        Ok(stat) if stat.is_file && stat.size > 0 => Some(stat),
+        Ok(stat) if stat.is_file && stat.size > 0 => Ok(Some(stat)),
         Ok(_) => {
             tracing::warn!(%task_id, "Remote output is empty or is not a file");
-            None
+            Ok(None)
+        }
+        Err(error) if TransferError::rejects_controller(&error) => {
+            Err(TransferError::WorkerRejected(error))
         }
         Err(error) => {
             tracing::warn!(%task_id, error = %error, "Download metadata request failed");
-            None
+            Ok(None)
         }
     }
 }

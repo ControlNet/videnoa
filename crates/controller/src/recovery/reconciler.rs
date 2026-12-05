@@ -93,6 +93,44 @@ impl Reconciler {
         Ok(report)
     }
 
+    /// Records on the task's worker that it refused this Controller during a
+    /// transfer stage, as a task pass does for its own requests: rejected
+    /// credentials block the worker, anything else backs it off.
+    ///
+    /// # Errors
+    /// Returns a typed error when the worker health cannot be persisted.
+    pub async fn defer_rejected_worker(
+        &self,
+        task_id: crate::domain::TaskId,
+        error: &VidenoaClientError,
+        now: DateTime<Utc>,
+    ) -> Result<(), RecoveryError> {
+        let Some(worker_id) = self
+            .store
+            .task(task_id)
+            .await?
+            .and_then(|task| task.worker_id)
+        else {
+            return Ok(());
+        };
+        let Some(worker) = self.store.worker(worker_id).await? else {
+            return Ok(());
+        };
+        let Some(stage) = self.shutdown.begin_stage() else {
+            return Ok(());
+        };
+        tracing::warn!(%worker_id, %task_id, %error, "Worker refused a transfer; task deferred");
+        self.defer_for_worker(
+            &worker,
+            task_id,
+            error,
+            now,
+            &stage,
+            &mut RecoveryReport::default(),
+        )
+        .await
+    }
+
     async fn reconcile_task(
         &self,
         task: TaskRecord,

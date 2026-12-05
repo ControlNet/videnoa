@@ -56,10 +56,17 @@ impl TransferExecutor {
             task: &task,
             ..context
         };
-        let uploaded = context
+        let uploaded = match context
             .client
             .upload(context.api_path, context.task.input_size, file)
-            .await;
+            .await
+        {
+            // A stat would meet the same refusal.
+            Err(error) if TransferError::rejects_controller(&error) => {
+                return Err(TransferError::WorkerRejected(error));
+            }
+            uploaded => uploaded,
+        };
         if let Err(error) = &uploaded {
             tracing::warn!(task_id = %context.task.id, attempt_id = %context.attempt.attempt.id, error = %error, "Upload request failed; checking remote file before retry");
         }
@@ -81,6 +88,9 @@ impl TransferExecutor {
             Ok(stat) => {
                 tracing::warn!(task_id = %context.task.id, expected_bytes = context.task.input_size, actual_bytes = stat.size, is_file = stat.is_file, "Uploaded file does not match input");
                 self.cleanup_and_retry(&context).await
+            }
+            Err(error) if TransferError::rejects_controller(&error) => {
+                Err(TransferError::WorkerRejected(error))
             }
             Err(error) => {
                 tracing::warn!(task_id = %context.task.id, error = %error, "Upload verification request failed");

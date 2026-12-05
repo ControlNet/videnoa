@@ -1,12 +1,15 @@
 use std::time::Duration;
 
+use videnoa_controller::domain::TaskStatus;
 use videnoa_controller::lifecycle::JitterSample;
 use videnoa_controller::persistence::SettingsUpdate;
 use videnoa_controller::recovery::{
     Reconciler, RecoveryCommandKind, RecoveryConfig, ShutdownCoordinator,
 };
 use videnoa_controller::remote::{PayloadLimits, RemoteTimeouts};
+use videnoa_controller::scheduler::TransferError;
 
+use crate::mock_videnoa::faults::{Fault, ResponseFault};
 use crate::mock_videnoa::journal::Route;
 use crate::mock_videnoa::server::MockVidenoa;
 use crate::support::{Fixture, TestResult};
@@ -143,6 +146,87 @@ async fn malformed_upload_recovery_fails_the_task_instead_of_looping() -> TestRe
         Some(videnoa_controller::domain::FailureCode::RemoteStateAmbiguous)
     );
     assert_eq!(server.counters().await.get(Route::Upload), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_credentials_on_upload_wait_for_the_worker() -> TestResult {
+    // Given: reserved upload work, and a worker whose password was changed.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.reserved_task(vec![31_u8; 20_000]).await?;
+    server.require_password("rotated-on-the-worker").await;
+
+    // When: the upload is rejected, and the stage hands the rejection to the worker's health.
+    let error = fixture
+        .executor()?
+        .upload(prepared.task_id, fixture.now, JitterSample::default())
+        .await
+        .expect_err("the worker rejects the upload");
+    let TransferError::WorkerRejected(rejection) = error else {
+        return Err(format!("unexpected upload error: {error:?}").into());
+    };
+    reconciler(&fixture)?
+        .defer_rejected_worker(prepared.task_id, &rejection, fixture.now)
+        .await?;
+
+    // Then: no transfer retry is spent, nothing else is sent, and the worker is blocked.
+    let task = fixture.task(prepared.task_id).await?;
+    assert_eq!(task.status, TaskStatus::Uploading);
+    assert_eq!(task.retry.retry_count, 0);
+    assert_eq!(server.counters().await.get(Route::Stat), 0);
+    let worker = fixture
+        .store
+        .worker(fixture.worker_id)
+        .await?
+        .ok_or("worker missing")?;
+    assert!(!worker.online);
+    assert_eq!(
+        worker.last_error.as_deref(),
+        Some("worker authentication failed; check the saved worker password")
+    );
+    assert_eq!(worker.next_health_check_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limited_download_waits_for_the_worker() -> TestResult {
+    // Given: download work whose output stat is rate limited.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.remote_completed(&server, &[37_u8; 20_000]).await?;
+    server
+        .set_fault(Fault::Response(ResponseFault {
+            route: Route::Stat,
+            status: 429,
+            body: b"{}".to_vec(),
+        }))
+        .await;
+
+    // When: the download stage asks for the output.
+    let Err(TransferError::WorkerRejected(rejection)) = fixture
+        .executor()?
+        .download(prepared.task_id, fixture.now, JitterSample::default())
+        .await
+    else {
+        return Err("the worker's rate limit did not defer the download".into());
+    };
+    reconciler(&fixture)?
+        .defer_rejected_worker(prepared.task_id, &rejection, fixture.now)
+        .await?;
+
+    // Then: no transfer retry is spent and the worker backs off.
+    let task = fixture.task(prepared.task_id).await?;
+    assert_eq!(task.status, TaskStatus::Downloading);
+    assert_eq!(task.retry.retry_count, 0);
+    assert_eq!(server.counters().await.get(Route::Download), 0);
+    let worker = fixture
+        .store
+        .worker(fixture.worker_id)
+        .await?
+        .ok_or("worker missing")?;
+    assert!(!worker.online);
+    assert!(worker.next_health_check_at > Some(fixture.now));
     Ok(())
 }
 

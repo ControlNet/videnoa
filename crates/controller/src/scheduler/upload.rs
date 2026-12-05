@@ -109,6 +109,9 @@ impl TransferExecutor {
             }
             Ok(_) => self.cleanup_and_retry(&context).await,
             Err(VidenoaClientError::NotFound) => self.upload_fresh(context).await,
+            Err(error) if TransferError::rejects_controller(&error) => {
+                Err(TransferError::WorkerRejected(error))
+            }
             Err(error) => {
                 tracing::warn!(
                     task_id = %context.task.id,

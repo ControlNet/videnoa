@@ -61,8 +61,25 @@ pub enum TransferError {
     Path(#[from] PathError),
     #[error("remote transfer failed")]
     Remote(#[from] VidenoaClientError),
+    /// The worker refused this Controller itself: see
+    /// [`TransferError::rejects_controller`].
+    #[error("worker refused this Controller: {0}")]
+    WorkerRejected(VidenoaClientError),
     #[error("remote client configuration failed")]
     ClientConfig(#[from] ClientConfigError),
     #[error("local transfer I/O failed")]
     Io(#[from] std::io::Error),
+}
+
+impl TransferError {
+    /// Whether a worker reply refused this Controller rather than the task's
+    /// request: rejected credentials, a refused host name, or rate limiting.
+    /// The task then waits for the worker without spending a transfer retry,
+    /// and follow-up requests that would hit the same refusal are skipped.
+    #[must_use]
+    pub const fn rejects_controller(error: &VidenoaClientError) -> bool {
+        error.is_authentication()
+            || error.is_host_not_allowed()
+            || matches!(error, VidenoaClientError::RateLimited)
+    }
 }

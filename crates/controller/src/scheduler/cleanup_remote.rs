@@ -53,6 +53,9 @@ impl TransferExecutor {
                     .await?;
                 Ok(PublicationOutcome::Completed)
             }
+            Err(error) if TransferError::rejects_controller(&error) => {
+                Err(TransferError::WorkerRejected(error))
+            }
             // The worker, not the cleanup, failed: retry later.
             Err(
                 VidenoaClientError::ServerStatus { .. }

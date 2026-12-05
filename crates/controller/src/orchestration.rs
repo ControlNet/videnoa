@@ -104,6 +104,7 @@ impl StageError {
                 crate::scheduler::TransferError::Conflict
                 | crate::scheduler::TransferError::Busy
                 | crate::scheduler::TransferError::RetryNotDue
+                | crate::scheduler::TransferError::WorkerRejected(_)
                 | crate::scheduler::TransferError::Lifecycle(
                     crate::lifecycle::LifecycleError::Conflict,
                 ),
@@ -167,7 +168,16 @@ async fn advance_task_inner(
             | RecoveryCommandKind::Verify
             | RecoveryCommandKind::Publish
             | RecoveryCommandKind::Cleanup => {
-                let advanced = transfers.dispatch_recovery_live(&report).await?;
+                let advanced = match transfers.dispatch_recovery_live(&report).await {
+                    // The task waits for its worker, whose health records why.
+                    Err(crate::scheduler::TransferError::WorkerRejected(error)) => {
+                        reconciler
+                            .defer_rejected_worker(task_id, &error, Utc::now())
+                            .await?;
+                        return Ok(true);
+                    }
+                    result => result?,
+                };
                 if !advanced.contains(&task_id) {
                     return Ok(true);
                 }
