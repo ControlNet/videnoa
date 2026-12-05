@@ -410,6 +410,30 @@ describe('updateNodeParams dynamic WorkflowIO ports', () => {
   });
 });
 
+describe('refreshDerivedParams', () => {
+  it('updates a node without touching undo or redo', () => {
+    useWorkflowStore.setState({ nodes: [makeNode('wf', 'Workflow', { workflow_path: 'a.json' })], edges: [] });
+    useWorkflowStore.getState().updateNodeParams('wf', { workflow_path: 'b.json' });
+    useWorkflowStore.getState().undo();
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', { interface_inputs: '[]' });
+
+    const state = useWorkflowStore.getState();
+    expect(state.nodes[0]?.data.params).toEqual({ workflow_path: 'a.json', interface_inputs: '[]' });
+    expect(state.past).toHaveLength(0);
+    expect(state.future).toHaveLength(1);
+  });
+
+  it('keeps the same state when nothing changed', () => {
+    useWorkflowStore.setState({ nodes: [makeNode('wf', 'Workflow', { interface_inputs: '[]' })], edges: [] });
+    const before = useWorkflowStore.getState().nodes;
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', { interface_inputs: '[]' });
+
+    expect(useWorkflowStore.getState().nodes).toBe(before);
+  });
+});
+
 describe('updateNodeParams dynamic WorkflowIO port removal', () => {
   it('drops only the removed WorkflowInput port edges and leaves the others on their ports', () => {
     const nodes = [

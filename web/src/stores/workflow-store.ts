@@ -57,6 +57,11 @@ interface WorkflowState {
     nodeId: string,
     params: Record<string, NodeParamValue | undefined>,
   ) => void;
+  /**
+   * Store params derived from others (a sub-workflow's fetched interface)
+   * without an undo step: the user did not make this change.
+   */
+  refreshDerivedParams: (nodeId: string, params: Record<string, NodeParamValue>) => void;
   addEdge: (edge: Edge) => void;
   removeEdge: (edgeId: string) => void;
   loadWorkflow: (
@@ -538,6 +543,19 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
           : n,
       ),
     });
+  },
+
+  refreshDerivedParams: (nodeId, params) => {
+    const node = get().nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    if (Object.entries(params).every(([key, value]) => node.data.params[key] === value)) return;
+    set((state) => ({
+      nodes: state.nodes.map((n) =>
+        n.id === nodeId
+          ? { ...n, data: { ...n.data, params: mergeParams(n.data.params, params) } }
+          : n,
+      ),
+    }));
   },
 
   addEdge: (edge) => {

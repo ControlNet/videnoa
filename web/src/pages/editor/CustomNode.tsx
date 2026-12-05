@@ -728,7 +728,7 @@ function CustomNodeComponent({ id, data }: NodeProps) {
   const desc = useDescriptor(nodeType);
   const runtimePreview = useJobStore((s) => s.runtimePreviewsByNodeId[id]);
   const removeNode = useWorkflowStore((s) => s.removeNode);
-  const updateNodeParams = useWorkflowStore((s) => s.updateNodeParams);
+  const refreshDerivedParams = useWorkflowStore((s) => s.refreshDerivedParams);
   const edges = useWorkflowStore((s) => s.edges);
 
   const isWorkflowNode = nodeType === 'Workflow';
@@ -757,7 +757,7 @@ function CustomNodeComponent({ id, data }: NodeProps) {
         setInterfaceInputs(iface.inputs);
         setInterfaceOutputs(iface.outputs);
         if (workflowPath && typeof workflowPath === 'string') {
-          updateNodeParams(id, {
+          refreshDerivedParams(id, {
             interface_inputs: JSON.stringify(iface.inputs),
             interface_outputs: JSON.stringify(iface.outputs),
           });
@@ -771,7 +771,7 @@ function CustomNodeComponent({ id, data }: NodeProps) {
       });
 
     return () => { cancelled = true; };
-  }, [params.workflow_path, isWorkflowNode, id, updateNodeParams]);
+  }, [params.workflow_path, isWorkflowNode, id, refreshDerivedParams]);
 
   const isParamConnected = useCallback(
     (portName: string) => edges.some((e) => e.target === id && e.targetHandle === portName),

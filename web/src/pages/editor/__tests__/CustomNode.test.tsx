@@ -232,6 +232,26 @@ describe('CustomNode sub-workflow interface', () => {
       'Could not load the interface of sub.json',
     );
   });
+
+  it('stores the fetched interface without adding an undo step', async () => {
+    useNodeDefinitions.setState({ descriptors: [WORKFLOW_DESCRIPTOR] });
+    vi.mocked(getWorkflowInterface).mockResolvedValueOnce({
+      inputs: [{ name: 'clip', port_type: 'Path' }],
+      outputs: [],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'wf-1', node_type: 'Workflow', params: { workflow_path: 'sub.json' } }],
+      connections: [],
+    });
+
+    await renderNode('Workflow', 'wf-1', { workflow_path: 'sub.json' });
+
+    const state = useWorkflowStore.getState();
+    expect(state.nodes[0]?.data.params.interface_inputs).toBe(
+      JSON.stringify([{ name: 'clip', port_type: 'Path' }]),
+    );
+    expect(state.past).toHaveLength(0);
+  });
 });
 
 describe('CustomNode Print runtime preview', () => {
