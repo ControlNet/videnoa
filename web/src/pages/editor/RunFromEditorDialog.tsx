@@ -40,16 +40,13 @@ export function RunFromEditorDialog({
 		{},
 	);
 	const [submitting, setSubmitting] = useState(false);
-
-	const handleOpenChange = useCallback(
-		(nextOpen: boolean) => {
-			if (nextOpen) {
-				setParamValues(buildDefaults(inputs));
-			}
-			onOpenChange(nextOpen);
-		},
-		[inputs, onOpenChange],
-	);
+	// The toolbar opens this dialog through `open`, which never calls
+	// `onOpenChange(true)`, so reset the values whenever `open` turns true.
+	const [wasOpen, setWasOpen] = useState(false);
+	if (open !== wasOpen) {
+		setWasOpen(open);
+		if (open) setParamValues(buildDefaults(inputs));
+	}
 
 	const handleParamChange = useCallback((name: string, value: ParamValue) => {
 		setParamValues((prev) => ({ ...prev, [name]: value }));
@@ -101,7 +98,7 @@ export function RunFromEditorDialog({
 	}, [inputs, navigate, onOpenChange, paramValues, t]);
 
 	return (
-		<Dialog open={open} onOpenChange={handleOpenChange}>
+		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent className="max-w-md">
 				<DialogHeader>
 					<DialogTitle>{t("runDialog.title")}</DialogTitle>
