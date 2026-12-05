@@ -223,6 +223,45 @@ async fn worker_outage_retry_count_stops_at_configured_bound() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn worker_at_retry_bound_renews_an_expired_health_deadline() -> TestResult {
+    // Given: an offline worker at its retry bound whose last health deadline has passed.
+    let mut server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 2).await?;
+    let state = fixture.task_at(TaskStatus::Processing).await?;
+    server.set_offline(OfflineMode::ServiceUnavailable).await?;
+    let reconciler = reconciler(&fixture, ShutdownCoordinator::new());
+    for _ in 0..3 {
+        reconciler.reconcile_startup(fixture.now).await?;
+    }
+    let expired = fixture.now - chrono::Duration::seconds(1);
+    sqlx::query("UPDATE workers SET next_health_check_at_ms = ? WHERE id = ?")
+        .bind(expired.timestamp_millis())
+        .bind(fixture.worker_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+
+    // When: a task pass reaches the worker again.
+    let report = reconciler
+        .reconcile_task_id(state.task_id, fixture.now)
+        .await?;
+
+    // Then: the worker gets a fresh deadline at the maximum delay, so its
+    // tasks are not retried every second until the health service ticks.
+    assert_eq!(report.deferred().len(), 1);
+    let worker = fixture
+        .store
+        .worker(fixture.worker_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("worker missing"))?;
+    assert_eq!(worker.health_retry_count, 3);
+    assert_eq!(
+        worker.next_health_check_at,
+        Some(fixture.now + chrono::Duration::seconds(8))
+    );
+    Ok(())
+}
+
 async fn request_cancellation(
     fixture: &Fixture,
     task_id: videnoa_controller::domain::TaskId,
