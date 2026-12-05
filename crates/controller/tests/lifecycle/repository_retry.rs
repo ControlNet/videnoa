@@ -310,6 +310,56 @@ async fn schedule_retry(fixture: &super::support::Fixture, attempt_id: AttemptId
     Ok(())
 }
 
+#[tokio::test]
+async fn requeue_for_a_deleted_worker_conflicts() -> TestResult {
+    // Given: a failed processing attempt, and a requested worker deleted meanwhile.
+    let fixture = fixture().await?;
+    let attempt_id = reserve(&fixture).await?;
+    let remote_job_id = fail_processing(&fixture, attempt_id).await?;
+    let failed_task = fixture
+        .store
+        .task(fixture.task_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("task missing"))?;
+    let failed_attempt = fixture
+        .store
+        .attempt(attempt_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("attempt missing"))?;
+
+    // When: the requeue commits against the missing worker.
+    let result = fixture
+        .service
+        .retry_requeue(
+            &failed_task,
+            &failed_attempt,
+            &RequeueRetryCommand {
+                requested_worker_id: videnoa_controller::domain::WorkerId::random(),
+                terminal: Some(TerminalRemoteEvidence::new(
+                    remote_job_id,
+                    RemoteTerminalStatus::Cancelled,
+                )),
+                workspace: WorkspaceCleaned::new(fixture.task_id),
+            },
+            fixture.now,
+        )
+        .await;
+
+    // Then: it is a stale-state conflict, not an internal error, and nothing changes.
+    assert_eq!(
+        result.expect_err("missing worker must conflict").code(),
+        LifecycleErrorCode::Conflict
+    );
+    let unchanged = fixture
+        .store
+        .task(fixture.task_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("task missing"))?;
+    assert_eq!(unchanged.status, TaskStatus::Failed);
+    assert_eq!(unchanged.version, failed_task.version);
+    Ok(())
+}
+
 /// Advances an attempt to processing and fails it as cancelled by a Worker restart.
 async fn fail_processing(
     fixture: &super::support::Fixture,

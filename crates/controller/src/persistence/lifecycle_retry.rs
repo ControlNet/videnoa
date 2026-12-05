@@ -82,7 +82,8 @@ impl Store {
                AND EXISTS (
                    SELECT 1 FROM task_attempts
                    WHERE id = ? AND task_id = ? AND status = 'failed' AND version = ?
-               )",
+               )
+               AND EXISTS (SELECT 1 FROM workers WHERE id = ?)",
         )
         .bind(write.requested_worker_id.to_string())
         .bind(encode_json("progress_json", &empty_progress())?)
@@ -92,6 +93,8 @@ impl Store {
         .bind(write.attempt.id.to_string())
         .bind(write.task_id.to_string())
         .bind(sqlite_u64("attempt_version", write.attempt.version)?)
+        // A worker deleted since the request was checked is a stale request.
+        .bind(write.requested_worker_id.to_string())
         .execute(self.database.pool())
         .await?;
         if result.rows_affected() != 1 {
