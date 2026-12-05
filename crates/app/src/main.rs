@@ -1,6 +1,8 @@
 fn main() {
     // SAFETY: configure malloc before Tokio and the native inference libraries start threads.
     unsafe { videnoa_core::runtime::configure_host_memory() };
+    // Sets environment variables, so it must run before Tokio starts threads.
+    videnoa_core::runtime::setup_runtime_libs();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

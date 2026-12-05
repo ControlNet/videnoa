@@ -122,7 +122,6 @@ pub async fn run_from_env() -> Result<()> {
     };
     let resolved_data_dir = data_dir(cli.data_dir.as_deref());
 
-    videnoa_core::runtime::setup_runtime_libs();
     init_logging(
         mode,
         Some(resolved_data_dir.as_path()),
