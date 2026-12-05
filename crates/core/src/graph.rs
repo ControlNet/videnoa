@@ -852,6 +852,45 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_print_uses_params_value_type() {
+        let registry = build_default_registry();
+
+        let mut graph = PipelineGraph::new();
+        graph
+            .add_node(NodeInstance {
+                id: "constant".to_string(),
+                node_type: "Constant".to_string(),
+                params: HashMap::from([
+                    ("type".to_string(), serde_json::json!("Path")),
+                    ("value".to_string(), serde_json::json!("/tmp/a.mkv")),
+                ]),
+            })
+            .expect("constant node should be added");
+        graph
+            .add_node(NodeInstance {
+                id: "print".to_string(),
+                node_type: "Print".to_string(),
+                params: HashMap::from([("value_type".to_string(), serde_json::json!("Path"))]),
+            })
+            .expect("print node should be added");
+        graph
+            .add_connection(
+                "constant",
+                PortConnection {
+                    source_port: "value".to_string(),
+                    target_port: "value".to_string(),
+                    port_type: PortType::Path,
+                },
+                "print",
+            )
+            .expect("connection should be added");
+
+        graph
+            .validate(&registry)
+            .expect("validation should use params.value_type=Path for the Print ports");
+    }
+
+    #[test]
     fn test_validate_constant_rejects_invalid_params_type_deterministically() {
         let registry = build_default_registry();
 

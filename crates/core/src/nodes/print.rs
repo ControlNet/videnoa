@@ -16,6 +16,17 @@ impl PrintNode {
         }
     }
 
+    /// Builds the node with the ports for its `value_type` param, so graph
+    /// validation sees the same types `execute` will use.
+    pub fn from_params(params: &HashMap<String, serde_json::Value>) -> Result<Self> {
+        let value_type = match params.get("value_type") {
+            None => PortType::Str,
+            Some(serde_json::Value::String(raw)) => parse_supported_type(raw)?,
+            Some(other) => bail!("Print: param 'value_type' must be a string, got {other}"),
+        };
+        Ok(Self { value_type })
+    }
+
     fn parse_and_apply_value_type_from_inputs(
         &mut self,
         inputs: &HashMap<String, PortData>,
