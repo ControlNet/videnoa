@@ -239,3 +239,21 @@ fn retained_copy_directory_sync_does_not_follow_a_replacement_parent_link(
     assert!(!fixture.root.join("original-copy-parent/copy.bin").exists());
     Ok(())
 }
+
+#[test]
+fn copy_destination_created_by_someone_else_is_an_existing_output(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let path = fixture.root.join("final.bin");
+    let output = fixture.capabilities.reopen_output(&path)?;
+    std::fs::write(&path, b"foreign")?;
+
+    let result = output.open_copy(None);
+
+    assert!(matches!(
+        result,
+        Err(super::PathError::OutputExists { path: actual }) if actual == path
+    ));
+    assert_eq!(std::fs::read(&path)?, b"foreign");
+    Ok(())
+}

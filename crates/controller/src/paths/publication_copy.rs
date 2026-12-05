@@ -100,7 +100,16 @@ impl RootedOutput {
         }
         let file = directory
             .open_with(&self.leaf, &options)
-            .map_err(|source| io_error(&self.display_path, source))?;
+            .map_err(|source| {
+                // Someone else created the destination after it was seen missing.
+                if source.kind() == io::ErrorKind::AlreadyExists && owned.is_none() {
+                    PathError::OutputExists {
+                        path: self.display_path.clone(),
+                    }
+                } else {
+                    io_error(&self.display_path, source)
+                }
+            })?;
         let destination = CopyDestination {
             directory,
             leaf: self.leaf.clone(),
