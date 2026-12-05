@@ -1822,23 +1822,31 @@ fn parse_nvidia_smi_compute_apps_vram(stdout: &str, pid: u32) -> Option<u64> {
     matched.then_some(total_vram_bytes)
 }
 
+/// nvidia-smi hangs when the driver does; a sample then goes without GPU data.
+#[cfg(target_os = "linux")]
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs an nvidia-smi query and returns its stdout if it succeeds in time.
+#[cfg(target_os = "linux")]
+fn nvidia_smi_stdout(command: &mut Command, timeout: Duration) -> Option<String> {
+    let output = crate::subprocess::output_with_timeout(command, None, timeout).ok()?;
+    if !output.status?.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn query_nvidia_smi_gpu_snapshot() -> Option<NvidiaSmiGpuSnapshot> {
     #[cfg(target_os = "linux")]
     {
-        let output = Command::new("nvidia-smi")
-            .args([
+        let stdout = nvidia_smi_stdout(
+            Command::new("nvidia-smi").args([
                 "--query-gpu=utilization.gpu,memory.used,memory.total",
                 "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_nvidia_smi_gpu_snapshot(stdout.as_ref())
+            ]),
+            NVIDIA_SMI_TIMEOUT,
+        )?;
+        parse_nvidia_smi_gpu_snapshot(&stdout)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1849,26 +1857,27 @@ fn query_nvidia_smi_gpu_snapshot() -> Option<NvidiaSmiGpuSnapshot> {
 fn query_nvidia_smi_process_vram_bytes(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let output = Command::new("nvidia-smi")
-            .args([
+        let stdout = nvidia_smi_stdout(
+            Command::new("nvidia-smi").args([
                 "--query-compute-apps=pid,used_gpu_memory",
                 "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_nvidia_smi_compute_apps_vram(stdout.as_ref(), pid)
+            ]),
+            NVIDIA_SMI_TIMEOUT,
+        )?;
+        parse_nvidia_smi_compute_apps_vram(&stdout, pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
     }
+}
+
+/// Takes a sample off the async workers: it reads /proc and runs nvidia-smi.
+async fn runtime_performance_sample() -> RuntimePerformanceSample {
+    tokio::task::spawn_blocking(collect_runtime_performance_sample)
+        .await
+        .expect("performance sampling panicked")
 }
 
 fn collect_runtime_performance_sample() -> RuntimePerformanceSample {
@@ -2070,7 +2079,7 @@ async fn get_performance_current(State(state): State<AppState>) -> Json<serde_js
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let mut payload = enabled_performance_envelope(&sample);
     if let serde_json::Value::Object(ref mut object) = payload {
         object.insert(
@@ -2096,7 +2105,7 @@ async fn get_performance_overview(State(state): State<AppState>) -> Json<serde_j
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let mut payload = enabled_performance_envelope(&sample);
     if let serde_json::Value::Object(ref mut object) = payload {
         object.insert(
@@ -2122,7 +2131,7 @@ async fn get_performance_export(State(state): State<AppState>) -> Json<serde_jso
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let now_ms = Utc::now().timestamp_millis();
     record_runtime_performance_series_sample(&state, now_ms, &sample);
 
@@ -10839,6 +10848,23 @@ mod tests {
         let percent =
             compute_cpu_util_percent(previous, current).expect("deltas should produce percent");
         assert!((percent - 70.0).abs() < 1e-6);
+    }
+
+    /// A hung driver makes nvidia-smi hang; the query gives up instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvidia_smi_query_gives_up_at_its_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Test-only stand-in for a hung nvidia-smi.
+        let script = dir.path().join("hung-nvidia-smi");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(
+            nvidia_smi_stdout(&mut Command::new(&script), Duration::from_millis(200)).is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
