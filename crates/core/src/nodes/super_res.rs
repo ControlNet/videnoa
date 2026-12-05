@@ -339,7 +339,12 @@ impl FrameProcessor for SuperResPreprocess {
                     width,
                 })
             }
-            _ => bail!("SuperResPreprocess: expected CpuRgb or NchwF32, got other variant"),
+            // Already the inference input: an FP16 super-resolution before a
+            // three-input interpolator forwards its tensors as the originals.
+            frame @ Frame::NchwF16 { .. } => Ok(frame),
+            _ => {
+                bail!("SuperResPreprocess: expected CpuRgb, NchwF32 or NchwF16, got other variant")
+            }
         }
     }
 }
@@ -748,6 +753,17 @@ impl FrameProcessor for SuperResNode {
 
         let use_iobinding = self.use_iobinding;
 
+        // An FP16 super-resolution before a three-input interpolator forwards
+        // its FP16 tensors as the original frames.
+        let frame = match frame {
+            Frame::NchwF16 {
+                data,
+                height,
+                width,
+            } => nchw_f16_frame_to_f32(data, height, width),
+            other => other,
+        };
+
         match frame {
             Frame::CpuRgb {
                 data,
@@ -1108,6 +1124,19 @@ fn cpu_rgb_to_nchw_into(
 fn quantize_high_bit_sample_to_u8(sample: u16) -> u8 {
     const RGB48_MAX: u32 = u16::MAX as u32;
     ((u32::from(sample) * 255 + RGB48_MAX / 2) / RGB48_MAX) as u8
+}
+
+/// Widens FP16 NCHW planes to an `NchwF32` frame of the same size.
+fn nchw_f16_frame_to_f32(data: Vec<u16>, height: u32, width: u32) -> Frame {
+    let data = data
+        .into_iter()
+        .map(|bits| f16::from_bits(bits).to_f32())
+        .collect();
+    Frame::NchwF32 {
+        data,
+        height,
+        width,
+    }
 }
 
 /// Reflection padding mirrors up to `PAD_ALIGN - 1` rows or columns of the
@@ -2229,6 +2258,49 @@ mod tests {
     }
 
     #[test]
+    fn test_preprocess_passes_nchw_f16_through() {
+        // An FP16 super-resolution before a three-input interpolator forwards
+        // its FP16 tensors as the original frames.
+        let data: Vec<u16> = [0.0_f32, 0.25, 0.5, 0.75, 1.0, 0.125]
+            .into_iter()
+            .map(|value| f16::from_f32(value).to_bits())
+            .collect();
+        let frame = Frame::NchwF16 {
+            data: data.clone(),
+            height: 1,
+            width: 2,
+        };
+        let mut stage = SuperResPreprocess::new(FramePool::shared());
+
+        match stage.process_frame(frame, &ExecutionContext::default()) {
+            Ok(Frame::NchwF16 {
+                data: out,
+                height: 1,
+                width: 2,
+            }) => assert_eq!(out, data),
+            Ok(_) => panic!("expected the 1x2 NchwF16 frame back"),
+            Err(error) => panic!("NchwF16 must be accepted: {error:#}"),
+        }
+    }
+
+    #[test]
+    fn test_nchw_f16_frames_widen_to_nchw_f32() {
+        let data: Vec<u16> = [0.0_f32, 0.25, 0.5, 0.75, 1.0, 0.125]
+            .into_iter()
+            .map(|value| f16::from_f32(value).to_bits())
+            .collect();
+
+        match nchw_f16_frame_to_f32(data, 1, 2) {
+            Frame::NchwF32 {
+                data,
+                height: 1,
+                width: 2,
+            } => assert_eq!(data, vec![0.0, 0.25, 0.5, 0.75, 1.0, 0.125]),
+            _ => panic!("expected a 1x2 NchwF32 frame"),
+        }
+    }
+
+    #[test]
     fn test_preprocess_converts_10bit_rgb_to_nchw_f16() {
         let mut data = Vec::new();
         for _ in 0..(2 * 2) {
@@ -2342,8 +2414,9 @@ mod tests {
 
     #[test]
     fn test_preprocess_rejects_non_rgb() {
-        let frame = Frame::NchwF16 {
-            data: vec![0; 12],
+        let frame = Frame::CpuTensor {
+            data: vec![0.0; 12],
+            channels: 3,
             height: 2,
             width: 2,
         };
