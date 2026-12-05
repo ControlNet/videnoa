@@ -142,7 +142,11 @@ impl TransferExecutor {
                 context.jitter,
             )
             .await?;
-        cleanup?;
+        // The retry is committed and the next attempt replaces the partial,
+        // so a failed DELETE, such as a 401 or 429, only gets logged.
+        if let Err(error) = cleanup {
+            tracing::warn!(task_id = %context.task.id, error = %error, "Mismatched remote upload partial was not deleted");
+        }
         Ok(outcome)
     }
 
