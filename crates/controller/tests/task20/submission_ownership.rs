@@ -384,3 +384,41 @@ async fn rejected_submission_with_concurrent_cancel_releases_ownership() -> Test
     assert_eq!(worker.job_count().await, 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_without_remote_paths_fails_the_task_instead_of_the_controller() -> TestResult {
+    // Given: a staged attempt whose durable remote input path was lost.
+    let gate = CheckpointGate::new(TransferCheckpointPoint::BeforeRemoteSubmit);
+    let observer: Arc<dyn TransferCheckpointObserver> = gate.clone();
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start_with_checkpoint_observer(Some(observer)).await?;
+    fixture.register_worker(&worker, "missing-paths").await?;
+    let task = fixture.create_task("missing-paths", b"input-video").await?;
+    gate.wait().await?;
+    fixture.crash().await?;
+    gate.release();
+    sqlx::query("UPDATE task_attempts SET remote_input_path = NULL WHERE task_id = ?")
+        .bind(task.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+
+    // When: submission reconciles the attempt.
+    let report = fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, chrono::Utc::now())
+        .await?;
+
+    // Then: only the task fails, as ambiguous, and nothing was submitted.
+    assert_eq!(
+        report.command_kind(task.id),
+        Some(videnoa_controller::recovery::RecoveryCommandKind::Terminal)
+    );
+    let failed = fixture.store.task(task.id).await?.expect("task");
+    assert_eq!(failed.status, TaskStatus::Failed);
+    assert_eq!(
+        failed.failure.map(|failure| failure.failure_code),
+        Some(videnoa_controller::domain::FailureCode::RemoteStateAmbiguous)
+    );
+    assert_eq!(worker.counters().await.get(Route::Run), 0);
+    Ok(())
+}

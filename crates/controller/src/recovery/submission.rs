@@ -14,6 +14,8 @@ use super::{
     AssignedWorker, Reconciler, RecoveryCommandKind, RecoveryError, RecoveryReport, StagePermit,
 };
 
+const MISSING_REMOTE_PATHS: &str = "durable attempt is missing its remote paths";
+
 impl Reconciler {
     pub(super) async fn reconcile_submission(
         &self,
@@ -71,7 +73,11 @@ impl Reconciler {
             report.defer(task.id);
             return Ok(());
         }
-        let (input, output) = remote_paths(&attempt)?;
+        let Some((input, output)) = remote_paths(&attempt) else {
+            return self
+                .fail_ambiguous(&task, Some(&attempt), MISSING_REMOTE_PATHS, now, stage, report)
+                .await;
+        };
         let submitted = match worker
             .client
             .run(
@@ -135,10 +141,18 @@ impl Reconciler {
                     .await
             }
             TaskStatus::Processing => {
-                let remote_job_id = attempt
-                    .attempt
-                    .remote_job_id
-                    .ok_or(RecoveryError::MissingRemoteEvidence)?;
+                let Some(remote_job_id) = attempt.attempt.remote_job_id else {
+                    return self
+                        .fail_ambiguous(
+                            &task,
+                            Some(&attempt),
+                            "durable attempt is missing remote submission evidence",
+                            now,
+                            stage,
+                            report,
+                        )
+                        .await;
+                };
                 match stop_remote_job(worker, remote_job_id).await {
                     Ok(true) => {}
                     // Its files stay until the job stops using them.
@@ -187,7 +201,11 @@ impl Reconciler {
             report.defer(task.id);
             return Ok(());
         }
-        let (input, output) = remote_paths(&attempt)?;
+        let Some((input, output)) = remote_paths(&attempt) else {
+            return self
+                .fail_ambiguous(&task, Some(&attempt), MISSING_REMOTE_PATHS, now, stage, report)
+                .await;
+        };
         // A protocol-2 Worker says whether the submission was accepted
         // without creating a job. An older one is asked by resubmitting
         // with the same key, which creates the job if it was not.

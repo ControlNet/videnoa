@@ -120,7 +120,6 @@ impl StageError {
                 | crate::recovery::RecoveryError::Scheduler(_)
                 | crate::recovery::RecoveryError::MissingAttempt
                 | crate::recovery::RecoveryError::MissingWorker
-                | crate::recovery::RecoveryError::MissingRemoteEvidence
                 | crate::recovery::RecoveryError::HealthDelayRange
                 | crate::recovery::RecoveryError::SubmissionDelayRange,
             )
