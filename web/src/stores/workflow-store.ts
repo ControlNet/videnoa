@@ -395,6 +395,20 @@ function remapDynamicPortEdgeHandles(
   });
 }
 
+function dropEdgesOnMissingPorts(
+  edges: Edge[],
+  nodeId: string,
+  side: 'source' | 'target',
+  portNames: Set<string>,
+): Edge[] {
+  return edges.filter((edge) => {
+    const handle = side === 'source'
+      ? edge.source === nodeId ? edge.sourceHandle : null
+      : edge.target === nodeId ? edge.targetHandle : null;
+    return !handle || portNames.has(handle);
+  });
+}
+
 function extractWorkflowInterface(
   nodes: Node<PipelineNodeData>[],
 ): WorkflowInterface | null {
@@ -494,18 +508,23 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       const previousPorts = parseDynamicPortConfig(targetNode.data.params.ports);
       const requestedPorts = parseDynamicPortConfig(params.ports);
       const normalizedPorts = normalizeDynamicPorts(requestedPorts, previousPorts);
-      const remap = buildDynamicPortRenameMap(previousPorts, normalizedPorts);
+      // Ports line up by index only for a rename or retype; adding or
+      // removing one keeps every surviving name, so nothing is remapped.
+      const remap = previousPorts.length === normalizedPorts.length
+        ? buildDynamicPortRenameMap(previousPorts, normalizedPorts)
+        : new Map<string, string>();
+      const side = nodeType === 'WorkflowInput' ? 'source' : 'target';
 
       nextParams = {
         ...params,
         ports: JSON.stringify(normalizedPorts),
       };
 
-      nextEdges = remapDynamicPortEdgeHandles(
-        state.edges,
+      nextEdges = dropEdgesOnMissingPorts(
+        remapDynamicPortEdgeHandles(state.edges, nodeId, side, remap),
         nodeId,
-        nodeType === 'WorkflowInput' ? 'source' : 'target',
-        remap,
+        side,
+        new Set(normalizedPorts.map((port) => port.name)),
       );
     }
 

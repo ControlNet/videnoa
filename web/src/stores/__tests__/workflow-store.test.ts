@@ -410,6 +410,82 @@ describe('updateNodeParams dynamic WorkflowIO ports', () => {
   });
 });
 
+describe('updateNodeParams dynamic WorkflowIO port removal', () => {
+  it('drops only the removed WorkflowInput port edges and leaves the others on their ports', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([
+          { name: 'a', port_type: 'Path' },
+          { name: 'b', port_type: 'Path' },
+        ]),
+      }),
+      makeNode('x', 'VideoOutput'),
+      makeNode('y', 'VideoOutput'),
+    ];
+    const edges = [
+      makeEdge('e-a', 'wf-input', 'x', 'a', 'source_path'),
+      makeEdge('e-b', 'wf-input', 'y', 'b', 'source_path'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([{ name: 'b', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.target, edge.sourceHandle])).toEqual([['e-b', 'y', 'b']]);
+  });
+
+  it('drops only the removed WorkflowOutput port edges', () => {
+    const nodes = [
+      makeNode('video-input', 'VideoInput'),
+      makeNode('wf-output', 'WorkflowOutput', {
+        ports: JSON.stringify([
+          { name: 'first', port_type: 'Path' },
+          { name: 'second', port_type: 'Path' },
+        ]),
+      }),
+    ];
+    const edges = [
+      makeEdge('e-first', 'video-input', 'wf-output', 'source_path', 'first'),
+      makeEdge('e-second', 'video-input', 'wf-output', 'source_path', 'second'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-output', {
+      ports: JSON.stringify([{ name: 'second', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.targetHandle])).toEqual([['e-second', 'second']]);
+  });
+
+  it('drops the edges of a removed last port', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([
+          { name: 'a', port_type: 'Path' },
+          { name: 'b', port_type: 'Path' },
+        ]),
+      }),
+      makeNode('x', 'VideoOutput'),
+      makeNode('y', 'VideoOutput'),
+    ];
+    const edges = [
+      makeEdge('e-a', 'wf-input', 'x', 'a', 'source_path'),
+      makeEdge('e-b', 'wf-input', 'y', 'b', 'source_path'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([{ name: 'a', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.sourceHandle])).toEqual([['e-a', 'a']]);
+  });
+});
+
 describe('undo / redo', () => {
   it('undoes addNode and redoes it', () => {
     const { addNode, undo, redo } = useWorkflowStore.getState();
