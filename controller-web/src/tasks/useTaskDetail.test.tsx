@@ -188,6 +188,33 @@ describe("task detail refresh window", () => {
     expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
   })
 
+  it("lets the first load finish while same-task progress keeps arriving", async () => {
+    // Given: a processing task whose first detail GET is slower than its progress updates.
+    const { apiClient, requests } = controlledApiClient()
+    const original = task(taskAId, "/media/task-a.mkv", 1)
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(1))
+    const firstLoad = findRequest(requests, taskAId, 0)
+
+    // When: three progress deltas arrive before it answers.
+    for (const version of [2, 3, 4]) {
+      act(() => appTaskUpdateStore.publish(task(taskAId, "/media/task-a.mkv", version)))
+    }
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Then: the first GET is not restarted, it renders, and one trailing GET picks up the deltas.
+    expect(firstLoad.signal.aborted).toBe(false)
+    expect(requestsFor(requests, taskAId, 0)).toHaveLength(1)
+    firstLoad.respond(detail(original, [], 0))
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(1))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+    findRequest(requests, taskAId, 0).respond(detail(task(taskAId, "/media/task-a.mkv", 4), [], 0))
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(4))
+    expect(requestsFor(requests, taskAId, 0)).toHaveLength(2)
+  })
+
   it("retains loadMore attempts when loadMore resolves before an in-flight SSE refresh", async () => {
     const { apiClient, requests } = controlledApiClient()
     const total = 250

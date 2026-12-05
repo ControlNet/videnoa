@@ -65,6 +65,8 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const detailRef = useRef<TaskDetail | null>(null)
   const detailOwnerRef = useRef<DetailOwner | null>(null)
   const historyRequestRef = useRef<HistoryRequest | null>(null)
+  const detailRequestInFlight = useRef(false)
+  const pendingSameTaskRefresh = useRef(false)
 
   useLayoutEffect(() => {
     selectedTaskId.current = taskId
@@ -88,7 +90,17 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
     generationRef.current += 1
     setGeneration(generationRef.current)
   }, [cancelHistoryRequest])
+  /*
+   * A processing task reports progress about once a second. Restarting the
+   * detail GET on each of those aborts it before a slow Controller can answer,
+   * so the first load never finishes; instead one refresh is queued and runs
+   * when the GET in flight settles.
+   */
   const refreshSameTask = useCallback(() => {
+    if (detailRequestInFlight.current) {
+      pendingSameTaskRefresh.current = true
+      return
+    }
     generationRef.current += 1
     setGeneration(generationRef.current)
   }, [])
@@ -188,6 +200,8 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
      * page: re-requesting the default page collapsed an expanded history back to
      * 100 attempts on every update.
      */
+    detailRequestInFlight.current = true
+    pendingSameTaskRefresh.current = false
     const retainedAtStart = isSelectionChange ? null : detailRef.current
     const limit = Math.min(Math.max(retainedAtStart?.attempts.length ?? attemptPageSize, attemptPageSize), attemptPageMaximum)
     void apiClient.request(`api/tasks/${owner.taskId}?limit=${limit}&offset=0`, { schema: taskDetailSchema, signal: controller.signal }).then(
@@ -212,9 +226,13 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
         }
         setDetail(next)
         setLoading(false)
+        detailRequestInFlight.current = false
+        if (pendingSameTaskRefresh.current) refreshSameTask()
       },
       (reason: unknown) => {
         if (controller.signal.aborted || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
+        detailRequestInFlight.current = false
+        pendingSameTaskRefresh.current = false
         if (reason instanceof ApiClientError) {
           setError(reason.code === "network_failure" ? "Controller could not load task detail." : reason.message)
           setLoading(false)
@@ -226,7 +244,7 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
     return () => {
       controller.abort()
     }
-  }, [abortHistoryRequest, apiClient, generation, taskId])
+  }, [abortHistoryRequest, apiClient, generation, refreshSameTask, taskId])
 
   useEffect(() => {
     if (invalidation.generation <= appliedInvalidation.current) return
