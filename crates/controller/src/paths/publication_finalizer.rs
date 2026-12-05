@@ -136,9 +136,12 @@ pub(super) fn sync_directory(directory: &Dir) -> Result<(), io::Error> {
     rustix::fs::fsync(sync_handle).map_err(io::Error::from)
 }
 
+// Windows cannot flush a directory: `FlushFileBuffers` needs write access, which
+// directory handles do not have. Every artifact and evidence file completes its own
+// `sync_all` before the same-volume rename, so this is a successful no-op.
 #[cfg(windows)]
-pub(super) fn sync_directory(directory: &Dir) -> Result<(), io::Error> {
-    directory.try_clone()?.into_std_file().sync_all()
+pub(super) fn sync_directory(_directory: &Dir) -> Result<(), io::Error> {
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]

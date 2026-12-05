@@ -246,35 +246,10 @@ impl TempArtifact {
 }
 
 async fn sync_directory(directory: Dir, display: PathBuf) -> Result<(), PathError> {
-    tokio::task::spawn_blocking(move || sync_directory_blocking(&directory))
+    tokio::task::spawn_blocking(move || super::publication_finalizer::sync_directory(&directory))
         .await
         .map_err(|source| io_error(&display, io::Error::other(source)))?
         .map_err(|source| io_error(&display, source))
-}
-
-#[cfg(unix)]
-fn sync_directory_blocking(directory: &Dir) -> Result<(), io::Error> {
-    let sync_handle = rustix::fs::openat(
-        directory,
-        ".",
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    rustix::fs::fsync(sync_handle).map_err(io::Error::from)
-}
-
-#[cfg(windows)]
-fn sync_directory_blocking(directory: &Dir) -> Result<(), io::Error> {
-    directory.try_clone()?.into_std_file().sync_all()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn sync_directory_blocking(_directory: &Dir) -> Result<(), io::Error> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "durable directory synchronization is unsupported on this platform",
-    ))
 }
 
 fn io_error(path: &Path, source: io::Error) -> PathError {

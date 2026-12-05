@@ -274,6 +274,27 @@ fn retained_copy_directory_sync_does_not_follow_a_replacement_parent_link(
     Ok(())
 }
 
+// Windows directory handles cannot be flushed, so directory sync must not fail there.
+#[tokio::test]
+async fn temp_artifact_parent_sync_and_rename_succeed() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let workspace = fixture
+        .capabilities
+        .temp_workspace(TaskId::random(), true)?
+        .ok_or_else(|| std::io::Error::other("temporary workspace was not created"))?;
+    let part = workspace.artifact("output.bin.part")?;
+    part.create_truncated()?.write_all(b"durable bytes")?;
+    part.sync_parent().await?;
+    let verified = workspace.artifact("output.bin.verified")?;
+    part.rename_to(&verified).await?;
+    assert_eq!(
+        verified.open_read()?.map(|(_, metadata)| metadata.len()),
+        Some(13)
+    );
+    assert!(part.open_read()?.is_none());
+    Ok(())
+}
+
 #[test]
 fn copy_destination_created_by_someone_else_is_an_existing_output(
 ) -> Result<(), Box<dyn std::error::Error>> {
