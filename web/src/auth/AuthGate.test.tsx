@@ -134,6 +134,24 @@ it('shows a generic message when sign-in fails unexpectedly', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent('Unable to complete the request. Please retry.');
 });
 
+it('keeps a fresh sign-in when an older session check resolves after it', async () => {
+  let resolveCheck: (response: Response) => void = () => {};
+  const fetcher = vi.fn()
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { resolveCheck = resolve; }))
+    .mockResolvedValue(Response.json({}));
+  vi.stubGlobal('fetch', fetcher);
+
+  const check = useAuthStore.getState().refresh();
+  useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: testCsrf });
+  resolveCheck(Response.json({ password_enabled: true, authenticated: false }));
+  await check;
+
+  expect(useAuthStore.getState().session?.authenticated).toBe(true);
+  await authenticatedFetch('/api/jobs/example', { method: 'DELETE' });
+  const init = fetcher.mock.calls[1][1] as RequestInit;
+  expect(new Headers(init.headers).get('x-csrf-token')).toBe(testCsrf);
+});
+
 it('shows a generic message when a password change fails unexpectedly', async () => {
   useAuthStore.setState({ session: { password_enabled: true, authenticated: true }, error: null });
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
