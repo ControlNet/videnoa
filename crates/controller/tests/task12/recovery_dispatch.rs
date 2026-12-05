@@ -117,6 +117,35 @@ async fn recovery_dispatch_executes_download_through_production_executor() -> Te
     Ok(())
 }
 
+#[tokio::test]
+async fn malformed_upload_recovery_fails_the_task_instead_of_looping() -> TestResult {
+    // Given: reserved upload work whose attempt retry state disagrees with its task.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.reserved_task(vec![29_u8; 20_000]).await?;
+    let report = reconciler(&fixture)?.reconcile_startup(fixture.now).await?;
+    sqlx::query("UPDATE task_attempts SET retry_count = retry_count + 1 WHERE task_id = ?")
+        .bind(prepared.task_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+
+    // When: the dispatcher reaches the malformed upload.
+    fixture
+        .executor()?
+        .dispatch_recovery(&report, fixture.now, JitterSample::default())
+        .await?;
+
+    // Then: the task fails as ambiguous rather than deferring forever.
+    let task = fixture.task(prepared.task_id).await?;
+    assert_eq!(task.status, videnoa_controller::domain::TaskStatus::Failed);
+    assert_eq!(
+        task.failure.map(|failure| failure.failure_code),
+        Some(videnoa_controller::domain::FailureCode::RemoteStateAmbiguous)
+    );
+    assert_eq!(server.counters().await.get(Route::Upload), 0);
+    Ok(())
+}
+
 fn reconciler(fixture: &Fixture) -> TestResult<Reconciler> {
     Ok(Reconciler::new(
         fixture.store.clone(),

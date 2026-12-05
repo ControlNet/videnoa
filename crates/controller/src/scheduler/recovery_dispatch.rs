@@ -147,17 +147,15 @@ impl TransferExecutor {
             .ok_or(TransferError::MissingEvidence)?;
         let attempt = self.resources.store.current_attempt(task_id).await?;
         let stage = match task.status {
+            TaskStatus::Reserved | TaskStatus::Uploading => FailureStage::Upload,
+            TaskStatus::RemoteCompleted | TaskStatus::Downloading => FailureStage::Download,
             TaskStatus::Verifying => FailureStage::Verification,
             TaskStatus::Publishing => FailureStage::Publication,
             TaskStatus::RemoteCleanup => FailureStage::RemoteCleanup,
             TaskStatus::Queued
-            | TaskStatus::Reserved
-            | TaskStatus::Uploading
             | TaskStatus::Staged
             | TaskStatus::Submitting
             | TaskStatus::Processing
-            | TaskStatus::RemoteCompleted
-            | TaskStatus::Downloading
             | TaskStatus::Completed
             | TaskStatus::Failed
             | TaskStatus::Cancelled => return Err(TransferError::Conflict),
