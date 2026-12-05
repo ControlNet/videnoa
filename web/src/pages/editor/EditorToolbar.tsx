@@ -143,7 +143,10 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 					filename: currentFile.filename,
 					overwrite: true,
 				});
-				useWorkflowStore.getState().markSaved({ nodes, edges });
+				// A load or clear while the save ran replaces the current file.
+				if (useWorkflowStore.getState().currentFile === currentFile) {
+					useWorkflowStore.getState().markSaved({ nodes, edges });
+				}
 				toast.success(t("toolbar.toast.workflowSaved"));
 			} catch (err) {
 				reportSaveError(err, currentFile.filename.replace(/\.json$/, ""));
@@ -157,19 +160,23 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 		const name = saveName.trim();
 		if (!name) return;
 		try {
-			const { nodes, edges, exportWorkflow } = useWorkflowStore.getState();
+			const { nodes, edges, exportWorkflow, savedFingerprint } =
+				useWorkflowStore.getState();
 			const entry = await saveWorkflow(
 				name,
 				saveDesc.trim(),
 				exportWorkflow(),
 				overwrite ? { overwrite: true } : undefined,
 			);
-			useWorkflowStore.getState().setCurrentFile({
-				filename: entry.filename,
-				name: entry.name,
-				description: entry.description,
-			});
-			useWorkflowStore.getState().markSaved({ nodes, edges });
+			// A workflow loaded or cleared while the save ran is not this file.
+			if (useWorkflowStore.getState().savedFingerprint === savedFingerprint) {
+				useWorkflowStore.getState().setCurrentFile({
+					filename: entry.filename,
+					name: entry.name,
+					description: entry.description,
+				});
+				useWorkflowStore.getState().markSaved({ nodes, edges });
+			}
 			toast.success(t("toolbar.toast.workflowSaved"));
 			setReplaceTarget(null);
 			setSavePopoverOpen(false);

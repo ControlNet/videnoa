@@ -20,7 +20,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { ApiError, saveWorkflow } from "@/api/client";
 import { toast } from "@/components/shared/Toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { useWorkflowStore } from "@/stores/workflow-store";
+import { selectIsDirty, useWorkflowStore } from "@/stores/workflow-store";
 import { EditorToolbar } from "../EditorToolbar";
 
 vi.mock("@/api/client", async (importOriginal) => ({
@@ -131,6 +131,60 @@ describe("EditorToolbar save", () => {
 			expect(useWorkflowStore.getState().currentFile?.filename).toBe("Dup.json"),
 		);
 		expect(dialog).not.toBeInTheDocument();
+	});
+
+	it("does not give a workflow loaded during Save as the saved file's name", async () => {
+		let finishSave: (entry: ReturnType<typeof savedEntry>) => void = () => {};
+		vi.mocked(saveWorkflow).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishSave = resolve;
+			}),
+		);
+		renderToolbar();
+
+		await saveAs("A");
+		await waitFor(() => expect(saveWorkflow).toHaveBeenCalledTimes(1));
+
+		// Workflow B finishes loading while A's save is still in flight.
+		useWorkflowStore.getState().loadWorkflow({
+			nodes: [{ id: "p2", node_type: "Print", params: { value: "y" } }],
+			connections: [],
+		});
+		useWorkflowStore
+			.getState()
+			.setCurrentFile({ filename: "B.json", name: "B", description: "" });
+		finishSave(savedEntry("A.json", "A"));
+
+		await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+		expect(useWorkflowStore.getState().currentFile?.filename).toBe("B.json");
+	});
+
+	it("does not mark a workflow loaded during Save with the saved graph", async () => {
+		useWorkflowStore
+			.getState()
+			.setCurrentFile({ filename: "A.json", name: "A", description: "" });
+		let finishSave: (entry: ReturnType<typeof savedEntry>) => void = () => {};
+		vi.mocked(saveWorkflow).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishSave = resolve;
+			}),
+		);
+		renderToolbar();
+
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => expect(saveWorkflow).toHaveBeenCalledTimes(1));
+
+		useWorkflowStore.getState().loadWorkflow({
+			nodes: [{ id: "p2", node_type: "Print", params: { value: "y" } }],
+			connections: [],
+		});
+		useWorkflowStore
+			.getState()
+			.setCurrentFile({ filename: "B.json", name: "B", description: "" });
+		finishSave(savedEntry("A.json", "A"));
+
+		await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+		expect(selectIsDirty(useWorkflowStore.getState())).toBe(false);
 	});
 
 	it("explains that a preset's name cannot be used", async () => {
