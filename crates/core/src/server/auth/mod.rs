@@ -595,7 +595,12 @@ impl Database {
                 })();
                 match result {
                     Ok(reply) => {
-                        self.connection.execute_batch("COMMIT")?;
+                        // A failed COMMIT can leave the transaction open, which
+                        // would block every later credential change.
+                        if let Err(error) = self.connection.execute_batch("COMMIT") {
+                            let _ = self.connection.execute_batch("ROLLBACK");
+                            return Err(error.into());
+                        }
                         self.password_set.store(true, Ordering::SeqCst);
                         self.cached_password_digest =
                             Some(Sha256::digest(password.as_bytes()).into());

@@ -908,3 +908,32 @@ async fn limited_peer_cannot_use_the_bearer_cache_as_an_oracle() {
         before
     );
 }
+
+#[tokio::test]
+async fn failed_password_commit_rolls_the_transaction_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    {
+        // A deferred foreign-key violation makes COMMIT itself fail and, in
+        // SQLite, leaves the transaction open.
+        let database = service.0.database.lock().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE fk_target(id INTEGER PRIMARY KEY);
+                 CREATE TABLE fk_source(target INTEGER REFERENCES fk_target(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER break_commit AFTER INSERT ON credential BEGIN
+                     INSERT INTO fk_source VALUES (1);
+                 END;",
+            )
+            .unwrap();
+    }
+    assert!(service
+        .execute(context(None), setup("commit failure test"))
+        .await
+        .is_err());
+    let database = service.0.database.lock().unwrap();
+    assert!(database.connection.is_autocommit());
+    assert!(stored_hash(&database.connection).unwrap().is_none());
+}
