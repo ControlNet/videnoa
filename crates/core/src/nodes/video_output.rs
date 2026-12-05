@@ -2260,18 +2260,17 @@ mod tests {
         let mkvmerge = config.build_mkvmerge_args(video_only, merged);
         let ffmpeg = config.build_staged_ffmpeg_args(video_only);
 
-        // Then: every positional path is anchored at the working directory.
+        // Then: every positional path is anchored at the working directory
+        // (joined with the platform separator, so `.\` on Windows).
+        let anchored = |path: &str| Path::new(".").join(path).to_string_lossy().into_owned();
+        assert!(mkvmerge.contains(&anchored("@episode.mkv")), "{mkvmerge:?}");
         assert!(
-            mkvmerge.contains(&"./@episode.mkv".to_string()),
-            "{mkvmerge:?}"
-        );
-        assert!(
-            mkvmerge.contains(&"./-out/.episode.x.videnoa-video.mkv".to_string()),
+            mkvmerge.contains(&anchored("-out/.episode.x.videnoa-video.mkv")),
             "{mkvmerge:?}"
         );
         assert_eq!(
-            ffmpeg.last().map(String::as_str),
-            Some("./-out/.episode.x.videnoa-video.mkv")
+            ffmpeg.last(),
+            Some(&anchored("-out/.episode.x.videnoa-video.mkv"))
         );
     }
 

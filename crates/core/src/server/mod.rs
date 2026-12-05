@@ -4795,7 +4795,8 @@ mod tests {
     #[test]
     fn preview_probe_keeps_an_option_like_relative_path_a_path() {
         let args = preview_probe_args("-clip.mkv");
-        assert_eq!(args.last().map(String::as_str), Some("./-clip.mkv"));
+        let anchored = StdPath::new(".").join("-clip.mkv");
+        assert_eq!(args.last().map(String::as_str), anchored.to_str());
     }
 
     #[test]
