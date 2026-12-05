@@ -457,6 +457,15 @@ export function ComparisonViewer() {
 		if (!isOpen) return;
 
 		function handleKeyDown(e: KeyboardEvent) {
+			// Arrow keys move the caret in the path field and step the slider.
+			const target = e.target;
+			if (
+				target instanceof HTMLElement &&
+				(target.isContentEditable ||
+					target.closest("input, textarea, select") !== null)
+			) {
+				return;
+			}
 			if (e.key === "ArrowLeft") {
 				e.preventDefault();
 				selectFrame(selectedFrame - 1);

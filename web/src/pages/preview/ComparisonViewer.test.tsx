@@ -111,3 +111,13 @@ it("shows the grabbing cursor while a zoomed frame is dragged", async () => {
 	fireEvent.mouseUp(viewer);
 	expect(viewer.style.cursor).toBe("grab");
 });
+
+it("leaves arrow keys to a focused text field or slider", async () => {
+	await openFrames();
+	const pathInput = screen.getByPlaceholderText("Enter video file path...");
+
+	const notPrevented = fireEvent.keyDown(pathInput, { key: "ArrowRight" });
+
+	expect(notPrevented).toBe(true);
+	expect(screen.getByAltText("Before")).toHaveAttribute("src", "/test/frame-0.png");
+});
