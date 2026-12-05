@@ -265,6 +265,9 @@ pub fn extract_metadata(
     let height = video_stream
         .height
         .ok_or_else(|| anyhow!("video stream missing height"))?;
+    if width == 0 || height == 0 {
+        bail!("video stream reports {width}x{height} pixels");
+    }
     let (width, height) = if video_stream.is_quarter_turned() {
         (height, width)
     } else {
@@ -1126,6 +1129,16 @@ pub(crate) mod tests {
         );
         let (video_info, _) = extract_metadata(&probe, &test_mkv_path()).unwrap();
         assert_eq!(video_info.fps, 25.0);
+    }
+
+    #[test]
+    fn test_zero_sized_video_stream_is_rejected() {
+        let probe =
+            single_video_stream_probe(r#""width": 0, "height": 1080, "r_frame_rate": "25/1""#);
+        let error = extract_metadata(&probe, &test_mkv_path())
+            .err()
+            .expect("a 0-pixel-wide stream must be rejected");
+        assert!(error.to_string().contains("0x1080"), "{error:#}");
     }
 
     #[test]

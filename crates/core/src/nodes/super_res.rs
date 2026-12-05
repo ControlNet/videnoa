@@ -938,7 +938,7 @@ impl FrameProcessor for SuperResNode {
                 } else {
                     let arr = Array4::from_shape_vec((1, 3, h, w), data)
                         .context("SuperResNode: failed to reshape NchwF32 input")?;
-                    let padded = pad_nchw(&arr, h, w);
+                    let padded = pad_nchw(&arr, h, w)?;
 
                     let output_array = if tile_size > 0 {
                         run_tiled_inference(
@@ -1089,7 +1089,7 @@ fn cpu_rgb_to_nchw_into(
         _ => bail!("Unsupported bit depth: {bit_depth} (expected 8..=16)"),
     };
 
-    let padded = pad_nchw(&nchw, h, w);
+    let padded = pad_nchw(&nchw, h, w)?;
     *buf = Some(nchw);
     Ok((padded, h, w))
 }
@@ -1102,13 +1102,25 @@ fn quantize_high_bit_sample_to_u8(sample: u16) -> u8 {
     ((u32::from(sample) * 255 + RGB48_MAX / 2) / RGB48_MAX) as u8
 }
 
+/// Reflection padding mirrors up to `PAD_ALIGN - 1` rows or columns of the
+/// frame itself, so each side needs at least half the alignment.
+fn ensure_reflection_fits(h: usize, w: usize) -> Result<()> {
+    const MIN_SIDE: usize = PAD_ALIGN / 2;
+    anyhow::ensure!(
+        h >= MIN_SIDE && w >= MIN_SIDE,
+        "super-resolution needs frames of at least {MIN_SIDE}x{MIN_SIDE}, got {w}x{h}"
+    );
+    Ok(())
+}
+
 /// Reflection-pad NCHW array so H and W are multiples of [`PAD_ALIGN`].
-fn pad_nchw(arr: &Array4<f32>, h: usize, w: usize) -> Array4<f32> {
+fn pad_nchw(arr: &Array4<f32>, h: usize, w: usize) -> Result<Array4<f32>> {
+    ensure_reflection_fits(h, w)?;
     let pad_h = (PAD_ALIGN - (h % PAD_ALIGN)) % PAD_ALIGN;
     let pad_w = (PAD_ALIGN - (w % PAD_ALIGN)) % PAD_ALIGN;
 
     if pad_h == 0 && pad_w == 0 {
-        return arr.clone();
+        return Ok(arr.clone());
     }
 
     let new_h = h + pad_h;
@@ -1138,7 +1150,7 @@ fn pad_nchw(arr: &Array4<f32>, h: usize, w: usize) -> Array4<f32> {
         }
     }
 
-    padded
+    Ok(padded)
 }
 
 fn pad_amount(dim: usize) -> usize {
@@ -1168,15 +1180,16 @@ fn nchw_f32_to_f16_padded(data: &[f32], h: usize, w: usize) -> Result<ndarray::A
         offset += len;
     }
 
-    Ok(pad_f16_nchw(&nchw, h, w))
+    pad_f16_nchw(&nchw, h, w)
 }
 
-fn pad_f16_nchw(arr: &ndarray::ArrayD<f16>, h: usize, w: usize) -> ndarray::ArrayD<f16> {
+fn pad_f16_nchw(arr: &ndarray::ArrayD<f16>, h: usize, w: usize) -> Result<ndarray::ArrayD<f16>> {
+    ensure_reflection_fits(h, w)?;
     let pad_h = (PAD_ALIGN - (h % PAD_ALIGN)) % PAD_ALIGN;
     let pad_w = (PAD_ALIGN - (w % PAD_ALIGN)) % PAD_ALIGN;
 
     if pad_h == 0 && pad_w == 0 {
-        return arr.clone();
+        return Ok(arr.clone());
     }
 
     let new_h = h + pad_h;
@@ -1206,7 +1219,7 @@ fn pad_f16_nchw(arr: &ndarray::ArrayD<f16>, h: usize, w: usize) -> ndarray::Arra
         }
     }
 
-    padded
+    Ok(padded)
 }
 
 /// Convert interleaved HWC u8 RGB → f16 NCHW `[1,3,H,W]` with /255.0 normalization.
@@ -1297,7 +1310,7 @@ fn cpu_rgb_to_f16_nchw_into(
         offset += len;
     }
 
-    let padded = pad_f16_nchw(&nchw, h, w);
+    let padded = pad_f16_nchw(&nchw, h, w)?;
     *buf = Some(nchw);
     Ok((padded, h, w))
 }
@@ -1524,7 +1537,7 @@ fn run_tiled_inference(
                     &raw_tile.into_dimensionality::<ndarray::Ix4>()?,
                     tile_h,
                     tile_w,
-                )
+                )?
             } else {
                 input
                     .slice(s![.., .., in_y0..in_y1, in_x0..in_x1])
@@ -1663,7 +1676,7 @@ fn run_tiled_f16_inference(
                 .into_dyn();
 
             let tile_input = if tile_pad_h > 0 || tile_pad_w > 0 {
-                pad_f16_nchw(&raw_tile, tile_h, tile_w)
+                pad_f16_nchw(&raw_tile, tile_h, tile_w)?
             } else {
                 raw_tile
             };
@@ -1796,16 +1809,30 @@ mod tests {
     }
 
     #[test]
+    fn single_pixel_frames_are_rejected_instead_of_panicking() {
+        let rgb = vec![0u8; 3 * 8];
+        let err = cpu_rgb_to_nchw(&rgb, 8, 1, 8).expect_err("one row cannot be reflected");
+        assert!(err.to_string().contains("at least 2x2"), "{err:#}");
+
+        let err = cpu_rgb_to_f16_nchw(&rgb, 1, 8).expect_err("one column cannot be reflected");
+        assert!(err.to_string().contains("at least 2x2"), "{err:#}");
+
+        let planes = vec![0.0_f32; 3 * 8];
+        let err = nchw_f32_to_f16_padded(&planes, 1, 8).expect_err("one row cannot be reflected");
+        assert!(err.to_string().contains("at least 2x2"), "{err:#}");
+    }
+
+    #[test]
     fn test_pad_nchw_no_padding() {
         let arr = Array4::<f32>::ones((1, 3, 8, 8));
-        let padded = pad_nchw(&arr, 8, 8);
+        let padded = pad_nchw(&arr, 8, 8).unwrap();
         assert_eq!(padded.shape(), &[1, 3, 8, 8]);
     }
 
     #[test]
     fn test_pad_nchw_needs_padding() {
         let arr = Array4::<f32>::ones((1, 3, 5, 6));
-        let padded = pad_nchw(&arr, 5, 6);
+        let padded = pad_nchw(&arr, 5, 6).unwrap();
         assert_eq!(padded.shape(), &[1, 3, 8, 8]);
         assert_eq!(padded[[0, 0, 0, 0]], 1.0);
         assert_eq!(padded[[0, 0, 4, 5]], 1.0);
