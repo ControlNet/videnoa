@@ -1,4 +1,3 @@
-use chrono::Duration;
 use videnoa_controller::domain::{FailureCode, FailureStage, TaskStatus};
 use videnoa_controller::scheduler::{PublicationOutcome, TransferCheckpointPoint};
 
@@ -61,7 +60,7 @@ async fn remote_delete_server_error_retries_after_local_cleanup() -> TestResult 
         .executor()?
         .cleanup(
             prepared.task_id,
-            fixture.now + Duration::seconds(2),
+            retry_due(&fixture, &prepared).await?,
             zero_jitter()?,
         )
         .await?;
@@ -166,7 +165,7 @@ async fn remote_delete_network_failure_exhausts_without_replaying_work() -> Test
         .executor()?
         .cleanup(
             prepared.task_id,
-            fixture.now + Duration::seconds(2),
+            retry_due(&fixture, &prepared).await?,
             zero_jitter()?,
         )
         .await?;
@@ -174,7 +173,7 @@ async fn remote_delete_network_failure_exhausts_without_replaying_work() -> Test
         .executor()?
         .cleanup(
             prepared.task_id,
-            fixture.now + Duration::seconds(10),
+            retry_due(&fixture, &prepared).await?,
             zero_jitter()?,
         )
         .await?;
@@ -182,7 +181,7 @@ async fn remote_delete_network_failure_exhausts_without_replaying_work() -> Test
         .executor()?
         .cleanup(
             prepared.task_id,
-            fixture.now + Duration::seconds(20),
+            retry_due(&fixture, &prepared).await?,
             zero_jitter()?,
         )
         .await?;
@@ -243,4 +242,17 @@ async fn crash_after_remote_delete_converges_through_not_found() -> TestResult {
         TaskStatus::Completed
     );
     Ok(())
+}
+
+/// The durable retry deadline, so a slow machine cannot make a retry early.
+async fn retry_due(
+    fixture: &crate::transfer_support::Fixture,
+    prepared: &crate::transfer_support::PreparedTask,
+) -> TestResult<chrono::DateTime<chrono::Utc>> {
+    Ok(fixture
+        .task(prepared.task_id)
+        .await?
+        .retry
+        .next_retry_at
+        .ok_or_else(|| std::io::Error::other("no retry is scheduled"))?)
 }

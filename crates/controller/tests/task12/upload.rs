@@ -101,7 +101,12 @@ async fn upload_mismatch_deletes_only_owned_partial_and_retries_from_zero() -> T
         .executor()?
         .upload(
             prepared.task_id,
-            fixture.now + chrono::Duration::seconds(1),
+            fixture
+                .task(prepared.task_id)
+                .await?
+                .retry
+                .next_retry_at
+                .ok_or("no retry is scheduled")?,
             zero_jitter()?,
         )
         .await?;
@@ -296,7 +301,12 @@ async fn resized_upload_recovery_uses_persisted_current_size() -> TestResult {
         .executor()?
         .upload(
             prepared.task_id,
-            fixture.now + chrono::Duration::seconds(1),
+            fixture
+                .task(prepared.task_id)
+                .await?
+                .retry
+                .next_retry_at
+                .ok_or("no retry is scheduled")?,
             zero_jitter()?,
         )
         .await?;

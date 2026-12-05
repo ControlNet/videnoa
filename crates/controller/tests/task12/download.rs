@@ -154,7 +154,12 @@ async fn successful_download_clears_retry_metadata_on_task_and_attempt() -> Test
         .executor()?
         .download(
             prepared.task_id,
-            fixture.now + Duration::seconds(2),
+            fixture
+                .task(prepared.task_id)
+                .await?
+                .retry
+                .next_retry_at
+                .ok_or("no retry is scheduled")?,
             zero_jitter()?,
         )
         .await?;
