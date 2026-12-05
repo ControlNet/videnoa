@@ -3540,6 +3540,7 @@ async fn extract_frames(
     State(state): State<AppState>,
     Json(payload): Json<ExtractFramesRequest>,
 ) -> Result<(StatusCode, Json<ExtractFramesResponse>), AppError> {
+    state.ensure_not_shutting_down()?;
     if payload.count == 0 || payload.count > 100 {
         return Err(AppError::BadRequest(
             "count must be between 1 and 100".to_string(),
@@ -8979,6 +8980,24 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["error"].as_str().unwrap().contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn extract_frames_is_refused_during_shutdown() {
+        let state = test_state();
+        let mut app = app_router(state.clone());
+        state.begin_shutdown();
+        let (status, json) = post_json(
+            &mut app,
+            "/api/preview/extract",
+            serde_json::json!({
+                "video_path": temp_path_str("nonexistent-video-file-12345.mkv"),
+                "count": 3
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "shutting_down", "{json}");
     }
 
     #[tokio::test]
