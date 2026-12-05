@@ -50,10 +50,13 @@ impl VidenoaClient {
         // acceptance unknown: report it like a dropped connection, so the
         // caller replays the same key instead of failing the task. A body
         // that arrives whole but does not decode stays malformed.
-        let body = self.bounded_body(response).await.map_err(|error| match error {
-            VidenoaClientError::MalformedPayload => VidenoaClientError::Network,
-            error => error,
-        })?;
+        let body = self
+            .bounded_body(response)
+            .await
+            .map_err(|error| match error {
+                VidenoaClientError::MalformedPayload => VidenoaClientError::Network,
+                error => error,
+            })?;
         let receipt: RunReceipt =
             serde_json::from_slice(&body).map_err(|_| VidenoaClientError::MalformedPayload)?;
         Ok(RunSubmission { outcome, receipt })

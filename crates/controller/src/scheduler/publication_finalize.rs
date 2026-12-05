@@ -114,7 +114,6 @@ mod tests {
 
     #[test]
     fn copy_fallback_requires_renameat2_einval() {
-
         let error = |source| PathError::Io {
             path: PathBuf::from("output-parent"),
             source,

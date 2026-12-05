@@ -194,7 +194,9 @@ async fn rate_limited_download_waits_for_the_worker() -> TestResult {
     // Given: download work whose output stat is rate limited.
     let server = MockVidenoa::start().await?;
     let fixture = Fixture::new(&server, 1, 1).await?;
-    let prepared = fixture.remote_completed(&server, &[37_u8; 20_000]).await?;
+    let prepared = fixture
+        .remote_completed(&server, &vec![37_u8; 20_000])
+        .await?;
     server
         .set_fault(Fault::Response(ResponseFault {
             route: Route::Stat,
