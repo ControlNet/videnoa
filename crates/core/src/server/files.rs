@@ -13,7 +13,7 @@ use videnoa_protocol::{FileStatResponse, UploadResponse};
 
 use super::{AppError, AppState};
 
-mod path;
+pub(crate) mod path;
 
 use path::{resolve_workspace_path, PathRequirement};
 

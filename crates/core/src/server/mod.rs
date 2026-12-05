@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub mod auth;
-mod files;
+pub(crate) mod files;
 pub mod http_server;
 mod idempotency;
 pub mod iroh;
@@ -2560,7 +2560,10 @@ fn validate_run_workflow_name(raw_name: Option<&str>) -> Result<String, AppError
         ));
     }
 
-    if workflow_name.contains('/') || workflow_name.contains('\\') {
+    if workflow_name.contains('/')
+        || workflow_name.contains('\\')
+        || files::path::has_windows_drive_prefix(workflow_name)
+    {
         return Err(AppError::BadRequest(
             "workflow_name must not contain path separators".to_string(),
         ));
@@ -3053,7 +3056,10 @@ fn sanitize_workflow_filename(filename: &str) -> Result<(), AppError> {
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("filename must not be empty".into()));
     }
-    if trimmed.contains('/') || trimmed.contains('\\') {
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || files::path::has_windows_drive_prefix(trimmed)
+    {
         return Err(AppError::BadRequest(
             "filename must not contain path separators".into(),
         ));
@@ -8989,6 +8995,16 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["error"].as_str().unwrap().contains("not found"));
+    }
+
+    /// On Windows `dir.join("C:x.json")` replaces `dir`, escaping it.
+    #[test]
+    fn workflow_names_reject_windows_drive_prefixes() {
+        assert!(sanitize_workflow_filename("C:evil.json").is_err());
+        assert!(sanitize_workflow_filename(" c:evil.json").is_err());
+        assert!(validate_run_workflow_name(Some("C:evil")).is_err());
+        assert!(sanitize_workflow_filename("anime: 2x.json").is_ok());
+        assert!(validate_run_workflow_name(Some("anime: 2x")).is_ok());
     }
 
     #[tokio::test]

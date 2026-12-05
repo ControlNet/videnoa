@@ -177,7 +177,8 @@ fn parse_workspace_relative_path(relative_path: &str) -> Result<ParsedWorkspaceP
     })
 }
 
-fn has_windows_drive_prefix(path: &str) -> bool {
+/// `C:name`: on Windows, joining it onto a directory replaces the directory.
+pub(crate) fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }

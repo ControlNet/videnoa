@@ -186,7 +186,10 @@ pub fn sanitize_model_filename(filename: &str) -> Result<(), &'static str> {
     if filename.is_empty() {
         return Err("filename must not be empty");
     }
-    if filename.contains('/') || filename.contains('\\') {
+    if filename.contains('/')
+        || filename.contains('\\')
+        || crate::server::files::path::has_windows_drive_prefix(filename)
+    {
         return Err("filename must not contain path separators");
     }
     if filename.contains("..") {
@@ -410,6 +413,13 @@ mod tests {
     fn test_sanitize_filename_dotdot() {
         assert!(sanitize_model_filename("..model.onnx").is_err());
         assert!(sanitize_model_filename("model..onnx").is_err());
+    }
+
+    /// On Windows `dir.join("C:m.onnx")` replaces `dir`, escaping it.
+    #[test]
+    fn test_sanitize_filename_rejects_windows_drive_prefix() {
+        assert!(sanitize_model_filename("C:m.onnx").is_err());
+        assert!(sanitize_model_filename("anime:2x.onnx").is_ok());
     }
 
     #[test]
