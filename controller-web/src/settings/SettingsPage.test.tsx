@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { createApiClient } from "../api/client"
 import { type SettingsResponse, settingsUpdateRequestSchema } from "../api/settingsSchemas"
@@ -329,4 +329,28 @@ it("saves iroh relays one per line and reports the restart without locking the s
   expect(screen.getByText("Restart required")).toBeInTheDocument()
   expect(screen.getByRole("status")).toHaveTextContent("restart required")
   expect(screen.getByRole("button", { name: "Pause scheduler" })).toBeEnabled()
+})
+
+it("links to a wildcard listener through an IPv6 page address without doubling its brackets", async () => {
+  // Given: settings on a wildcard bind, read from a page opened at http://[::1]:3000/.
+  const fetcher: typeof fetch = async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+    if (request.method === "PUT") return Response.json({ ...testOnlySettings, version: 4, server: { host: "0.0.0.0", port: 4555 } })
+    return Response.json(testOnlySettings)
+  }
+  const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+  vi.stubGlobal("location", { ...window.location, protocol: "http:", hostname: "[::1]" })
+  try {
+    render(<SettingsPage apiClient={apiClient} />)
+
+    // When: only the port changes.
+    fireEvent.change(await screen.findByLabelText("Server port"), { target: { value: "4555" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: the reconnect link keeps the single pair of brackets the page address already has.
+    expect(await screen.findByRole("link", { name: /open Controller at the new address/i })).toHaveAttribute("href", "http://[::1]:4555/")
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })
