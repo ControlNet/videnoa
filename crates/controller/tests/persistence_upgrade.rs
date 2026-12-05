@@ -257,6 +257,28 @@ async fn released_history_is_purged_only_when_retention_is_set() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn retention_older_than_representable_dates_purges_nothing() -> TestResult {
+    // Given: released history and a retention period reaching past chrono's date range.
+    let (directory, store) = upgraded("v0.1.10").await?;
+    let config = ControllerConfig::for_workspace(directory.path())?;
+    std::fs::create_dir_all(&config.paths.temp_root)?;
+    let paths = PathCapabilities::open(&config.paths)?;
+    let forever = HistoryConfig {
+        retention_days: NonZeroU32::new(u32::MAX),
+    };
+
+    // When: the sweep runs.
+    let sweep = HistoryRetention::new(store.clone(), paths, forever)
+        .sweep(chrono::Utc::now())
+        .await?;
+
+    // Then: it does not panic, receipts still expire, and every task stays.
+    assert_eq!((sweep.expired_batch_receipts, sweep.purged_tasks), (1, 0));
+    assert_eq!(count(&store, "tasks").await?, 7);
+    Ok(())
+}
+
 async fn count(store: &Store, table: &str) -> TestResult<i64> {
     Ok(sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
         .fetch_one(store.database().pool())

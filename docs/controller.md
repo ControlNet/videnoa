@@ -108,7 +108,7 @@ Its optional `[iroh]` section (`relay_urls`, `use_public_relays`) is edited in W
 file and read at startup, so a change applies after the next Controller start.
 See [self-hosted relays](../docs/iroh.md#self-hosted-relays).
 Its optional `[history]` section takes `retention_days`, a positive number of
-days. It is off by default, which keeps every task. When set, an hourly sweep
+days up to 36500 (one hundred years). It is off by default, which keeps every task. When set, an hourly sweep
 purges a completed, cancelled or discarded task, or a failed task that Retry
 cannot resume, once it has not changed for that many days. It removes the
 task's Controller temporary files, attempts and `Idempotency-Key`; afterwards

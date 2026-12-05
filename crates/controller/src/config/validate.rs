@@ -3,6 +3,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::raw::{RawControllerConfig, RawIrohConfig};
+
+/// Longest history retention, one hundred years.
+const MAX_RETENTION_DAYS: u64 = 36_500;
 use super::{
     AuthConfig, ConfigError, ControllerConfig, HistoryConfig, IrohConfig, PathConfig, RetryConfig,
     SchedulerConfig, ServerConfig, TimeoutConfig, MAX_SESSION_SECONDS,
@@ -79,7 +82,7 @@ pub(super) fn build_config(
             retention_days: raw
                 .history
                 .retention_days
-                .map(|days| positive_nonzero_u32("history.retention_days", days))
+                .map(|days| retention_days("history.retention_days", days))
                 .transpose()?,
         },
     })
@@ -143,6 +146,17 @@ fn session_duration(field: &'static str, value: u64) -> Result<Duration, ConfigE
         });
     }
     positive_duration(field, value)
+}
+
+fn retention_days(field: &'static str, value: u64) -> Result<NonZeroU32, ConfigError> {
+    if value > MAX_RETENTION_DAYS {
+        return Err(ConfigError::NumericOverflow {
+            field,
+            value,
+            maximum: MAX_RETENTION_DAYS,
+        });
+    }
+    positive_nonzero_u32(field, value)
 }
 
 fn checked_u16(field: &'static str, value: u64) -> Result<u16, ConfigError> {

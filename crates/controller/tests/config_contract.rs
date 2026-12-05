@@ -232,5 +232,23 @@ fn history_retention_is_off_by_default_validated_and_preserved() -> TestResult {
             field: "history.retention_days"
         })
     ));
+
+    // A hundred years is the longest period; more is rejected.
+    let century = format!("{}\n[history]\nretention_days = 36500\n", complete_config());
+    let beyond = format!("{}\n[history]\nretention_days = 36501\n", complete_config());
+    assert_eq!(
+        ControllerConfig::from_toml(&century)?
+            .history
+            .retention_days,
+        NonZeroU32::new(36_500)
+    );
+    assert!(matches!(
+        ControllerConfig::from_toml(&beyond),
+        Err(ConfigError::NumericOverflow {
+            field: "history.retention_days",
+            value: 36_501,
+            maximum: 36_500,
+        })
+    ));
     Ok(())
 }
