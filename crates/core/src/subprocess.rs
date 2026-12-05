@@ -2,8 +2,10 @@
 //! bounded stderr capture for error messages, a deadline for `wait`, and a
 //! deadline-bounded run with concurrent stdin/stdout/stderr.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -75,6 +77,22 @@ fn kill_children_with_this_process() -> std::io::Result<()> {
         // and that is what ends the job's other members.
     }
     Ok(())
+}
+
+/// `path` as a positional argument for FFmpeg, FFprobe or MKVToolNix. A
+/// relative path whose first component starts with `-` would be read as an
+/// option, and mkvmerge reads `@file` as an options file and `+file` or
+/// `=file` as append or no-split markers, so such paths get a `./` prefix.
+pub(crate) fn positional_path(path: &Path) -> Cow<'_, Path> {
+    let looks_like_an_option = match path.components().next() {
+        Some(Component::Normal(first)) => first.to_string_lossy().starts_with(['-', '@', '+', '=']),
+        _ => false,
+    };
+    if looks_like_an_option {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Drains a child's stderr on a background thread so the child never blocks
@@ -254,6 +272,27 @@ pub(crate) fn output_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_paths_never_look_like_options() {
+        for (path, expected) in [
+            ("-x.mkv", "./-x.mkv"),
+            ("@opts.json", "./@opts.json"),
+            ("+part.mkv", "./+part.mkv"),
+            ("=part.mkv", "./=part.mkv"),
+            ("-out/.x.videnoa-direct.mkv", "./-out/.x.videnoa-direct.mkv"),
+            ("episode.mkv", "episode.mkv"),
+            ("dir/-x.mkv", "dir/-x.mkv"),
+            ("./-x.mkv", "./-x.mkv"),
+            ("/videos/@x.mkv", "/videos/@x.mkv"),
+        ] {
+            assert_eq!(
+                positional_path(Path::new(path)),
+                Path::new(expected),
+                "{path}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

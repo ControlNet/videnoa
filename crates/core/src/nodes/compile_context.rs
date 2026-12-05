@@ -1344,7 +1344,7 @@ fn total_frames_probe_args(stream_index: usize) -> Vec<String> {
 fn estimate_total_frames(input: &Path, stream_index: usize, fps: f64) -> Option<u64> {
     let output = crate::runtime::command_for("ffprobe")
         .args(total_frames_probe_args(stream_index))
-        .arg(input)
+        .arg(&*crate::subprocess::positional_path(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

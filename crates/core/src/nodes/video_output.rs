@@ -31,7 +31,8 @@ use crate::node::{ExecutionContext, Node, PortDefinition, StagedOutputHook};
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::streaming_executor::FrameSink;
 use crate::subprocess::{
-    describe_stderr, output_with_timeout, wait_or_kill, StderrTail, STDERR_TAIL_BYTES,
+    describe_stderr, output_with_timeout, positional_path, wait_or_kill, StderrTail,
+    STDERR_TAIL_BYTES,
 };
 use crate::types::{Frame, PortData, PortType};
 
@@ -200,9 +201,11 @@ impl EncoderConfig {
             "--no-global-tags".into(),
             "--default-track-flag".into(),
             "0:yes".into(),
-            video_only.to_string_lossy().into_owned(),
+            positional_path(video_only).to_string_lossy().into_owned(),
             "--no-video".into(),
-            self.source_path.to_string_lossy().into_owned(),
+            positional_path(&self.source_path)
+                .to_string_lossy()
+                .into_owned(),
         ]
     }
 
@@ -464,7 +467,7 @@ impl EncoderConfig {
         }
 
         if !copy_source_streams {
-            args.push(target.to_string_lossy().into_owned());
+            args.push(positional_path(target).to_string_lossy().into_owned());
             return args;
         }
 
@@ -472,7 +475,7 @@ impl EncoderConfig {
             args.extend(["-default_mode".into(), "passthrough".into()]);
         }
 
-        args.push(target.to_string_lossy().into_owned());
+        args.push(positional_path(target).to_string_lossy().into_owned());
 
         args
     }
@@ -541,7 +544,7 @@ impl MuxPlan {
         let mut identify = mkvmerge();
         identify
             .args(["--identify", "--identification-format", "json"])
-            .arg(&config.source_path);
+            .arg(&*positional_path(&config.source_path));
         let output = output_with_timeout(&mut identify, None, MKVMERGE_IDENTIFY_TIMEOUT).map_err(
             |error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
@@ -1223,7 +1226,7 @@ fn add_mkv_statistics_tags(output_path: &Path) {
     }
 
     match crate::runtime::command_for("mkvpropedit")
-        .arg(output_path)
+        .arg(&*positional_path(output_path))
         .arg("--add-track-statistics-tags")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2165,6 +2168,55 @@ mod tests {
                 &source,
             ]
         );
+    }
+
+    #[test]
+    fn tool_arguments_keep_option_like_relative_paths_as_paths() {
+        // Given: an operator-typed source and an output folder whose names
+        // start like options.
+        let mut config = default_config();
+        config.source_path = PathBuf::from("@episode.mkv");
+        let video_only = Path::new("-out/.episode.x.videnoa-video.mkv");
+        let merged = Path::new("-out/.episode.y.videnoa-mux.mkv");
+
+        // When: the mkvmerge and FFmpeg arguments are built.
+        let mkvmerge = config.build_mkvmerge_args(video_only, merged);
+        let ffmpeg = config.build_staged_ffmpeg_args(video_only);
+
+        // Then: every positional path is anchored at the working directory.
+        assert!(
+            mkvmerge.contains(&"./@episode.mkv".to_string()),
+            "{mkvmerge:?}"
+        );
+        assert!(
+            mkvmerge.contains(&"./-out/.episode.x.videnoa-video.mkv".to_string()),
+            "{mkvmerge:?}"
+        );
+        assert_eq!(
+            ffmpeg.last().map(String::as_str),
+            Some("./-out/.episode.x.videnoa-video.mkv")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkvmerge_identifies_an_option_like_source_by_its_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkvmerge = fake_ffmpeg(
+            dir.path(),
+            "mkvmerge-path-check",
+            r#"case "$4" in
+                 ./@*) printf '{"container": {"recognized": true, "supported": true}}' ;;
+                 *) echo "unexpected source argument $4" >&2; exit 2 ;;
+               esac"#,
+        );
+        let mut config = default_config();
+        config.source_path = PathBuf::from("@episode.mkv");
+        config.output_path = dir.path().join("out.mkv");
+
+        let plan = MuxPlan::for_config_with(&config, &mkvmerge).unwrap();
+
+        assert!(matches!(plan, MuxPlan::Mkvmerge { .. }));
     }
 
     #[test]

@@ -186,7 +186,9 @@ const FFPROBE_ARGS: [&str; 7] = [
 /// [`run_ffprobe`], killed when it does not finish within `timeout`.
 pub(crate) fn run_ffprobe_within(path: &Path, timeout: Duration) -> Result<FfprobeOutput> {
     let mut command = crate::runtime::command_for("ffprobe");
-    command.args(FFPROBE_ARGS).arg(path);
+    command
+        .args(FFPROBE_ARGS)
+        .arg(&*crate::subprocess::positional_path(path));
     let output = output_with_timeout(&mut command, None, timeout)
         .context("failed to execute ffprobe — is FFmpeg installed?")?;
     output.check("ffprobe")?;
@@ -196,7 +198,7 @@ pub(crate) fn run_ffprobe_within(path: &Path, timeout: Duration) -> Result<Ffpro
 pub fn run_ffprobe(path: &Path) -> Result<FfprobeOutput> {
     let output = crate::runtime::command_for("ffprobe")
         .args(FFPROBE_ARGS)
-        .arg(path)
+        .arg(&*crate::subprocess::positional_path(path))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
