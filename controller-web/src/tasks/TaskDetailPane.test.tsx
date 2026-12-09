@@ -34,6 +34,14 @@ describe("task detail pane selection", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
     expect(requests.filter((request) => request.method === "POST")).toHaveLength(0)
   })
+
+  it("extracts the filename from Windows backslash paths in the header", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    render(<TaskDetailPane apiClient={apiClient} taskId={taskAId} onClose={() => undefined} onChanged={() => undefined} />)
+    await respondTo(requests, taskAId, detail(task(taskAId, "C:\\Media\\Shows\\episode-01.mkv")))
+
+    expect(await screen.findByRole("heading", { name: "Processing · episode-01.mkv" })).toBeInTheDocument()
+  })
 })
 
 describe("task detail pane actions", () => {

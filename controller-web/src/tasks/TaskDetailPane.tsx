@@ -6,6 +6,7 @@ import { Button } from "../ui/Button"
 import { cancelTaskResponseSchema, retryTaskResponseSchema } from "../api/taskSchemas"
 import type { Worker } from "../api/workerSchemas"
 import { formatStatus } from "./format"
+import { taskName } from "./model"
 import { RetryWorkerMenu } from "./RetryWorkerMenu"
 import { TaskDetailContent } from "./TaskDetailContent"
 import {
@@ -173,7 +174,7 @@ function TaskDetailPaneBody({ apiClient, taskId, onClose, onChanged }: TaskDetai
     >
       <header className="task-detail-header">
         <div>
-          <h2>{task === undefined ? "Task Detail" : `${formatStatus(task.status)} · ${task.input_path.split("/").at(-1) ?? task.id}`}</h2>
+          <h2>{task === undefined ? "Task Detail" : `${formatStatus(task.status)} · ${taskName(task) || task.id}`}</h2>
         </div>
         <div className="task-detail-actions">
           {task !== undefined && canCancelTask(task) ? (
