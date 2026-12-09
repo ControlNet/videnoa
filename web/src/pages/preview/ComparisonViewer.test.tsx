@@ -121,3 +121,33 @@ it("leaves arrow keys to a focused text field or slider", async () => {
 	expect(notPrevented).toBe(true);
 	expect(screen.getByAltText("Before")).toHaveAttribute("src", "/test/frame-0.png");
 });
+
+it("sends the selected frame's server index rather than its array position", async () => {
+	vi.mocked(extractFrames).mockResolvedValueOnce({
+		preview_id: "sparse-preview",
+		frames: [
+			{ index: 2, url: "/test/frame-2.png" },
+			{ index: 5, url: "/test/frame-5.png" },
+		],
+	});
+	vi.mocked(processFrame).mockResolvedValue({ processed_url: "/test/out.png" });
+
+	await openFrames();
+
+	fireEvent.click(screen.getByRole("button", { name: "Process Frame" }));
+	await screen.findByAltText("After");
+	expect(processFrame).toHaveBeenLastCalledWith(
+		"sparse-preview",
+		2,
+		expect.any(Object),
+	);
+
+	fireEvent.click(screen.getByAltText("Frame 5"));
+	fireEvent.click(screen.getByRole("button", { name: "Process Frame" }));
+	await screen.findByAltText("After");
+	expect(processFrame).toHaveBeenLastCalledWith(
+		"sparse-preview",
+		5,
+		expect.any(Object),
+	);
+});

@@ -563,7 +563,8 @@ export function ComparisonViewer() {
 	// ── Process frame ──────────────────────────────────────────────────────────
 
 	const handleProcess = useCallback(async () => {
-		if (!previewId) return;
+		const frame = frames[selectedFrame];
+		if (!previewId || !frame) return;
 		const request = ++requestGeneration.current;
 		setProcessing(true);
 		setProcessedUrl(null);
@@ -571,7 +572,7 @@ export function ComparisonViewer() {
 
 		try {
 			const workflow = useWorkflowStore.getState().exportWorkflow();
-			const result = await processFrame(previewId, selectedFrame, workflow);
+			const result = await processFrame(previewId, frame.index, workflow);
 			if (request !== requestGeneration.current) return;
 			setProcessedUrl(result.processed_url);
 		} catch (err) {
@@ -580,7 +581,7 @@ export function ComparisonViewer() {
 		} finally {
 			if (request === requestGeneration.current) setProcessing(false);
 		}
-	}, [previewId, selectedFrame, t]);
+	}, [frames, previewId, selectedFrame, t]);
 
 	// ── Current before URL ─────────────────────────────────────────────────────
 
@@ -689,7 +690,7 @@ export function ComparisonViewer() {
 									onClick={() => {
 										void handleProcess();
 									}}
-									disabled={processing || !previewId}
+									disabled={processing || !previewId || !currentFrame}
 									size="sm"
 								>
 									{processing ? (
