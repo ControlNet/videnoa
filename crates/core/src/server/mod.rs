@@ -3460,7 +3460,8 @@ async fn list_fs(
             }
         }
 
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        // Follow symlinks so symlinked directories are reported as directories.
+        let is_dir = entry.path().is_dir();
 
         let rel = canonical_list
             .join(&file_name)
@@ -3573,7 +3574,8 @@ async fn browse_fs(
             Err(_) => continue,
         };
 
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        // Check the resolved target so symlinked directories report as directories.
+        let is_dir = canonical_entry.is_dir();
 
         entries.push(FsEntry {
             name: file_name,
@@ -9874,6 +9876,117 @@ mod tests {
             .unwrap();
         let empty_prefix: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
         assert_eq!(empty_prefix.len(), 200);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_list_reports_symlinked_directory_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_subdir = dir.path().join("real_subdir");
+        let real_file = dir.path().join("real_file.onnx");
+        std::fs::create_dir(&real_subdir).unwrap();
+        std::fs::write(&real_file, b"fake").unwrap();
+        std::os::unix::fs::symlink(&real_subdir, dir.path().join("linked_subdir")).unwrap();
+        std::os::unix::fs::symlink(&real_file, dir.path().join("linked_file.onnx")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken_link"))
+            .unwrap();
+
+        let state = fs_test_state(dir.path().to_path_buf());
+        let mut app = app_router(state);
+
+        let req = Request::builder()
+            .uri("/api/fs/list?base=models")
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+
+        let linked_dir = entries
+            .iter()
+            .find(|e| e.name == "linked_subdir")
+            .expect("linked_subdir should be listed");
+        assert!(
+            linked_dir.is_dir,
+            "symlinked directory must report is_dir=true"
+        );
+
+        let linked_file = entries
+            .iter()
+            .find(|e| e.name == "linked_file.onnx")
+            .expect("linked_file.onnx should be listed");
+        assert!(!linked_file.is_dir);
+
+        let broken = entries
+            .iter()
+            .find(|e| e.name == "broken_link")
+            .expect("broken_link should not crash listing");
+        assert!(!broken.is_dir);
+
+        // Directories (including symlinked ones) sort ahead of files.
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(&names[..2], &["linked_subdir", "real_subdir"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_browse_fs_reports_symlinked_directory_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_subdir = dir.path().join("real_subdir");
+        let real_file = dir.path().join("real_file.mkv");
+        std::fs::create_dir(&real_subdir).unwrap();
+        std::fs::write(&real_file, b"fake").unwrap();
+        std::os::unix::fs::symlink(&real_subdir, dir.path().join("linked_subdir")).unwrap();
+        std::os::unix::fs::symlink(&real_file, dir.path().join("linked_file.mkv")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken_link"))
+            .unwrap();
+
+        let encoded_dir = percent_encode_query_value(&dir.path().to_string_lossy());
+        let mut app = test_router();
+
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+
+        let linked_dir = entries
+            .iter()
+            .find(|e| e.name == "linked_subdir")
+            .expect("linked_subdir should be listed");
+        assert!(
+            linked_dir.is_dir,
+            "symlinked directory must report is_dir=true"
+        );
+
+        let linked_file = entries
+            .iter()
+            .find(|e| e.name == "linked_file.mkv")
+            .expect("linked_file.mkv should be listed");
+        assert!(!linked_file.is_dir);
+
+        assert!(!entries.iter().any(|e| e.name == "broken_link"));
+
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "linked_subdir",
+                "real_subdir",
+                "linked_file.mkv",
+                "real_file.mkv"
+            ]
+        );
     }
 
     fn workflow_test_state(workflows_dir: PathBuf) -> AppState {
