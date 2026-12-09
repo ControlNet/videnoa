@@ -681,5 +681,27 @@ describe('directory listing errors', () => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }));
 
     await expect(browseDirectory('/data')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenCalledWith('/api/fs/browse?path=%2Fdata', undefined);
+  });
+
+  it('browseDirectory forwards a non-empty prefix query parameter and omits an empty one', async () => {
+    const entries = [{ name: 'video.mkv', is_dir: false, path: '/data/video.mkv' }];
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }));
+
+    await expect(browseDirectory('/data/', 'vid')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      '/api/fs/browse?path=%2Fdata%2F&prefix=vid',
+      undefined,
+    );
+
+    await expect(browseDirectory('/data/', '')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      '/api/fs/browse?path=%2Fdata%2F',
+      undefined,
+    );
   });
 });

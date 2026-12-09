@@ -41,7 +41,7 @@ export function PathAutocomplete({
 			const { dir, namePrefix } = splitPathInput(input);
 
 			setLoading(true);
-			browseDirectory(dir)
+			browseDirectory(dir, namePrefix)
 				.then((entries) => {
 					if (id !== fetchIdRef.current) return;
 					const filtered = namePrefix

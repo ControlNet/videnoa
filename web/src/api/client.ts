@@ -591,8 +591,13 @@ export function listDirectory(
   return request<FsEntry[]>(`/api/fs/list?${params.toString()}`);
 }
 
-export function browseDirectory(path: string = ''): Promise<FsEntry[]> {
+export function browseDirectory(
+  path: string = '',
+  prefix: string = '',
+): Promise<FsEntry[]> {
   const params = new URLSearchParams();
   if (path) params.set('path', path);
-  return request<FsEntry[]>(`/api/fs/browse?${params.toString()}`);
+  if (prefix) params.set('prefix', prefix);
+  const query = params.toString();
+  return request<FsEntry[]>(query ? `/api/fs/browse?${query}` : '/api/fs/browse');
 }

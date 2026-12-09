@@ -153,7 +153,7 @@ describe("PathAutocomplete", () => {
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(300);
 		});
-		expect(browseDirectory).toHaveBeenLastCalledWith("G:\\videnoa\\test data\\");
+		expect(browseDirectory).toHaveBeenLastCalledWith("G:\\videnoa\\test data\\", "");
 	});
 
 	it("filters Windows input by the name after the last backslash", async () => {
@@ -173,8 +173,27 @@ describe("PathAutocomplete", () => {
 		await waitFor(() => {
 			expect(screen.getByText("test data")).toBeInTheDocument();
 		});
-		expect(browseDirectory).toHaveBeenCalledWith("G:\\videnoa\\");
+		expect(browseDirectory).toHaveBeenCalledWith("G:\\videnoa\\", "te");
 		expect(screen.queryByText("models")).not.toBeInTheDocument();
+	});
+
+	it("sends the typed filename prefix to browseDirectory before truncation", async () => {
+		vi.mocked(browseDirectory).mockResolvedValue([
+			{ name: "Episode_250.mkv", is_dir: false, path: "/media/Episode_250.mkv" },
+		]);
+
+		render(<PathAutocomplete value="/media/Ep" onChange={vi.fn()} />);
+		const input = screen.getByPlaceholderText("path/to/file");
+
+		await act(async () => {
+			fireEvent.focus(input);
+			await vi.advanceTimersByTimeAsync(300);
+		});
+
+		await waitFor(() => {
+			expect(screen.getByText("Episode_250.mkv")).toBeInTheDocument();
+		});
+		expect(browseDirectory).toHaveBeenCalledWith("/media/", "ep");
 	});
 
 	it("shows localized empty text in zh-CN", async () => {
