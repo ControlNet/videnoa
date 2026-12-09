@@ -89,6 +89,21 @@ impl VidenoaClient {
                         );
                         continue;
                     }
+                    Err(error)
+                        if matches!(
+                            error,
+                            VidenoaClientError::Conflict | VidenoaClientError::ClientStatus { .. }
+                        ) && !error.is_worker_level() =>
+                    {
+                        tracing::warn!(workflow = %workflow.filename.as_str(), %error,
+                            "worker rejected workflow interface request; listing it invalid");
+                        catalog.insert_invalid(
+                            workflow.filename,
+                            WorkflowKind::Workflow,
+                            REJECTED_INTERFACE,
+                        );
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             } else {
@@ -157,6 +172,7 @@ const UNREADABLE_WORKFLOW: &str =
 const UNREADABLE_PRESET: &str =
     "the worker lists this preset in a form this Controller cannot read";
 const UNREADABLE_INTERFACE: &str = "the worker reports an interface this Controller cannot read";
+const REJECTED_INTERFACE: &str = "the worker rejected this workflow's interface request";
 
 /// Reads one listing entry. An unreadable entry that still carries its name
 /// under `name_key` is listed invalid; one without a name is skipped.

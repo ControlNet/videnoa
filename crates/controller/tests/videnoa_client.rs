@@ -481,6 +481,128 @@ async fn a_malformed_workflow_interface_is_listed_invalid_without_hiding_the_oth
 }
 
 #[tokio::test]
+async fn a_per_workflow_4xx_interface_error_lists_only_that_workflow_invalid() -> TestResult {
+    // Given: a Worker whose first workflow's interface route returns a per-workflow 4xx
+    // while another workflow and the presets are healthy.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    for status in [400, 409, 422] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Workflows,
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!([
+                    {
+                        "filename": "broken-interface.json",
+                        "name": "Broken",
+                        "description": "",
+                        "workflow": {},
+                        "has_interface": true,
+                    },
+                    {
+                        "filename": "eligible-workflow.json",
+                        "name": "Eligible",
+                        "description": "",
+                        "workflow": {},
+                        "has_interface": true,
+                    },
+                ]))?,
+            }))
+            .await;
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Interface,
+                status,
+                body: br#"{"error":"invalid JSON"}"#.to_vec(),
+            }))
+            .await;
+
+        // When: the catalog is refreshed.
+        let capabilities = client.capabilities().await?;
+
+        // Then: only the failing workflow is invalid and the rest of the catalog loads.
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("broken-interface.json")),
+            Some(Compatibility::Incompatible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("eligible-workflow.json")),
+            Some(Compatibility::Eligible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("eligible-preset")),
+            Some(Compatibility::Eligible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.invalid_workflows(),
+            vec![InvalidWorkflow {
+                name: WorkflowName::new("broken-interface.json"),
+                kind: WorkflowKind::Workflow,
+                reason: "the worker rejected this workflow's interface request".to_owned(),
+            }],
+            "HTTP {status}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_level_errors_on_workflow_interface_still_fail_capabilities() -> TestResult {
+    // Given: a Worker whose workflow interface route fails with worker-level errors.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    for (status, expected) in [
+        (
+            401,
+            VidenoaClientError::ClientStatus {
+                status: 401,
+                reason: None,
+                code: None,
+            },
+        ),
+        (
+            403,
+            VidenoaClientError::ClientStatus {
+                status: 403,
+                reason: None,
+                code: None,
+            },
+        ),
+        (429, VidenoaClientError::RateLimited),
+        (503, VidenoaClientError::ServerStatus { status: 503 }),
+    ] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Interface,
+                status,
+                body: Vec::new(),
+            }))
+            .await;
+
+        // When / Then: worker-level failures still abort capability refresh.
+        let error = client
+            .capabilities()
+            .await
+            .expect_err("worker-level status must fail capabilities");
+        assert_eq!(error, expected, "HTTP {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_preset_shadowed_by_a_saved_workflow_is_invalid() -> TestResult {
     // Given: a Worker with a saved workflow `eligible-workflow.json` and a
     // preset `eligible-workflow`, which `/api/run` resolves to the workflow.

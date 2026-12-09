@@ -109,6 +109,36 @@ async fn probe_records_workflows_the_worker_would_reject() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_interface_400_keeps_worker_online_and_marks_workflow_invalid() -> TestResult {
+    // Given: a healthy worker whose first workflow interface route answers HTTP 400.
+    let worker = MockVidenoa::start().await?;
+    worker
+        .set_fault(Fault::Response(ResponseFault {
+            route: Route::Interface,
+            status: 400,
+            body: br#"{"error":"invalid JSON"}"#.to_vec(),
+        }))
+        .await;
+    let fixture = ControllerFixture::start().await?;
+
+    // When: the production health runtime probes it.
+    let registered = fixture
+        .register_worker_without_wait(&worker, "health-interface-400", true)
+        .await?;
+    let durable = wait_for_worker(&fixture, registered.id, |record| {
+        record.version > registered.version
+    })
+    .await?;
+
+    // Then: the first probe brings the worker online and records only that workflow invalid.
+    assert!(durable.online);
+    assert_eq!(durable.last_error, None);
+    assert_ne!(durable.capabilities.workflows, []);
+    assert_eq!(durable.capabilities.invalid_workflows.len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disabled_worker_is_not_probed_or_scheduled() -> TestResult {
     // Given: a healthy remote registered disabled and a compatible queued task.
     let worker = MockVidenoa::start().await?;
