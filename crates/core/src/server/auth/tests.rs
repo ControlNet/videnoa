@@ -1258,3 +1258,92 @@ async fn unknown_iroh_peers_share_rate_limit_bucket_while_known_peers_keep_their
         Err(TunnelError::RateLimited)
     );
 }
+
+#[tokio::test]
+async fn non_ascii_foreign_cookies_do_not_break_session_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let reply = service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    let session_pair = reply.cookie.as_deref().unwrap().split(';').next().unwrap();
+    let cookie_name = session_pair.split('=').next().unwrap();
+
+    // UTF-8 non-ASCII foreign cookie before our session cookie.
+    let mut utf8_foreign = context(Some(&reply));
+    let mut header_bytes = b"theme=\xe6\x9a\x97\xe8\x89\xb2; ".to_vec();
+    header_bytes.extend_from_slice(session_pair.as_bytes());
+    utf8_foreign.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&header_bytes).unwrap(),
+    );
+    service
+        .execute(utf8_foreign, Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Raw non-UTF-8 obs-text bytes before and after our session cookie.
+    let mut raw_foreign = context(Some(&reply));
+    let mut header_bytes = b"foreign=\x80\xff; ".to_vec();
+    header_bytes.extend_from_slice(session_pair.as_bytes());
+    header_bytes.extend_from_slice(b"; \xfe=val\x81");
+    raw_foreign.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&header_bytes).unwrap(),
+    );
+    service
+        .execute(raw_foreign.clone(), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let session_reply = service
+        .execute(raw_foreign.clone(), Action::Session)
+        .await
+        .unwrap();
+    assert_eq!(session_reply.body["authenticated"], true);
+
+    // Multiple Cookie headers (e.g. HTTP/2) with a non-ASCII first header and
+    // a similarly prefixed foreign cookie name still find our session cookie.
+    let mut multi_header = context(Some(&reply));
+    multi_header.headers.remove(header::COOKIE);
+    let mut first_header = b"foreign=\xff\xfe; ".to_vec();
+    first_header.extend_from_slice(cookie_name.as_bytes());
+    first_header.extend_from_slice(b"_extra=wrong");
+    multi_header.headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&first_header).unwrap(),
+    );
+    multi_header.headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(session_pair.as_bytes()).unwrap(),
+    );
+    service
+        .execute(multi_header, Action::Check { mutation: false })
+        .await
+        .unwrap();
+
+    // Non-UTF-8 bytes in our own cookie value are rejected cleanly.
+    let mut invalid_own = context(None);
+    let mut own_bytes = cookie_name.as_bytes().to_vec();
+    own_bytes.extend_from_slice(b"=\x80\xff");
+    invalid_own.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&own_bytes).unwrap(),
+    );
+    assert!(matches!(
+        service
+            .execute(invalid_own, Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Logout with a non-ASCII foreign cookie still revokes the session row.
+    service.execute(raw_foreign, Action::Logout).await.unwrap();
+    assert!(matches!(
+        service
+            .execute(context(Some(&reply)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+}

@@ -142,13 +142,18 @@ impl RequestContext {
             && url.origin().ascii_serialization() == format!("{}://{host}", url.scheme())
     }
     fn cookie(&self) -> Option<&str> {
+        // Parse header bytes directly so a non-ASCII foreign cookie on the same
+        // host cannot make HeaderValue::to_str() reject the whole Cookie header.
+        let prefix = COOKIE.as_bytes();
         self.headers
-            .get(header::COOKIE)?
-            .to_str()
-            .ok()?
-            .split(';')
-            .map(str::trim)
-            .find_map(|part| part.strip_prefix(COOKIE)?.strip_prefix('='))
+            .get_all(header::COOKIE)
+            .iter()
+            .find_map(|header| {
+                header.as_bytes().split(|&b| b == b';').find_map(|part| {
+                    let value = part.trim_ascii().strip_prefix(prefix)?.strip_prefix(b"=")?;
+                    std::str::from_utf8(value).ok()
+                })
+            })
     }
 }
 enum Action {
