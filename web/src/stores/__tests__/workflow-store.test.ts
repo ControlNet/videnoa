@@ -432,6 +432,120 @@ describe('refreshDerivedParams', () => {
 
     expect(useWorkflowStore.getState().nodes).toBe(before);
   });
+
+  it('prunes edges on removed Workflow interface inputs and outputs', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'x' }),
+      makeNode('wf', 'Workflow', {
+        workflow_path: 'sub.json',
+        interface_inputs: JSON.stringify([
+          { name: 'keep_in', port_type: 'Str' },
+          { name: 'drop_in', port_type: 'Str' },
+        ]),
+        interface_outputs: JSON.stringify([
+          { name: 'keep_out', port_type: 'Str' },
+          { name: 'drop_out', port_type: 'Str' },
+        ]),
+      }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-path', 'src', 'wf', 'value', 'workflow_path'),
+      makeEdge('e-keep-in', 'src', 'wf', 'value', 'keep_in'),
+      makeEdge('e-drop-in', 'src', 'wf', 'value', 'drop_in'),
+      makeEdge('e-keep-out', 'wf', 'dst', 'keep_out', 'value'),
+      makeEdge('e-drop-out', 'wf', 'dst', 'drop_out', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', {
+      interface_inputs: JSON.stringify([{ name: 'keep_in', port_type: 'Str' }]),
+      interface_outputs: JSON.stringify([{ name: 'keep_out', port_type: 'Str' }]),
+    });
+
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-path',
+      'e-keep-in',
+      'e-keep-out',
+    ]);
+  });
+});
+
+describe('updateNodeParams StringTemplate and Workflow port pruning', () => {
+  it('prunes StringTemplate edges on removed dynamic inputs when num_input shrinks and restores on undo', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'hello' }),
+      makeNode('tpl', 'StringTemplate', { num_input: 3, template: '{str0}-{str1}-{str2}', strict: true }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-template', 'src', 'tpl', 'value', 'template'),
+      makeEdge('e-str0', 'src', 'tpl', 'value', 'str0'),
+      makeEdge('e-str1', 'src', 'tpl', 'value', 'str1'),
+      makeEdge('e-str2', 'src', 'tpl', 'value', 'str2'),
+      makeEdge('e-out', 'tpl', 'dst', 'value', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: 1 });
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-template',
+      'e-str0',
+      'e-out',
+    ]);
+
+    useWorkflowStore.getState().undo();
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-template',
+      'e-str0',
+      'e-str1',
+      'e-str2',
+      'e-out',
+    ]);
+
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: undefined });
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-template',
+      'e-out',
+    ]);
+  });
+
+  it('prunes Workflow edges when interface params are updated or workflow_path is cleared', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'x' }),
+      makeNode('wf', 'Workflow', {
+        workflow_path: 'sub.json',
+        interface_inputs: JSON.stringify([
+          { name: 'a', port_type: 'Str' },
+          { name: 'b', port_type: 'Str' },
+        ]),
+        interface_outputs: JSON.stringify([
+          { name: 'out_a', port_type: 'Str' },
+          { name: 'out_b', port_type: 'Str' },
+        ]),
+      }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-in-a', 'src', 'wf', 'value', 'a'),
+      makeEdge('e-in-b', 'src', 'wf', 'value', 'b'),
+      makeEdge('e-out-a', 'wf', 'dst', 'out_a', 'value'),
+      makeEdge('e-out-b', 'wf', 'dst', 'out_b', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf', {
+      interface_inputs: JSON.stringify([{ name: 'a', port_type: 'Str' }]),
+      interface_outputs: JSON.stringify([{ name: 'out_a', port_type: 'Str' }]),
+    });
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-in-a',
+      'e-out-a',
+    ]);
+
+    useWorkflowStore.getState().updateNodeParams('wf', { workflow_path: '' });
+    expect(useWorkflowStore.getState().edges).toEqual([]);
+  });
 });
 
 describe('updateNodeParams dynamic WorkflowIO port removal', () => {

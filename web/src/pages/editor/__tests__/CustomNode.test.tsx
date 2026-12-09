@@ -252,6 +252,59 @@ describe('CustomNode sub-workflow interface', () => {
     );
     expect(state.past).toHaveLength(0);
   });
+
+  it('prunes edges whose sub-workflow ports disappeared after fetching the interface', async () => {
+    useNodeDefinitions.setState({ descriptors: [WORKFLOW_DESCRIPTOR] });
+    vi.mocked(getWorkflowInterface).mockResolvedValueOnce({
+      inputs: [{ name: 'kept_in', port_type: 'Str' }],
+      outputs: [{ name: 'kept_out', port_type: 'Str' }],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [
+        { id: 'src', node_type: 'Constant', params: { type: 'Str', value: 'v' } },
+        {
+          id: 'wf-1',
+          node_type: 'Workflow',
+          params: {
+            workflow_path: 'sub.json',
+            interface_inputs: [
+              { name: 'kept_in', port_type: 'Str' },
+              { name: 'removed_in', port_type: 'Str' },
+            ],
+            interface_outputs: [
+              { name: 'kept_out', port_type: 'Str' },
+              { name: 'removed_out', port_type: 'Str' },
+            ],
+          },
+        },
+        { id: 'dst', node_type: 'Print', params: {} },
+      ],
+      connections: [
+        { from_node: 'src', from_port: 'value', to_node: 'wf-1', to_port: 'kept_in', port_type: 'Str' },
+        { from_node: 'src', from_port: 'value', to_node: 'wf-1', to_port: 'removed_in', port_type: 'Str' },
+        { from_node: 'wf-1', from_port: 'kept_out', to_node: 'dst', to_port: 'value', port_type: 'Str' },
+        { from_node: 'wf-1', from_port: 'removed_out', to_node: 'dst', to_port: 'value', port_type: 'Str' },
+      ],
+    });
+
+    await renderNode('Workflow', 'wf-1', {
+      workflow_path: 'sub.json',
+      interface_inputs: JSON.stringify([
+        { name: 'kept_in', port_type: 'Str' },
+        { name: 'removed_in', port_type: 'Str' },
+      ]),
+      interface_outputs: JSON.stringify([
+        { name: 'kept_out', port_type: 'Str' },
+        { name: 'removed_out', port_type: 'Str' },
+      ]),
+    });
+
+    const connections = useWorkflowStore.getState().exportWorkflow().connections;
+    expect(connections.map((c) => [c.from_node, c.from_port, c.to_node, c.to_port])).toEqual([
+      ['src', 'value', 'wf-1', 'kept_in'],
+      ['wf-1', 'kept_out', 'dst', 'value'],
+    ]);
+  });
 });
 
 describe('CustomNode Print runtime preview', () => {

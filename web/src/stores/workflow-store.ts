@@ -408,12 +408,69 @@ function dropEdgesOnMissingPorts(
   side: 'source' | 'target',
   portNames: Set<string>,
 ): Edge[] {
-  return edges.filter((edge) => {
+  const filtered = edges.filter((edge) => {
     const handle = side === 'source'
       ? edge.source === nodeId ? edge.sourceHandle : null
       : edge.target === nodeId ? edge.targetHandle : null;
     return !handle || portNames.has(handle);
   });
+  return filtered.length === edges.length ? edges : filtered;
+}
+
+const STRING_TEMPLATE_STATIC_INPUTS = ['num_input', 'template', 'strict'] as const;
+const WORKFLOW_STATIC_INPUTS = ['workflow_path'] as const;
+
+function pruneDynamicPortEdges(
+  edges: Edge[],
+  node: Node<PipelineNodeData>,
+  mergedParams: Record<string, NodeParamValue>,
+  updatedParams: Record<string, NodeParamValue | undefined>,
+): Edge[] {
+  const nodeType = node.data.nodeType;
+  let nextEdges = edges;
+
+  if (nodeType === 'StringTemplate' && 'num_input' in updatedParams) {
+    const desc = useNodeDefinitions
+      .getState()
+      .descriptors.find((d) => d.node_type === 'StringTemplate');
+    const validInputs = new Set<string>([
+      ...STRING_TEMPLATE_STATIC_INPUTS,
+      ...(desc ? desc.inputs.map((port) => port.name) : []),
+      ...parseStringTemplateDynamicInputs(mergedParams).map((port) => port.name),
+    ]);
+    nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'target', validInputs);
+  }
+
+  if (nodeType === 'Workflow') {
+    const workflowPathCleared = 'workflow_path' in updatedParams
+      && !(typeof mergedParams.workflow_path === 'string' && mergedParams.workflow_path.length > 0);
+    const desc = useNodeDefinitions
+      .getState()
+      .descriptors.find((d) => d.node_type === 'Workflow');
+
+    if (workflowPathCleared || 'interface_inputs' in updatedParams) {
+      const validInputs = new Set<string>([
+        ...WORKFLOW_STATIC_INPUTS,
+        ...(desc ? desc.inputs.map((port) => port.name) : []),
+        ...(workflowPathCleared
+          ? []
+          : parseIfacePorts(mergedParams, 'interface_inputs').map((port) => port.name)),
+      ]);
+      nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'target', validInputs);
+    }
+
+    if (workflowPathCleared || 'interface_outputs' in updatedParams) {
+      const validOutputs = new Set<string>([
+        ...(desc ? desc.outputs.map((port) => port.name) : []),
+        ...(workflowPathCleared
+          ? []
+          : parseIfacePorts(mergedParams, 'interface_outputs').map((port) => port.name)),
+      ]);
+      nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'source', validOutputs);
+    }
+  }
+
+  return nextEdges;
 }
 
 function extractWorkflowInterface(
@@ -535,28 +592,53 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       );
     }
 
+    if (
+      targetNode
+      && nodeType === 'Workflow'
+      && 'workflow_path' in nextParams
+      && !(typeof nextParams.workflow_path === 'string' && nextParams.workflow_path.length > 0)
+    ) {
+      nextParams = {
+        interface_inputs: undefined,
+        interface_outputs: undefined,
+        ...nextParams,
+      };
+    }
+
+    const mergedParams = targetNode ? mergeParams(targetNode.data.params, nextParams) : null;
+    if (targetNode && mergedParams) {
+      nextEdges = pruneDynamicPortEdges(nextEdges, targetNode, mergedParams, nextParams);
+    }
+
     set({
       past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
       future: [],
       edges: nextEdges,
       nodes: state.nodes.map((n) =>
-        n.id === nodeId
-          ? { ...n, data: { ...n.data, params: mergeParams(n.data.params, nextParams) } }
+        n.id === nodeId && mergedParams
+          ? { ...n, data: { ...n.data, params: mergedParams } }
           : n,
       ),
     });
   },
 
   refreshDerivedParams: (nodeId, params) => {
-    const node = get().nodes.find((n) => n.id === nodeId);
+    const state = get();
+    const node = state.nodes.find((n) => n.id === nodeId);
     if (!node) return;
-    if (Object.entries(params).every(([key, value]) => node.data.params[key] === value)) return;
-    set((state) => ({
-      nodes: state.nodes.map((n) =>
-        n.id === nodeId
-          ? { ...n, data: { ...n.data, params: mergeParams(n.data.params, params) } }
-          : n,
-      ),
+    const paramsChanged = Object.entries(params).some(
+      ([key, value]) => node.data.params[key] !== value,
+    );
+    const mergedParams = paramsChanged ? mergeParams(node.data.params, params) : node.data.params;
+    const nextEdges = pruneDynamicPortEdges(state.edges, node, mergedParams, params);
+    if (!paramsChanged && nextEdges === state.edges) return;
+    set((current) => ({
+      edges: nextEdges,
+      nodes: paramsChanged
+        ? current.nodes.map((n) =>
+            n.id === nodeId ? { ...n, data: { ...n.data, params: mergedParams } } : n,
+          )
+        : current.nodes,
     }));
   },
 
