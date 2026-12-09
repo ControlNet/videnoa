@@ -327,16 +327,14 @@ impl VideoCompileContext {
             (None, None) => {}
             _ => bail!("VideoOutput: set both width and height, or neither"),
         }
-        if let Some(scale) = output_scales.last() {
-            if is_420_pixel_format(&pixel_format) && (scale.width % 2 != 0 || scale.height % 2 != 0)
-            {
-                bail!(
-                    "output size {}x{} must have even width and height for pixel format {}",
-                    scale.width,
-                    scale.height,
-                    pixel_format
-                );
-            }
+        let (final_width, final_height) = output_scales
+            .last()
+            .map_or((width, height), |scale| (scale.width, scale.height));
+        if is_420_pixel_format(&pixel_format) && (final_width % 2 != 0 || final_height % 2 != 0) {
+            bail!(
+                "output size {final_width}x{final_height} must have even width and height for \
+                 pixel format {pixel_format}"
+            );
         }
 
         Ok(EncoderConfig {
@@ -1891,6 +1889,51 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("even"), "{error}");
+    }
+
+    #[test]
+    fn odd_pipeline_size_without_resize_is_rejected_for_420_pixel_formats() {
+        for ((width, height), inputs) in [
+            ((1279, 720), HashMap::new()),
+            (
+                (1280, 719),
+                HashMap::from([("codec".to_string(), PortData::Str("libx264".to_string()))]),
+            ),
+            (
+                (1279, 720),
+                HashMap::from([("codec".to_string(), PortData::Str("hevc_nvenc".to_string()))]),
+            ),
+            (
+                (1279, 720),
+                HashMap::from([
+                    ("width".to_string(), PortData::Int(1279)),
+                    ("height".to_string(), PortData::Int(720)),
+                ]),
+            ),
+        ] {
+            let context = context_with_output(width, height);
+            let error = context
+                .encoder_config(&inputs, &output_path_outputs())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("even"),
+                "{width}x{height}: {error}"
+            );
+        }
+
+        // Non-4:2:0 formats are not restricted to even dimensions.
+        let context = context_with_output(1279, 719);
+        let non_420 = HashMap::from([
+            ("codec".to_string(), PortData::Str("ffv1".to_string())),
+            (
+                "pixel_format".to_string(),
+                PortData::Str("yuv444p".to_string()),
+            ),
+        ]);
+        let config = context
+            .encoder_config(&non_420, &output_path_outputs())
+            .expect("non-4:2:0 formats may keep odd dimensions");
+        assert_eq!(config.output_dimensions(), (1279, 719));
     }
 
     #[test]
