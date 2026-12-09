@@ -1643,11 +1643,33 @@ struct CpuTimes {
     idle_ticks: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct NvidiaSmiGpuSnapshot {
     gpu_util_percent: f64,
     vram_used_bytes: u64,
     vram_total_bytes: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+struct NvidiaSmiGpuRow {
+    index: u32,
+    uuid: String,
+    snapshot: NvidiaSmiGpuSnapshot,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvidiaSmiComputeAppRow {
+    pid: u32,
+    gpu_uuid: String,
+    vram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SelectedNvidiaSmiMetrics {
+    snapshot: NvidiaSmiGpuSnapshot,
+    process_vram_used_bytes: Option<u64>,
 }
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -1769,67 +1791,183 @@ fn read_cpu_util_percent() -> Option<f64> {
     util_percent
 }
 
-fn parse_nvidia_smi_gpu_snapshot(stdout: &str) -> Option<NvidiaSmiGpuSnapshot> {
-    let line = stdout.lines().find(|raw| !raw.trim().is_empty())?;
-    let mut columns = line.split(',').map(|raw| raw.trim());
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_nvidia_smi_gpu_rows(stdout: &str) -> Vec<NvidiaSmiGpuRow> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mut columns = line.split(',').map(str::trim);
+        let Some(index_raw) = columns.next() else {
+            continue;
+        };
+        let Some(uuid_raw) = columns.next() else {
+            continue;
+        };
+        let Some(gpu_util_raw) = columns.next() else {
+            continue;
+        };
+        let Some(vram_used_mib_raw) = columns.next() else {
+            continue;
+        };
+        let Some(vram_total_mib_raw) = columns.next() else {
+            continue;
+        };
 
-    let gpu_util_raw = columns.next()?;
-    let vram_used_mib_raw = columns.next()?;
-    let vram_total_mib_raw = columns.next()?;
+        if uuid_raw.is_empty()
+            || uuid_raw.eq_ignore_ascii_case("N/A")
+            || gpu_util_raw.eq_ignore_ascii_case("N/A")
+            || vram_used_mib_raw.eq_ignore_ascii_case("N/A")
+            || vram_total_mib_raw.eq_ignore_ascii_case("N/A")
+        {
+            continue;
+        }
 
-    if gpu_util_raw.eq_ignore_ascii_case("N/A")
-        || vram_used_mib_raw.eq_ignore_ascii_case("N/A")
-        || vram_total_mib_raw.eq_ignore_ascii_case("N/A")
-    {
+        let Ok(index) = index_raw.parse::<u32>() else {
+            continue;
+        };
+        let Ok(gpu_util_raw_val) = gpu_util_raw.parse::<f64>() else {
+            continue;
+        };
+        if !gpu_util_raw_val.is_finite() {
+            continue;
+        }
+        let Ok(vram_used_mib) = vram_used_mib_raw.parse::<u64>() else {
+            continue;
+        };
+        let Ok(vram_total_mib) = vram_total_mib_raw.parse::<u64>() else {
+            continue;
+        };
+
+        rows.push(NvidiaSmiGpuRow {
+            index,
+            uuid: uuid_raw.to_string(),
+            snapshot: NvidiaSmiGpuSnapshot {
+                gpu_util_percent: gpu_util_raw_val.clamp(0.0, 100.0),
+                vram_used_bytes: vram_used_mib.saturating_mul(BYTES_PER_MIB),
+                vram_total_bytes: vram_total_mib.saturating_mul(BYTES_PER_MIB),
+            },
+        });
+    }
+    rows
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_nvidia_smi_compute_app_rows(stdout: &str) -> Vec<NvidiaSmiComputeAppRow> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mut columns = line.split(',').map(str::trim);
+        let Some(pid) = columns.next().and_then(|raw| raw.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(gpu_uuid) = columns.next() else {
+            continue;
+        };
+        if gpu_uuid.is_empty() || gpu_uuid.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+
+        let vram_bytes = columns
+            .next()
+            .filter(|raw| !raw.eq_ignore_ascii_case("N/A"))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map(|mib| mib.saturating_mul(BYTES_PER_MIB));
+
+        rows.push(NvidiaSmiComputeAppRow {
+            pid,
+            gpu_uuid: gpu_uuid.to_string(),
+            vram_bytes,
+        });
+    }
+    rows
+}
+
+/// Select the GPU row matching this process:
+/// 1. The GPU UUID where `pid` appears in `--query-compute-apps` (if present on
+///    multiple GPUs, the one where `pid` uses the most VRAM).
+/// 2. The first GPU selected by `CUDA_VISIBLE_DEVICES` (by numeric index or UUID/prefix).
+/// 3. Fallback to the first available GPU row.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_nvidia_smi_gpu_metrics(
+    gpu_rows: &[NvidiaSmiGpuRow],
+    compute_apps: &[NvidiaSmiComputeAppRow],
+    pid: u32,
+    cuda_visible_devices: Option<&str>,
+) -> Option<SelectedNvidiaSmiMetrics> {
+    if gpu_rows.is_empty() {
         return None;
     }
 
-    let gpu_util_percent = gpu_util_raw.parse::<f64>().ok()?.clamp(0.0, 100.0);
-    let vram_used_bytes = vram_used_mib_raw
-        .parse::<u64>()
-        .ok()?
-        .saturating_mul(BYTES_PER_MIB);
-    let vram_total_bytes = vram_total_mib_raw
-        .parse::<u64>()
-        .ok()?
-        .saturating_mul(BYTES_PER_MIB);
-
-    Some(NvidiaSmiGpuSnapshot {
-        gpu_util_percent,
-        vram_used_bytes,
-        vram_total_bytes,
-    })
-}
-
-fn parse_nvidia_smi_compute_apps_vram(stdout: &str, pid: u32) -> Option<u64> {
-    let mut total_vram_bytes = 0_u64;
-    let mut matched = false;
-
-    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
-        let mut columns = line.split(',').map(|raw| raw.trim());
-        let process_pid = columns.next().and_then(|raw| raw.parse::<u32>().ok());
-        let used_mib_raw = columns.next();
-
-        if process_pid != Some(pid) {
-            continue;
+    let mut pid_gpus: Vec<(&str, Option<u64>)> = Vec::new();
+    for app in compute_apps.iter().filter(|row| row.pid == pid) {
+        if let Some((_, total)) = pid_gpus
+            .iter_mut()
+            .find(|(uuid, _)| uuid.eq_ignore_ascii_case(&app.gpu_uuid))
+        {
+            if let Some(bytes) = app.vram_bytes {
+                *total = Some(total.unwrap_or(0).saturating_add(bytes));
+            }
+        } else {
+            pid_gpus.push((&app.gpu_uuid, app.vram_bytes));
         }
-
-        let Some(raw) = used_mib_raw else {
-            continue;
-        };
-        if raw.eq_ignore_ascii_case("N/A") {
-            continue;
-        }
-
-        let Some(used_mib) = raw.parse::<u64>().ok() else {
-            continue;
-        };
-
-        matched = true;
-        total_vram_bytes = total_vram_bytes.saturating_add(used_mib.saturating_mul(BYTES_PER_MIB));
     }
 
-    matched.then_some(total_vram_bytes)
+    let mut best_match: Option<(&NvidiaSmiGpuRow, Option<u64>)> = None;
+    for (app_uuid, vram_bytes) in pid_gpus {
+        let Some(gpu_row) = gpu_rows
+            .iter()
+            .find(|row| row.uuid.eq_ignore_ascii_case(app_uuid))
+        else {
+            continue;
+        };
+        let replace = match best_match {
+            None => true,
+            Some((_, current_vram)) => match (current_vram, vram_bytes) {
+                (None, Some(_)) => true,
+                (Some(curr), Some(next)) => next > curr,
+                _ => false,
+            },
+        };
+        if replace {
+            best_match = Some((gpu_row, vram_bytes));
+        }
+    }
+
+    if let Some((gpu_row, process_vram_used_bytes)) = best_match {
+        return Some(SelectedNvidiaSmiMetrics {
+            snapshot: gpu_row.snapshot,
+            process_vram_used_bytes,
+        });
+    }
+
+    if let Some(selected) = cuda_visible_devices.and_then(|raw| {
+        let first = raw
+            .split(',')
+            .map(str::trim)
+            .find(|token| !token.is_empty())?;
+        if let Ok(index) = first.parse::<u32>() {
+            gpu_rows.iter().find(|row| row.index == index)
+        } else {
+            let needle = first.to_ascii_lowercase();
+            gpu_rows
+                .iter()
+                .find(|row| row.uuid.eq_ignore_ascii_case(first))
+                .or_else(|| {
+                    gpu_rows
+                        .iter()
+                        .find(|row| row.uuid.to_ascii_lowercase().starts_with(&needle))
+                })
+        }
+    }) {
+        return Some(SelectedNvidiaSmiMetrics {
+            snapshot: selected.snapshot,
+            process_vram_used_bytes: None,
+        });
+    }
+
+    let first = gpu_rows.first()?;
+    Some(SelectedNvidiaSmiMetrics {
+        snapshot: first.snapshot,
+        process_vram_used_bytes: None,
+    })
 }
 
 /// nvidia-smi hangs when the driver does; a sample then goes without GPU data.
@@ -1846,35 +1984,46 @@ fn nvidia_smi_stdout(command: &mut Command, timeout: Duration) -> Option<String>
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn query_nvidia_smi_gpu_snapshot() -> Option<NvidiaSmiGpuSnapshot> {
-    #[cfg(target_os = "linux")]
-    {
-        let stdout = nvidia_smi_stdout(
-            Command::new("nvidia-smi").args([
-                "--query-gpu=utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ]),
-            NVIDIA_SMI_TIMEOUT,
-        )?;
-        parse_nvidia_smi_gpu_snapshot(&stdout)
+#[cfg(target_os = "linux")]
+fn query_nvidia_smi_gpu_metrics_with(
+    mut build_command: impl FnMut(&[&str]) -> Command,
+    pid: u32,
+    cuda_visible_devices: Option<&str>,
+) -> Option<SelectedNvidiaSmiMetrics> {
+    let mut gpu_cmd = build_command(&[
+        "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let gpu_stdout = nvidia_smi_stdout(&mut gpu_cmd, NVIDIA_SMI_TIMEOUT)?;
+    let gpu_rows = parse_nvidia_smi_gpu_rows(&gpu_stdout);
+    if gpu_rows.is_empty() {
+        return None;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+
+    let mut apps_cmd = build_command(&[
+        "--query-compute-apps=pid,gpu_uuid,used_gpu_memory",
+        "--format=csv,noheader,nounits",
+    ]);
+    let compute_apps = nvidia_smi_stdout(&mut apps_cmd, NVIDIA_SMI_TIMEOUT)
+        .map(|stdout| parse_nvidia_smi_compute_app_rows(&stdout))
+        .unwrap_or_default();
+
+    select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, pid, cuda_visible_devices)
 }
 
-fn query_nvidia_smi_process_vram_bytes(pid: u32) -> Option<u64> {
+fn query_nvidia_smi_gpu_metrics(pid: u32) -> Option<SelectedNvidiaSmiMetrics> {
     #[cfg(target_os = "linux")]
     {
-        let stdout = nvidia_smi_stdout(
-            Command::new("nvidia-smi").args([
-                "--query-compute-apps=pid,used_gpu_memory",
-                "--format=csv,noheader,nounits",
-            ]),
-            NVIDIA_SMI_TIMEOUT,
-        )?;
-        parse_nvidia_smi_compute_apps_vram(&stdout, pid)
+        let cuda_visible_devices = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        query_nvidia_smi_gpu_metrics_with(
+            |args| {
+                let mut cmd = Command::new("nvidia-smi");
+                cmd.args(args);
+                cmd
+            },
+            pid,
+            cuda_visible_devices.as_deref(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1902,12 +2051,9 @@ fn collect_runtime_performance_sample() -> RuntimePerformanceSample {
         .map(|(total, available)| total.saturating_sub(available));
     let process_rss_bytes = read_process_rss_kib().map(|value| value.saturating_mul(1024));
 
-    let gpu_snapshot = query_nvidia_smi_gpu_snapshot();
-    let process_vram_used_bytes = if gpu_snapshot.is_some() {
-        query_nvidia_smi_process_vram_bytes(std::process::id())
-    } else {
-        None
-    };
+    let gpu_metrics = query_nvidia_smi_gpu_metrics(std::process::id());
+    let gpu_snapshot = gpu_metrics.map(|metrics| metrics.snapshot);
+    let process_vram_used_bytes = gpu_metrics.and_then(|metrics| metrics.process_vram_used_bytes);
 
     let has_cpu_metrics = cpu_util_percent.is_some();
     let has_memory_metrics = mem_used_bytes.is_some() && mem_total_bytes.is_some();
@@ -11264,20 +11410,132 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_nvidia_smi_gpu_snapshot_parses_util_and_vram() {
-        let snapshot = parse_nvidia_smi_gpu_snapshot("45, 1024, 8192\n")
-            .expect("nvidia-smi gpu row should parse");
-        assert_eq!(snapshot.gpu_util_percent, 45.0);
-        assert_eq!(snapshot.vram_used_bytes, 1024 * BYTES_PER_MIB);
-        assert_eq!(snapshot.vram_total_bytes, 8192 * BYTES_PER_MIB);
+    fn test_parse_nvidia_smi_gpu_rows_parses_multiple_rows_and_skips_na() {
+        let stdout =
+            "0, GPU-aaaa-1111, N/A, 512, 8192\n1, GPU-bbbb-2222, 45, 1024, 8192\n2, GPU-cccc-3333, 80, 4096, 24576\n";
+        let rows = parse_nvidia_smi_gpu_rows(stdout);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].index, 1);
+        assert_eq!(rows[0].uuid, "GPU-bbbb-2222");
+        assert_eq!(rows[0].snapshot.gpu_util_percent, 45.0);
+        assert_eq!(rows[0].snapshot.vram_used_bytes, 1024 * BYTES_PER_MIB);
+        assert_eq!(rows[0].snapshot.vram_total_bytes, 8192 * BYTES_PER_MIB);
+        assert_eq!(rows[1].index, 2);
+        assert_eq!(rows[1].uuid, "GPU-cccc-3333");
     }
 
     #[test]
-    fn test_parse_nvidia_smi_compute_apps_vram_sums_matching_pid_rows() {
-        let stdout = "111, 32\n222, 64\n111, 128\n111, N/A\n";
-        let vram_bytes = parse_nvidia_smi_compute_apps_vram(stdout, 111)
-            .expect("matching pid rows should produce a sum");
-        assert_eq!(vram_bytes, (32 + 128) * BYTES_PER_MIB);
+    fn test_select_nvidia_smi_gpu_metrics_matches_process_gpu_and_sums_vram() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 85, 4096, 24576\n",
+        );
+        let compute_apps = parse_nvidia_smi_compute_app_rows(
+            "222, GPU-aaaa-1111, 64\n111, GPU-bbbb-2222, 32\n111, GPU-bbbb-2222, 128\n111, GPU-bbbb-2222, N/A\n",
+        );
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, Some("0,1"))
+            .expect("matching process GPU row should be selected");
+        assert_eq!(selected.snapshot.gpu_util_percent, 85.0);
+        assert_eq!(selected.snapshot.vram_used_bytes, 4096 * BYTES_PER_MIB);
+        assert_eq!(selected.snapshot.vram_total_bytes, 24576 * BYTES_PER_MIB);
+        assert_eq!(
+            selected.process_vram_used_bytes,
+            Some((32 + 128) * BYTES_PER_MIB)
+        );
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_matches_process_with_na_vram() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 72, 2048, 16384\n",
+        );
+        let compute_apps = parse_nvidia_smi_compute_app_rows("111, GPU-bbbb-2222, N/A\n");
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, None)
+            .expect("process GPU should still match when used_gpu_memory is N/A");
+        assert_eq!(selected.snapshot.gpu_util_percent, 72.0);
+        assert_eq!(selected.snapshot.vram_total_bytes, 16384 * BYTES_PER_MIB);
+        assert_eq!(selected.process_vram_used_bytes, None);
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_prefers_highest_vram_when_pid_spans_gpus() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 10, 1024, 8192\n1, GPU-bbbb-2222, 90, 8192, 24576\n",
+        );
+        let compute_apps =
+            parse_nvidia_smi_compute_app_rows("111, GPU-aaaa-1111, 64\n111, GPU-bbbb-2222, 4096\n");
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, None)
+            .expect("should select GPU where this process uses more VRAM");
+        assert_eq!(selected.snapshot.gpu_util_percent, 90.0);
+        assert_eq!(selected.process_vram_used_bytes, Some(4096 * BYTES_PER_MIB));
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_falls_back_to_cuda_visible_devices_then_first() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 60, 2048, 24576\n",
+        );
+
+        let by_index = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("1,0")).unwrap();
+        assert_eq!(by_index.snapshot.gpu_util_percent, 60.0);
+        assert_eq!(by_index.process_vram_used_bytes, None);
+
+        let by_uuid =
+            select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("GPU-bbbb-2222")).unwrap();
+        assert_eq!(by_uuid.snapshot.gpu_util_percent, 60.0);
+
+        let by_prefix =
+            select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("GPU-bbbb")).unwrap();
+        assert_eq!(by_prefix.snapshot.gpu_util_percent, 60.0);
+
+        let unmatched = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("99")).unwrap();
+        assert_eq!(unmatched.snapshot.gpu_util_percent, 5.0);
+
+        let default_first = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, None).unwrap();
+        assert_eq!(default_first.snapshot.gpu_util_percent, 5.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_query_nvidia_smi_gpu_metrics_with_selects_process_gpu_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-nvidia-smi.sh");
+        std::fs::write(
+            &script,
+            r#"case "$1" in
+  --query-gpu=index,uuid,utilization.gpu,memory.used,memory.total)
+    printf '0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 88, 6144, 24576\n'
+    ;;
+  --query-compute-apps=pid,gpu_uuid,used_gpu_memory)
+    printf '99999, GPU-aaaa-1111, 256\n4242, GPU-bbbb-2222, 4096\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        let make_cmd = |args: &[&str]| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&script).args(args);
+            cmd
+        };
+
+        let metrics = query_nvidia_smi_gpu_metrics_with(make_cmd, 4242, None)
+            .expect("fake nvidia-smi should select GPU 1 for pid 4242");
+        assert_eq!(metrics.snapshot.gpu_util_percent, 88.0);
+        assert_eq!(metrics.snapshot.vram_used_bytes, 6144 * BYTES_PER_MIB);
+        assert_eq!(metrics.snapshot.vram_total_bytes, 24576 * BYTES_PER_MIB);
+        assert_eq!(metrics.process_vram_used_bytes, Some(4096 * BYTES_PER_MIB));
+
+        let idle_with_env = query_nvidia_smi_gpu_metrics_with(make_cmd, 7777, Some("1"))
+            .expect("idle pid should honor CUDA_VISIBLE_DEVICES=1");
+        assert_eq!(idle_with_env.snapshot.gpu_util_percent, 88.0);
+        assert_eq!(idle_with_env.process_vram_used_bytes, None);
     }
 
     #[test]
