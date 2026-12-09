@@ -11,7 +11,7 @@ import {
 	Trash2,
 	Undo2,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { apiErrorCode, saveWorkflow } from "@/api/client";
@@ -100,8 +100,11 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 	const [confirmClear, setConfirmClear] = useState(false);
 	const [runDialogOpen, setRunDialogOpen] = useState(false);
 	const [runInputs, setRunInputs] = useState<WorkflowPort[]>([]);
+	const [running, setRunning] = useState(false);
+	const runInFlightRef = useRef(false);
 
 	const handleRun = async () => {
+		if (runInFlightRef.current) return;
 		const workflow = useWorkflowStore.getState().exportWorkflow();
 		const inputs = workflow.interface?.inputs ?? [];
 		const workflowName = currentFile?.name ?? "Editor workflow";
@@ -110,6 +113,8 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 			setRunInputs(inputs);
 			setRunDialogOpen(true);
 		} else {
+			runInFlightRef.current = true;
+			setRunning(true);
 			try {
 				const jobId = await useJobStore
 					.getState()
@@ -121,6 +126,9 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				toast.error(
 					err instanceof Error ? err.message : t("toolbar.toast.submitFailed"),
 				);
+			} finally {
+				runInFlightRef.current = false;
+				setRunning(false);
 			}
 		}
 	};
@@ -329,7 +337,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 					onClick={() => {
 						void handleRun();
 					}}
-					disabled={nodeCount === 0}
+					disabled={nodeCount === 0 || running}
 				/>
 				<ToolbarButton
 					icon={FolderInput}

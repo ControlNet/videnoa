@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { i18n, initializeI18n } from "@/i18n";
@@ -72,5 +72,67 @@ describe("editor submit paths record the canvas job", () => {
 			expect(navigate).toHaveBeenCalledWith("/jobs");
 		});
 		expect(useWorkflowStore.getState().submittedJobId).toBe("job-from-canvas");
+	});
+
+	it("guards toolbar Run against double clicks while submission is in flight", async () => {
+		let resolveSubmit!: (jobId: string) => void;
+		const submitJob = vi.fn().mockReturnValue(
+			new Promise<string>((resolve) => {
+				resolveSubmit = resolve;
+			}),
+		);
+		useJobStore.setState({ submitJob });
+
+		render(
+			<TooltipProvider>
+				<EditorToolbar onAutoLayout={vi.fn()} onFitView={vi.fn()} />
+			</TooltipProvider>,
+		);
+
+		const runButton = screen.getByRole("button", { name: "Run Workflow" });
+		// Rapid double-click before React re-renders the disabled state.
+		act(() => {
+			runButton.click();
+			runButton.click();
+		});
+		expect(runButton).toBeDisabled();
+		fireEvent.click(runButton);
+		expect(submitJob).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			resolveSubmit("job-single");
+			await Promise.resolve();
+		});
+		await waitFor(() => {
+			expect(navigate).toHaveBeenCalledWith("/jobs");
+		});
+		expect(submitJob).toHaveBeenCalledTimes(1);
+		expect(runButton).toBeEnabled();
+	});
+
+	it("re-enables toolbar Run after a failed submission so the user can retry", async () => {
+		const submitJob = vi
+			.fn()
+			.mockRejectedValueOnce(new Error("worker busy"))
+			.mockResolvedValueOnce("job-retry");
+		useJobStore.setState({ submitJob });
+
+		render(
+			<TooltipProvider>
+				<EditorToolbar onAutoLayout={vi.fn()} onFitView={vi.fn()} />
+			</TooltipProvider>,
+		);
+
+		const runButton = screen.getByRole("button", { name: "Run Workflow" });
+		fireEvent.click(runButton);
+		await waitFor(() => {
+			expect(runButton).toBeEnabled();
+		});
+
+		fireEvent.click(runButton);
+		await waitFor(() => {
+			expect(navigate).toHaveBeenCalledWith("/jobs");
+		});
+		expect(submitJob).toHaveBeenCalledTimes(2);
 	});
 });
