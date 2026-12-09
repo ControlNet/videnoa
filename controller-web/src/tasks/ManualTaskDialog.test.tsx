@@ -126,4 +126,72 @@ describe("ManualTaskDialog", () => {
       vi.useRealTimers()
     }
   })
+
+  it("preserves the idempotency key when an edit after an uncertain create is undone", async () => {
+    const postRequests: Request[] = []
+    const fetcher: typeof fetch = (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "POST") {
+        postRequests.push(request)
+        if (postRequests.length === 1) return Promise.reject(new TypeError("connection dropped"))
+        return Promise.resolve(Response.json(createdTask, { status: 201 }))
+      }
+      return Promise.resolve(Response.json({ items: [] }))
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const onCreated = vi.fn()
+
+    render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={onCreated} />)
+    fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+    const outputInput = screen.getByLabelText("Output Path")
+    fireEvent.change(outputInput, { target: { value: "/media/out.mp4" } })
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+
+    // First submit drops over the network and leaves creation uncertain.
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry Same Task" })).toBeInTheDocument())
+    expect(postRequests).toHaveLength(1)
+
+    // Editing changes the submit button to Create Task, and undoing restores Retry Same Task.
+    fireEvent.change(outputInput, { target: { value: "/media/out-edited.mp4" } })
+    expect(screen.getByRole("button", { name: "Create Task" })).toBeInTheDocument()
+    fireEvent.change(outputInput, { target: { value: "/media/out.mp4" } })
+    expect(screen.getByRole("button", { name: "Retry Same Task" })).toBeInTheDocument()
+
+    // Retrying after undoing the edit replays the original Idempotency-Key.
+    fireEvent.click(screen.getByRole("button", { name: "Retry Same Task" }))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(postRequests).toHaveLength(2)
+    expect(postRequests[1]?.headers.get("Idempotency-Key")).toBe(postRequests[0]?.headers.get("Idempotency-Key"))
+  })
+
+  it("rotates the idempotency key when submitting a changed payload after an uncertain create", async () => {
+    const postRequests: Request[] = []
+    const fetcher: typeof fetch = (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "POST") {
+        postRequests.push(request)
+        if (postRequests.length === 1) return Promise.reject(new TypeError("connection dropped"))
+        return Promise.resolve(Response.json({ ...createdTask, output_path: "/media/out-new.mp4" }, { status: 201 }))
+      }
+      return Promise.resolve(Response.json({ items: [] }))
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const onCreated = vi.fn()
+
+    render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={onCreated} />)
+    fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+    const outputInput = screen.getByLabelText("Output Path")
+    fireEvent.change(outputInput, { target: { value: "/media/out.mp4" } })
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry Same Task" })).toBeInTheDocument())
+
+    fireEvent.change(outputInput, { target: { value: "/media/out-new.mp4" } })
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(postRequests).toHaveLength(2)
+    expect(postRequests[1]?.headers.get("Idempotency-Key")).not.toBe(postRequests[0]?.headers.get("Idempotency-Key"))
+  })
 })

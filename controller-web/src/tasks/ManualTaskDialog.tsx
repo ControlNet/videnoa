@@ -6,7 +6,7 @@ import { type Task, type TaskCreateRequest, taskCreateResponseSchema } from "../
 import { Button } from "../ui/Button"
 import { ManualTaskField } from "./ManualTaskField"
 import { type ManualTaskFields, manualTaskErrorMessage, manualTaskFieldErrors } from "./manualTaskForm"
-import { beginSubmission, markSubmissionAmbiguous, type SubmissionIntent } from "./submissionIntent"
+import { beginSubmission, markSubmissionAmbiguous, matchesAmbiguousSubmission, type SubmissionIntent } from "./submissionIntent"
 
 type ManualTaskDialogProps = {
   readonly apiClient: ApiClient
@@ -48,8 +48,9 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
     onClose()
   }
 
+  const retryingAmbiguous = matchesAmbiguousSubmission(intent, taskCreateRequest(fields))
+
   function updateFields(next: ManualTaskFields): void {
-    if (intent?.state === "ambiguous") setIntent(null)
     setFields(next)
   }
 
@@ -77,14 +78,8 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
       return
     }
 
-    const body: TaskCreateRequest = {
-      input_path: fields.inputPath,
-      output_path: fields.outputPath,
-      workflow: fields.workflow,
-      priority: parsedPriority,
-      source: "manual",
-      source_reference: null,
-    }
+    const body = taskCreateRequest(fields)
+    if (body === null) return
     const nextIntent = beginSubmission(intent, body)
     setIntent(nextIntent)
     submittingRef.current = true
@@ -205,11 +200,32 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
         <footer>
           <span className="spacer" />
           <Button variant="primary" type="submit" disabled={submitting}>
-            {intent?.state === "ambiguous" ? <RotateCcw size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
-            {submitting ? "Submitting…" : intent?.state === "ambiguous" ? "Retry Same Task" : "Create Task"}
+            {retryingAmbiguous ? <RotateCcw size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
+            {submitting ? "Submitting…" : retryingAmbiguous ? "Retry Same Task" : "Create Task"}
           </Button>
         </footer>
       </form>
     </dialog>
   )
+}
+
+function taskCreateRequest(fields: ManualTaskFields): TaskCreateRequest | null {
+  const parsedPriority = Number(fields.priority)
+  if (
+    fields.inputPath === ""
+    || fields.outputPath === ""
+    || fields.workflow === ""
+    || fields.priority === ""
+    || !Number.isInteger(parsedPriority)
+  ) {
+    return null
+  }
+  return {
+    input_path: fields.inputPath,
+    output_path: fields.outputPath,
+    workflow: fields.workflow,
+    priority: parsedPriority === 0 ? 0 : parsedPriority,
+    source: "manual",
+    source_reference: null,
+  }
 }
