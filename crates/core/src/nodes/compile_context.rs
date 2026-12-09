@@ -220,6 +220,10 @@ impl Drop for VideoCompileContext {
     }
 }
 
+/// Largest output width or height a SuperResolution stage may produce at
+/// compile time, matching `MAX_RESCALED_SIDE` in `nodes/rescale.rs`.
+const MAX_SUPERRES_OUTPUT_SIDE: u32 = 16384;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SuperResDimensions {
     input_width: u32,
@@ -229,13 +233,30 @@ struct SuperResDimensions {
 }
 
 impl SuperResDimensions {
-    fn new(input_width: u32, input_height: u32, scale: u32) -> Self {
-        Self {
+    fn new(input_width: u32, input_height: u32, scale: u32) -> Result<Self> {
+        if input_width == 0 || input_height == 0 {
+            bail!("output resolution is not initialized");
+        }
+        if scale == 0 {
+            bail!("scale must be positive, got 0");
+        }
+        let output_width = u64::from(input_width) * u64::from(scale);
+        let output_height = u64::from(input_height) * u64::from(scale);
+        if output_width > u64::from(MAX_SUPERRES_OUTPUT_SIDE)
+            || output_height > u64::from(MAX_SUPERRES_OUTPUT_SIDE)
+        {
+            bail!(
+                "SuperResolution output dimensions {output_width}x{output_height} \
+                 from {input_width}x{input_height} at scale {scale} exceed \
+                 {MAX_SUPERRES_OUTPUT_SIDE} pixels per side"
+            );
+        }
+        Ok(Self {
             input_width,
             input_height,
-            output_width: input_width.saturating_mul(scale),
-            output_height: input_height.saturating_mul(scale),
-        }
+            output_width: output_width as u32,
+            output_height: output_height as u32,
+        })
     }
 }
 
@@ -439,7 +460,8 @@ impl VideoCompileContext {
         height: u32,
     ) -> Result<SuperResNode> {
         let scale = read_positive_u32(inputs, "scale", 4)?;
-        self.create_superres_node(inputs, SuperResDimensions::new(width, height, scale))
+        let dimensions = SuperResDimensions::new(width, height, scale)?;
+        self.create_superres_node(inputs, dimensions)
     }
 
     fn create_superres_node(
@@ -545,7 +567,7 @@ impl VideoCompileContext {
     ) -> Result<Vec<PipelineStage>> {
         let scale = read_positive_u32(inputs, "scale", 4)?;
         let dimensions =
-            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale);
+            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale)?;
         let node = self.create_superres_node(inputs, dimensions)?;
         let num_workers = node.num_workers();
         let is_fp16_model = node.is_fp16();
@@ -904,7 +926,7 @@ impl CompileContext for VideoCompileContext {
 
         let scale = read_positive_u32(inputs, "scale", 4)?;
         let dimensions =
-            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale);
+            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale)?;
         let node = self.create_superres_node(inputs, dimensions)?;
         self.output_width.set(dimensions.output_width);
         self.output_height.set(dimensions.output_height);
@@ -1714,6 +1736,88 @@ mod tests {
     }
 
     #[test]
+    fn superres_rejects_output_exceeding_side_cap_before_model_loading() {
+        let context = context_with_output(1920, 1080);
+        let oversized = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(40)),
+        ]);
+
+        let stage_error = context
+            .create_stages(Box::new(SuperResNode::new()), &oversized, false)
+            .err()
+            .expect("1920x1080 at scale 40 must be rejected at compile time");
+        assert!(stage_error.to_string().contains("16384"), "{stage_error:#}");
+
+        let processor_error = context
+            .create_processor(Box::new(SuperResNode::new()), &oversized)
+            .err()
+            .expect("create_processor must also reject oversized SR output");
+        assert!(
+            processor_error.to_string().contains("16384"),
+            "{processor_error:#}"
+        );
+
+        let preview_error = context
+            .create_preview_superres(&oversized, 1920, 1080)
+            .err()
+            .expect("preview SuperResolution must reject oversized output");
+        assert!(
+            preview_error.to_string().contains("16384"),
+            "{preview_error:#}"
+        );
+
+        // Overflowing u32 multiplication must also fail before model loading.
+        let overflowing = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(i64::from(u32::MAX))),
+        ]);
+        let overflow_error = context
+            .create_stages(Box::new(SuperResNode::new()), &overflowing, false)
+            .err()
+            .expect("u32-overflowing SR output must be rejected");
+        assert!(
+            overflow_error.to_string().contains("16384"),
+            "{overflow_error:#}"
+        );
+
+        // Exact cap (16384) is allowed; one pixel above it is rejected.
+        let at_cap = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(4)),
+        ]);
+        let just_over = context
+            .create_preview_superres(&at_cap, 4097, 2160)
+            .err()
+            .expect("4097x2160 at scale 4 exceeds 16384");
+        assert!(just_over.to_string().contains("16384"), "{just_over:#}");
+
+        // Exact cap passes dimension validation and reaches cancellation before model loading.
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+        context.bind_execution_context(&ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        });
+        let cap_error = context
+            .create_preview_superres(&at_cap, 4096, 2160)
+            .err()
+            .expect("cancelled preview stops after passing dimension validation");
+        assert!(
+            crate::node::is_cancellation(&cap_error),
+            "4096x2160 at scale 4 should pass the 16384 cap, got: {cap_error:#}"
+        );
+    }
+
+    #[test]
     fn video_output_dimensions_scale_the_encoded_output() {
         let context = context_with_output(5120, 2880);
         let inputs = HashMap::from([
@@ -2107,7 +2211,8 @@ mod tests {
             ("backend".to_string(), PortData::Str("tensorrt".to_string())),
             ("model_path".to_string(), PortData::Path(model_path)),
         ]);
-        let dimensions = SuperResDimensions::new(1920, 1080, 4);
+        let dimensions = SuperResDimensions::new(1920, 1080, 4)
+            .expect("1080p at 4x should fit within the output side cap");
 
         let first_lane = context
             .resolve_trt_cache_dir_for_dimensions(
