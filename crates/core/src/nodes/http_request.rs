@@ -293,12 +293,13 @@ fn execute_once(
 
     let mut response = request.send().map_err(|err| {
         let redirected = attempt_redirected.load(Ordering::SeqCst);
+        let retryable = is_retryable_reqwest_error(&err, resend_safe, redirected);
         let wrapped = anyhow!(
             "HttpRequest transport error for {}: {}",
             request_context,
-            sanitized_context(err.to_string())
+            sanitized_context(err.without_url().to_string())
         );
-        if is_retryable_reqwest_error(&err, resend_safe, redirected) {
+        if retryable {
             RequestAttemptError::retryable(wrapped)
         } else {
             RequestAttemptError::fatal(wrapped)
@@ -770,6 +771,45 @@ mod tests {
             !msg.contains("my-password"),
             "must redact body password: {msg}"
         );
+    }
+
+    #[test]
+    fn test_http_request_transport_error_strips_url_with_unrecognized_query_params() {
+        let unreachable = allocate_unreachable_addr();
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!(
+                    "http://alice:raw-pass@{unreachable}/hook?sig=opaque-sig-secret&x=unrecognized-secret"
+                )),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(500)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("connection failure should error");
+        let msg = format!("{err:#}");
+
+        assert!(
+            !msg.contains("opaque-sig-secret"),
+            "transport error leaked unrecognized query param: {msg}"
+        );
+        assert!(
+            !msg.contains("unrecognized-secret"),
+            "transport error leaked unrecognized query param: {msg}"
+        );
+        assert!(
+            !msg.contains("raw-pass") && !msg.contains("alice"),
+            "transport error leaked URL userinfo: {msg}"
+        );
+        assert!(
+            !msg.contains("for url ("),
+            "transport error must strip reqwest URL suffix: {msg}"
+        );
+        assert!(msg.contains("<redacted>"), "missing redacted URL: {msg}");
     }
 
     #[test]
