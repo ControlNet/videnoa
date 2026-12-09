@@ -299,42 +299,6 @@ pub fn all_node_descriptors() -> Vec<NodeDescriptor> {
             }],
         },
         // ---------------------------------------------------------------
-        // 9. StreamOutput
-        // ---------------------------------------------------------------
-        NodeDescriptor {
-            node_type: "StreamOutput".to_string(),
-            display_name: "Stream Output".to_string(),
-            category: "output".to_string(),
-            accent_color: "#10B981".to_string(),
-            icon: "radio".to_string(),
-            inputs: vec![
-                // param: from StreamOutputNode::input_ports()
-                param_required("url", "Str"),
-                PortDescriptor {
-                    enum_options: Some(vec!["libx265".to_string(), "libx264".to_string()]),
-                    ..param_opt("codec", "Str", serde_json::json!("libx264"))
-                },
-                param_opt("bitrate", "Str", serde_json::json!("5M")),
-                PortDescriptor {
-                    enum_options: Some(vec![
-                        "flv".to_string(),
-                        "mpegts".to_string(),
-                        "rtsp".to_string(),
-                    ]),
-                    ..param_opt("format", "Str", serde_json::json!("flv"))
-                },
-                param_opt("source_url", "Str", serde_json::json!("")),
-            ],
-            outputs: vec![
-                // param: from StreamOutputNode::output_ports()
-                PortDescriptor {
-                    direction: "param".to_string(),
-                    ..param_required("output_url", "Str")
-                },
-            ],
-        },
-        // ---------------------------------------------------------------
-        // ---------------------------------------------------------------
         NodeDescriptor {
             node_type: "JellyfinVideo".to_string(),
             display_name: "Jellyfin Video".to_string(),
@@ -616,19 +580,27 @@ mod tests {
     #[test]
     fn test_all_node_descriptors_count() {
         let descs = all_node_descriptors();
-        assert_eq!(descs.len(), 20);
+        assert_eq!(descs.len(), 19);
     }
 
     #[test]
     fn test_palette_omits_nodes_the_video_pipeline_cannot_compile() {
-        // ColorSpace and SceneDetect still exist in the registry so saved
-        // workflows parse, but validate_video_processing_chain rejects them in
-        // every frame chain, so the editor must not offer them.
+        // ColorSpace, SceneDetect, and StreamOutput still exist in the registry
+        // so saved workflows parse and load, but the video pipeline cannot run
+        // them (and nothing starts a live stream), so the editor must not offer
+        // them in the palette.
         let descs = all_node_descriptors();
-        for node_type in ["ColorSpace", "SceneDetect"] {
+        let registry = crate::registry::build_default_registry();
+        for node_type in ["ColorSpace", "SceneDetect", "StreamOutput"] {
             assert!(
                 descs.iter().all(|d| d.node_type != node_type),
                 "{node_type} must not be offered in the palette"
+            );
+            assert!(
+                registry
+                    .create(node_type, std::collections::HashMap::new())
+                    .is_ok(),
+                "{node_type} must stay registered so old workflows still load"
             );
         }
     }
@@ -639,7 +611,7 @@ mod tests {
         let mut types: Vec<&str> = descs.iter().map(|d| d.node_type.as_str()).collect();
         types.sort();
         types.dedup();
-        assert_eq!(types.len(), 20);
+        assert_eq!(types.len(), 19);
     }
 
     #[test]

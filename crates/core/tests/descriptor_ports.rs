@@ -100,9 +100,9 @@ fn descriptor_ports_match_runtime_ports_for_every_registered_node() {
         );
     }
 
-    // ColorSpace and SceneDetect stay registered so old workflows parse, but
-    // the editor no longer offers them.
-    let hidden = ["ColorSpace", "SceneDetect"];
+    // ColorSpace, SceneDetect, and StreamOutput stay registered so old
+    // workflows parse, but the editor no longer offers them.
+    let hidden = ["ColorSpace", "SceneDetect", "StreamOutput"];
     for node_type in registry.list_node_types() {
         if !hidden.contains(&node_type) && !descriptors.iter().any(|d| d.node_type == node_type) {
             drift.push(format!("{node_type}: registered without a descriptor"));
