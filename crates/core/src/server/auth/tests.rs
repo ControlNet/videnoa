@@ -937,3 +937,175 @@ async fn failed_password_commit_rolls_the_transaction_back() {
     assert!(database.connection.is_autocommit());
     assert!(stored_hash(&database.connection).unwrap().is_none());
 }
+
+fn context_from(ip: &str, reply: Option<&Reply>) -> RequestContext {
+    let mut request = context(reply);
+    request.peer = Some(ip.parse().unwrap());
+    request
+}
+
+fn bearer_context_from(ip: &str, password: &str) -> RequestContext {
+    let mut request = bearer_context(password);
+    request.peer = Some(ip.parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn bearer_cache_hit_does_not_clear_failures_until_full_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+
+    // Four failures followed by a cached Bearer hit must keep the failure count.
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.1", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_cache_hit = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            bearer_context_from("127.0.0.1", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_cache_hit
+    );
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.1", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.1", &password),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+
+    // A full Argon2 verification via Login clears the peer's failures.
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    context_from("127.0.0.2", None),
+                    Action::Login {
+                        password: incorrect.clone()
+                    }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_login = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            context_from("127.0.0.2", None),
+            Action::Login {
+                password: password.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_login + 1
+    );
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    context_from("127.0.0.2", None),
+                    Action::Login {
+                        password: incorrect.clone()
+                    }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+
+    // A cold Bearer miss runs full Argon2 and clears failures; a subsequent hit does not.
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.3", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_cold_bearer = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            bearer_context_from("127.0.0.3", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_cold_bearer + 1
+    );
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.3", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    service
+        .execute(
+            bearer_context_from("127.0.0.3", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.3", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.3", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+}

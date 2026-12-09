@@ -449,11 +449,11 @@ impl Database {
                 .cached_password_digest
                 .as_ref()
                 .is_some_and(|cached| bool::from(cached.ct_eq(&incoming)));
-            if cached_match {
-                if let Some(peer) = context.peer {
-                    self.failures.remove(&peer);
-                }
-            } else {
+            // Do not clear failures on a cache hit: a polling client sharing a
+            // peer address (such as behind a reverse proxy) would otherwise
+            // reset an attacker's failure window. Only full Argon2 verification
+            // clears failures, matching the Controller.
+            if !cached_match {
                 self.verify(context, password, hash)?;
                 self.cached_password_digest = Some(incoming);
             }
