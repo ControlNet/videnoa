@@ -26,6 +26,8 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
   const reviewing = rows !== null
   const created = rows?.filter((row) => row.status === "created").length ?? 0
   const selected = rows?.filter((row) => !row.excluded) ?? []
+  const failed = selected.filter((row) => row.status === "failed").length
+  const ready = selected.filter((row) => row.status === "ready").length
   const rowErrors = batchRowErrors(rows ?? [])
   const conflicts = selected.filter((row) => rowErrors.get(row.request.input_path) !== null).length
   const complete = selected.length > 0 && created === selected.length
@@ -48,8 +50,16 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
   }
 
   function toggleRow(inputPath: string) {
-    if (busyRef.current || started) return
-    setRows((current) => current?.map((row) => row.request.input_path === inputPath ? { ...row, excluded: !row.excluded } : row) ?? null)
+    if (busyRef.current || rows === null) return
+    const next = rows.map((row) => (
+      row.request.input_path === inputPath && row.status !== "created"
+        ? { ...row, excluded: !row.excluded }
+        : row
+    ))
+    setRows(next)
+    if (started && !next.some((row) => !row.excluded && row.status === "failed")) {
+      setError(null)
+    }
   }
 
   function update(patch: Partial<BatchOptions>) {
@@ -81,13 +91,20 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
     }
   }
 
-  async function create() {
-    if (busyRef.current || !canCreate || rows === null) return
+  async function create(sourceRows: readonly BatchRow[] | null = rows) {
+    if (busyRef.current || sourceRows === null) return
+    const sourceSelected = sourceRows.filter((row) => !row.excluded)
+    const sourceCreated = sourceRows.filter((row) => row.status === "created").length
+    const sourceErrors = batchRowErrors(sourceRows)
+    const sourceConflicts = sourceSelected.filter((row) => sourceErrors.get(row.request.input_path) !== null).length
+    const sourceComplete = sourceSelected.length > 0 && sourceCreated === sourceSelected.length
+    if (sourceSelected.length === 0 || sourceConflicts > 0 || sourceComplete) return
     busyRef.current = true
     setBusy(true)
     setStarted(true)
     setError(null)
-    const next = [...rows]
+    const next = [...sourceRows]
+    setRows(next)
     try {
       for (let index = 0; index < next.length; index += 1) {
         const row = next[index]
@@ -104,7 +121,7 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
         } catch (cause) {
           next[index] = { ...row, status: "failed", submissionError: batchError(cause) }
           setRows([...next])
-          setError("Creation paused. Completed tasks are kept; retry continues with the remaining tasks.")
+          setError("Creation paused. Completed tasks are kept; retry remaining tasks or skip the failed task to continue.")
           break
         }
         setRows([...next])
@@ -114,6 +131,14 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
       setBusy(false)
       onCreated()
     }
+  }
+
+  function skipFailedAndContinue() {
+    if (busyRef.current || rows === null) return
+    const next = rows.map((row) => (!row.excluded && row.status === "failed" ? { ...row, excluded: true } : row))
+    setRows(next)
+    setError(null)
+    void create(next)
   }
 
   function close() {
@@ -153,14 +178,14 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
         </div>
       </fieldset>}
       {rows === null ? null : <section className="batch-preview" aria-label="Batch preview">
-        {!started && conflicts > 0 ? <p>Remove conflicting tasks below or go back to change the batch settings.</p> : null}
-        <p role="status">{started ? `${created} of ${selected.length} tasks created` : `${rows.length} matching files · ${selected.length} selected · ${rows.length - selected.length} removed · ${conflicts} conflicts`}</p>
+        {conflicts > 0 ? <p>{started ? "Remove conflicting tasks below before continuing." : "Remove conflicting tasks below or go back to change the batch settings."}</p> : null}
+        <p role="status">{started ? `${created} of ${selected.length} tasks created${rows.length > selected.length ? ` · ${rows.length - selected.length} removed` : ""}` : `${rows.length} matching files · ${selected.length} selected · ${rows.length - selected.length} removed · ${conflicts} conflicts`}</p>
         {rows.length > 0 && selected.length === 0 ? <p>All tasks are removed. Restore at least one task to create this batch.</p> : null}
         {rows.length === 0 ? <p>No files matched. Adjust the input pattern and preview again.</p> : <div className="batch-preview-scroll" tabIndex={0} role="region" aria-label="Preview task paths">
           <table><thead><tr><th scope="col">Input Path</th><th scope="col">Output Path</th><th scope="col">Status</th><th scope="col" className="batch-row-actions">Actions</th></tr></thead>
             <tbody>{rows.map((row) => <tr key={row.request.input_path} className={row.excluded ? "batch-row--excluded" : undefined}>
               <td className="batch-row-path">{row.request.input_path}</td><td className="batch-row-path">{row.request.output_path}</td><td>{row.excluded ? "Removed" : rowErrors.get(row.request.input_path) ?? row.submissionError ?? ({ ready: "Ready", creating: "Creating…", created: "Created", failed: "Failed" }[row.status])}</td>
-              <td className="batch-row-actions"><Button variant="outline" size="sm" icon disabled={busy || started}
+              <td className="batch-row-actions"><Button variant="outline" size="sm" icon disabled={busy || row.status === "created"}
                 aria-label={`${row.excluded ? "Restore" : "Remove"} task ${row.request.input_path}`}
                 title={row.excluded ? "Restore task" : "Remove task"}
                 onClick={() => toggleRow(row.request.input_path)}>
@@ -170,13 +195,16 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
           </table>
         </div>}
       </section>}
-      {started && !complete ? <p>Keep this dialog open to retry safely. The previewed task list stays fixed once creation starts.</p> : null}
+      {started && !complete ? <p>Keep this dialog open to retry safely. Remove a failed task to skip it and continue with the remaining tasks.</p> : null}
       <footer>
         {reviewing && !complete ? <Button variant="outline" disabled={busy || started} onClick={back}><ArrowLeft size={16} aria-hidden="true" />Back</Button> : null}
         <span className="spacer" />
         {!reviewing ? <Button variant="primary" type="submit" disabled={busy}><Eye size={16} aria-hidden="true" />{busy ? "Previewing…" : "Preview Tasks"}</Button>
           : complete ? <Button variant="primary" onClick={close}>Done</Button>
-            : <Button variant="primary" type="submit" disabled={busy || !canCreate}><Layers size={16} aria-hidden="true" />{busy ? `Creating ${created}/${selected.length}…` : started ? "Retry Remaining" : "Create Tasks"}</Button>}
+            : <>
+              {started && failed > 0 && ready > 0 ? <Button variant="outline" disabled={busy || conflicts > 0} onClick={skipFailedAndContinue}>Skip Failed &amp; Continue</Button> : null}
+              <Button variant="primary" type="submit" disabled={busy || !canCreate}><Layers size={16} aria-hidden="true" />{busy ? `Creating ${created}/${selected.length}…` : started ? (failed > 0 ? "Retry Remaining" : "Continue Remaining") : "Create Tasks"}</Button>
+            </>}
       </footer>
     </form>
   </dialog>
