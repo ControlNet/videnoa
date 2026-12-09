@@ -27,6 +27,9 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   const currentEditingWorker = editingWorker === null
     ? null
     : data.workers?.items.find((worker) => worker.id === editingWorker.id) ?? editingWorker
+  const currentDeletingWorker = deletingWorker === null
+    ? null
+    : data.workers?.items.find((worker) => worker.id === deletingWorker.id) ?? deletingWorker
 
   useEffect(() => {
     void confirmedDeleteGeneration
@@ -62,8 +65,8 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   }
 
   async function confirmDelete(): Promise<void> {
-    if (deletingWorker === null) return
-    const worker = deletingWorker
+    if (currentDeletingWorker === null) return
+    const worker = currentDeletingWorker
     setDeletingWorker(null)
     const deleted = await data.deleteWorker(worker)
     confirmedDeleteFocusRef.current = deleted ? "add" : "trigger"
@@ -88,7 +91,7 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
       <div className="route-body">
         <WorkerTable workers={data.workers} loading={data.loading} disabled={data.mutating} onEdit={openForm} onEnabledChange={(worker, enabled) => void data.setEnabled(worker, enabled)} onDelete={openDelete} />
       </div>
-      <WorkerDeleteDialog worker={deletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
+      <WorkerDeleteDialog worker={currentDeletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
       {formOpen ? <WorkerFormDialog worker={currentEditingWorker} open submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
     </div>
   )

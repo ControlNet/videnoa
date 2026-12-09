@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 
 import { createApiClient } from "../api/client"
+import { appWorkerUpdateStore } from "../events/workerUpdates"
 import { WorkersPage } from "./WorkersPage"
 
 describe("Workers page", () => {
@@ -236,5 +237,61 @@ describe("Workers page", () => {
     // Then: the modal closes and focus returns to the exact row action.
     expect(screen.queryByRole("alertdialog", { name: "Delete render-east?" })).not.toBeInTheDocument()
     await waitFor(() => expect(deleteButton).toHaveFocus())
+  })
+
+  it("sends the latest worker version when a health probe updates the row during delete confirmation", async () => {
+    // Given: one worker at version 4 whose delete confirmation dialog is open.
+    const initialWorker = {
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      version: 4,
+      name: "render-east",
+      transport: "http" as const,
+      api_url: "https://worker.example/api/",
+      has_password: false,
+      enabled: true,
+      online: true,
+      compute_slots: 4,
+      capabilities: { workflows: [], invalid_workflows: [], refreshed_at: null },
+      capacity: { used_slots: 0, available_slots: 4, assigned_tasks: 0, staged_tasks: 0, processing_tasks: 0, active_uploads: 0, active_downloads: 0, progress: null },
+      last_seen_at: "2030-01-01T00:01:00Z",
+      last_assigned_at: null,
+      created_at: "2030-01-01T00:00:00Z",
+      updated_at: "2030-01-01T00:01:00Z",
+      last_error: null,
+    }
+    const deleteUrls: string[] = []
+    let deleted = false
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "DELETE") {
+          deleteUrls.push(request.url)
+          if (new URL(request.url).searchParams.get("version") !== "5") {
+            return Response.json({ error: { code: "conflict", message: "worker changed since it was read", retryable: false, field_errors: [] } }, { status: 409 })
+          }
+          deleted = true
+          return Response.json({ worker_id: initialWorker.id, deleted: true })
+        }
+        return Response.json({ items: deleted ? [] : [initialWorker], total: deleted ? 0 : 1 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<WorkersPage apiClient={apiClient} />)
+    fireEvent.click(await screen.findByRole("button", { name: "Delete render-east" }))
+    expect(screen.getByRole("alertdialog", { name: "Delete render-east?" })).toBeInTheDocument()
+
+    // When: a live health probe bumps the worker to version 5 before the operator confirms.
+    act(() => {
+      appWorkerUpdateStore.publish({ ...initialWorker, version: 5, updated_at: "2030-01-01T00:02:00Z" })
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }))
+
+    // Then: DELETE sends version 5 instead of the stale version captured when the dialog opened.
+    await waitFor(() => expect(deleteUrls).toHaveLength(1))
+    expect(new URL(deleteUrls[0] ?? "").searchParams.get("version")).toBe("5")
+    expect(await screen.findByText("No workers registered. Add a worker to make scheduling capacity available.")).toBeInTheDocument()
   })
 })
