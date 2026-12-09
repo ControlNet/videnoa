@@ -248,6 +248,83 @@ describe("Settings page", () => {
     expect(await screen.findByLabelText("Transfer timeout seconds")).toHaveValue(1_000_000)
     expect(screen.getByLabelText("Maximum retry attempts")).toHaveValue(500)
   })
+
+  it("refuses enabling secure session cookie over plain HTTP with a field validation error", async () => {
+    // Given: settings loaded over plain HTTP with secure_cookie disabled.
+    const updates: unknown[] = []
+    const httpSettings = { ...testOnlySettings, secure_cookie: false }
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") {
+          const update = settingsUpdateRequestSchema.parse(await request.json())
+          updates.push(update)
+          return Response.json({ ...httpSettings, version: update.version + 1, secure_cookie: update.auth.secure_cookie })
+        }
+        return Response.json(httpSettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const secureCookie = await screen.findByLabelText("Require secure session cookie")
+    expect(secureCookie).not.toBeChecked()
+
+    // When: the operator enables secure cookies over http: and attempts to save.
+    fireEvent.click(secureCookie)
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: the save is refused client-side and the checkbox owns the validation error.
+    await waitFor(() => expect(secureCookie).toHaveFocus())
+    expect(secureCookie).toHaveAttribute("aria-invalid", "true")
+    expect(secureCookie).toHaveAttribute("aria-describedby", "settings-secure_cookie-error")
+    const errorEl = document.getElementById("settings-secure_cookie-error")
+    expect(errorEl).toHaveAttribute("role", "alert")
+    expect(errorEl).toHaveTextContent(/HTTP/i)
+    expect(updates).toHaveLength(0)
+
+    // When: the operator unchecks it and saves.
+    fireEvent.click(secureCookie)
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: saving succeeds.
+    await waitFor(() => expect(updates).toHaveLength(1))
+    expect(updates[0]).toMatchObject({ auth: { secure_cookie: false } })
+  })
+
+  it("allows enabling secure session cookie when served over HTTPS", async () => {
+    // Given: settings loaded over HTTPS with secure_cookie disabled.
+    const updates: unknown[] = []
+    const httpsSettings = { ...testOnlySettings, secure_cookie: false }
+    vi.stubGlobal("location", { ...window.location, protocol: "https:", origin: "https://localhost:3000" })
+    try {
+      const apiClient = createApiClient({
+        fetcher: async (input, init) => {
+          const request = new Request(input, init)
+          if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+          if (request.method === "PUT") {
+            const update = settingsUpdateRequestSchema.parse(await request.json())
+            updates.push(update)
+            return Response.json({ ...httpsSettings, version: update.version + 1, secure_cookie: update.auth.secure_cookie })
+          }
+          return Response.json(httpsSettings)
+        },
+        onUnauthorized: () => undefined,
+      })
+      render(<SettingsPage apiClient={apiClient} />)
+      const secureCookie = await screen.findByLabelText("Require secure session cookie")
+
+      // When: the operator enables secure cookies over https: and saves.
+      fireEvent.click(secureCookie)
+      fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+      // Then: the update submits with secure_cookie enabled.
+      await waitFor(() => expect(updates).toHaveLength(1))
+      expect(updates[0]).toMatchObject({ auth: { secure_cookie: true } })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 // Synthetic settings and HTTP responses exercise the real page and event store.

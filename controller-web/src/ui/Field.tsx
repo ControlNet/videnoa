@@ -116,12 +116,17 @@ type CheckFieldProps = {
   readonly label: string
   readonly checked: boolean
   readonly disabled?: boolean
+  readonly error?: string | undefined
   readonly hint?: ReactNode
   readonly onChange: (checked: boolean) => void
 }
 
-export function CheckField({ id, name, label, checked, disabled, hint, onChange }: CheckFieldProps) {
+export function CheckField({ id, name, label, checked, disabled, error, hint, onChange }: CheckFieldProps) {
+  const errorId = `${id}-error`
   const hintId = `${id}-hint`
+  const describedBy = [error === undefined ? null : errorId, hint === undefined ? null : hintId]
+    .filter((value) => value !== null)
+    .join(" ")
   const field = (
     <label className="field field--check" htmlFor={id}>
       <input
@@ -130,18 +135,19 @@ export function CheckField({ id, name, label, checked, disabled, hint, onChange 
         type="checkbox"
         checked={checked}
         disabled={disabled}
-        aria-describedby={hint === undefined ? undefined : hintId}
+        aria-invalid={error === undefined ? undefined : true}
+        aria-describedby={describedBy === "" ? undefined : describedBy}
         onChange={(event) => onChange(event.currentTarget.checked)}
       />
       <span>{label}</span>
     </label>
   )
-  if (hint === undefined) return field
-  // The hint sits under the label text, indented past the box, so it reads as the option's own note.
+  // Keep a stable wrapper element so showing or clearing an error never remounts the checkbox and drops focus.
   return (
-    <div className="field-check-group">
+    <div className={hint === undefined && error === undefined ? "field-check-wrap" : "field-check-group"}>
       {field}
-      <small id={hintId} className="field-check-hint">{hint}</small>
+      {hint === undefined ? null : <small id={hintId} className="field-check-hint">{hint}</small>}
+      {error === undefined ? null : <small id={errorId} className="field-check-error" role="alert">{error}</small>}
     </div>
   )
 }

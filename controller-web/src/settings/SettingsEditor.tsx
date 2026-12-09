@@ -41,6 +41,7 @@ const settingsFieldOrder = [
   "serverPort",
   "sessionAbsolute",
   "sessionIdle",
+  "secureCookie",
   "defaultSlots",
   "prefetch",
   "uploads",
@@ -135,12 +136,17 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
         use_public_relays: fields.usePublicRelays && relayLines(fields.relayUrls).length > 0,
       },
     })
+    const errors: Partial<Record<keyof SettingsFields, string>> = {}
     if (!parsed.success) {
-      const errors: Partial<Record<keyof SettingsFields, string>> = {}
       for (const issue of parsed.error.issues) {
         const field = fieldForPath(issue.path.map(String))
         if (field !== null) errors[field] = issue.message
       }
+    }
+    if (fields.secureCookie && !settings.secure_cookie && window.location.protocol === "http:") {
+      errors.secureCookie = "Cannot enable secure session cookies over plain HTTP. Open the Controller over HTTPS first."
+    }
+    if (!parsed.success || Object.keys(errors).length > 0) {
       setFieldErrors(errors)
       focusFirstError(errors)
       return
@@ -177,7 +183,23 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_SESSION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
           <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_SESSION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
           <div className="settings-span-2">
-            <CheckField id="settings-secure_cookie" name="secure_cookie" label="Require secure session cookie" checked={fields.secureCookie} onChange={(secureCookie) => setFields({ ...fields, secureCookie })} />
+            <CheckField
+              id="settings-secure_cookie"
+              name="secure_cookie"
+              label="Require secure session cookie"
+              checked={fields.secureCookie}
+              error={fieldErrors.secureCookie ?? serverErrors.secureCookie}
+              onChange={(secureCookie) => {
+                setFields({ ...fields, secureCookie })
+                if (!secureCookie && fieldErrors.secureCookie !== undefined) {
+                  setFieldErrors((current) => {
+                    const next = { ...current }
+                    delete next.secureCookie
+                    return next
+                  })
+                }
+              }}
+            />
           </div>
         </SettingsSection>
         <SettingsSection id="settings-scheduler" title="Scheduler capacity">
@@ -322,6 +344,7 @@ function fieldForPath(path: readonly string[]): keyof SettingsFields | null {
   if (field === "port") return "serverPort"
   if (field === "session_absolute_seconds") return "sessionAbsolute"
   if (field === "session_idle_seconds" || field === "auth") return "sessionIdle"
+  if (field === "secure_cookie") return "secureCookie"
   if (field === "default_compute_slots") return "defaultSlots"
   if (field === "prefetch_per_worker") return "prefetch"
   if (field === "max_concurrent_uploads") return "uploads"
