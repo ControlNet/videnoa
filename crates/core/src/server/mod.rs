@@ -1408,6 +1408,7 @@ pub struct FsListQuery {
 #[derive(Deserialize)]
 pub struct FsBrowseQuery {
     pub path: Option<String>,
+    pub prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3547,12 +3548,24 @@ async fn browse_fs(
         Err(_) => return Ok(Json(vec![])),
     };
 
+    let prefix_lower = params
+        .prefix
+        .as_deref()
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_lowercase);
+
     let mut entries: Vec<FsEntry> = Vec::new();
     for entry in read_dir.flatten() {
         let file_name = entry.file_name().to_string_lossy().to_string();
 
         if file_name.starts_with('.') {
             continue;
+        }
+
+        if let Some(ref prefix) = prefix_lower {
+            if !file_name.to_lowercase().starts_with(prefix.as_str()) {
+                continue;
+            }
         }
 
         let canonical_entry = match dunce::canonicalize(entry.path()) {
@@ -9777,6 +9790,90 @@ mod tests {
             .unwrap();
         let entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
         assert!(entries.is_empty());
+    }
+
+    fn percent_encode_query_value(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_browse_fs_filters_by_prefix_before_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..220 {
+            std::fs::write(dir.path().join(format!("a_{i:03}.txt")), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("Z_Folder")).unwrap();
+        std::fs::write(dir.path().join("z_target.mkv"), b"x").unwrap();
+        std::fs::write(dir.path().join(".z_hidden"), b"x").unwrap();
+
+        let encoded_dir = percent_encode_query_value(&dir.path().to_string_lossy());
+        let mut app = test_router();
+
+        // Without prefix: truncated to 200 entries, so z_target.mkv is cut off.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let all_entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(all_entries.len(), 200);
+        assert!(!all_entries.iter().any(|e| e.name == "z_target.mkv"));
+
+        // With prefix=z_: filtered case-insensitively BEFORE truncation, dirs first.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix=z_"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = filtered.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Z_Folder", "z_target.mkv"]);
+        assert!(filtered[0].is_dir);
+        assert!(!filtered[1].is_dir);
+
+        // Uppercase prefix matches lowercase filename.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix=Z_T"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let upper: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(upper.len(), 1);
+        assert_eq!(upper[0].name, "z_target.mkv");
+
+        // Empty prefix behaves like omitted prefix.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix="))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let empty_prefix: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(empty_prefix.len(), 200);
     }
 
     fn workflow_test_state(workflows_dir: PathBuf) -> AppState {
