@@ -139,6 +139,9 @@ pub struct EncoderConfig {
     /// Optional hook to durably register staged output paths before/as
     /// temporary staged files are created on disk.
     pub staged_output_hook: Option<StagedOutputHook>,
+    /// Container start offset in seconds (`format.start_time` from ffprobe),
+    /// used to align re-encoded video with copied Matroska tracks in mkvmerge.
+    pub source_start_time: Option<f64>,
 }
 
 impl EncoderConfig {
@@ -227,19 +230,43 @@ impl EncoderConfig {
     /// of the source. Global tags come from the source only; mkvmerge writes
     /// the track statistics.
     pub fn build_mkvmerge_args(&self, video_only: &Path, merged: &Path) -> Vec<String> {
-        vec![
+        let sync_offset_ms = self
+            .source_start_time
+            .and_then(start_time_seconds_to_ms)
+            .unwrap_or(0);
+        self.build_mkvmerge_args_with_sync(video_only, merged, sync_offset_ms)
+    }
+
+    fn build_mkvmerge_args_with_sync(
+        &self,
+        video_only: &Path,
+        merged: &Path,
+        sync_offset_ms: i64,
+    ) -> Vec<String> {
+        let mut args = vec![
             "--quiet".into(),
             "--output".into(),
             merged.to_string_lossy().into_owned(),
             "--no-global-tags".into(),
             "--default-track-flag".into(),
             "0:yes".into(),
-            positional_path(video_only).to_string_lossy().into_owned(),
-            "--no-video".into(),
+        ];
+        if sync_offset_ms > 0 {
+            args.extend(["--sync".into(), format!("0:{sync_offset_ms}")]);
+        }
+        args.push(positional_path(video_only).to_string_lossy().into_owned());
+        args.push("--no-video".into());
+        if sync_offset_ms < 0 {
+            // Shift copied tracks forward instead of shifting video negatively,
+            // which would drop leading frames from the re-encoded video.
+            args.extend(["--sync".into(), format!("-1:{}", -sync_offset_ms)]);
+        }
+        args.push(
             positional_path(&self.source_path)
                 .to_string_lossy()
                 .into_owned(),
-        ]
+        );
+        args
     }
 
     fn nvenc_profile(&self) -> &'static str {
@@ -546,6 +573,7 @@ enum MuxPlan {
     Mkvmerge {
         video_only: TempPath,
         command: Box<Command>,
+        sync_offset_ms: i64,
     },
     /// Nothing is left to publish.
     Done,
@@ -600,10 +628,14 @@ impl MuxPlan {
             )
         })?;
 
-        if mkvmerge_can_read(&output.stdout)? {
+        let identification = parse_mkvmerge_identification(&output.stdout)?;
+        if identification.can_read {
+            let sync_offset_ms =
+                resolve_mkvmerge_sync_ms(config.source_start_time, &identification);
             Ok(Self::Mkvmerge {
                 video_only: config.reserve_temp_beside_output("video", "mkv")?,
                 command: Box::new(mkvmerge()),
+                sync_offset_ms,
             })
         } else {
             warn!(
@@ -616,14 +648,73 @@ impl MuxPlan {
     }
 }
 
-/// Whether `mkvmerge --identify --identification-format json` output says it
-/// can read the file.
-fn mkvmerge_can_read(identification: &[u8]) -> Result<bool> {
+fn start_time_seconds_to_ms(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let ms = (seconds * 1_000.0).round();
+    if !ms.is_finite() || ms.abs() >= i64::MAX as f64 {
+        return None;
+    }
+    Some(ms as i64)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MkvmergeIdentification {
+    can_read: bool,
+    container_type: Option<String>,
+    min_track_timestamp_ms: Option<i64>,
+}
+
+fn parse_mkvmerge_identification(identification: &[u8]) -> Result<MkvmergeIdentification> {
     let report: serde_json::Value = serde_json::from_slice(identification)
         .context("failed to parse mkvmerge identification JSON")?;
     let container = &report["container"];
-    Ok(container["recognized"].as_bool() == Some(true)
-        && container["supported"].as_bool() == Some(true))
+    let can_read = container["recognized"].as_bool() == Some(true)
+        && container["supported"].as_bool() == Some(true);
+    let container_type = container["type"].as_str().map(str::to_owned);
+    let min_track_timestamp_ms = report["tracks"]
+        .as_array()
+        .and_then(|tracks| {
+            tracks
+                .iter()
+                .filter_map(|track| track["properties"]["minimum_timestamp"].as_i64())
+                .min()
+        })
+        .map(|ns| (ns as f64 / 1_000_000.0).round() as i64);
+    Ok(MkvmergeIdentification {
+        can_read,
+        container_type,
+        min_track_timestamp_ms,
+    })
+}
+
+/// Whether `mkvmerge --identify --identification-format json` output says it
+/// can read the file.
+#[cfg(test)]
+fn mkvmerge_can_read(identification: &[u8]) -> Result<bool> {
+    Ok(parse_mkvmerge_identification(identification)?.can_read)
+}
+
+/// Computes the `--sync` offset in milliseconds for mkvmerge.
+///
+/// Matroska/WebM readers preserve source track timestamps, so video encoded
+/// starting at 0 needs the source's start offset (`format.start_time`, or
+/// mkvmerge's reported minimum track timestamp when unset). Other containers
+/// (such as MP4 and MPEG-TS) are already normalized to 0 by mkvmerge, so
+/// adding `format.start_time` there would desync or drop copied tracks.
+fn resolve_mkvmerge_sync_ms(
+    source_start_time: Option<f64>,
+    identification: &MkvmergeIdentification,
+) -> i64 {
+    let config_ms = source_start_time.and_then(start_time_seconds_to_ms);
+    match identification.container_type.as_deref() {
+        Some("Matroska") => config_ms
+            .or(identification.min_track_timestamp_ms)
+            .unwrap_or(0),
+        Some(_) => 0,
+        None => config_ms.unwrap_or(0),
+    }
 }
 
 /// Runs mkvmerge (`command`) into a temporary file and moves it to the
@@ -634,6 +725,7 @@ fn mux_with_mkvmerge(
     command: &mut Command,
     config: &EncoderConfig,
     video_only: TempPath,
+    sync_offset_ms: i64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SinkFinish> {
     let output_path = &config.output_path;
@@ -650,7 +742,7 @@ fn mux_with_mkvmerge(
 
     info!(output = %output_path.display(), "mkvmerge: adding the source's other streams");
     let mut child = match command
-        .args(config.build_mkvmerge_args(&video_only, &merged))
+        .args(config.build_mkvmerge_args_with_sync(&video_only, &merged, sync_offset_ms))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -899,12 +991,19 @@ impl VideoEncoder {
             MuxPlan::Mkvmerge {
                 video_only,
                 mut command,
+                sync_offset_ms,
             } => {
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; skipping the mux");
                     return Ok(SinkFinish::Discarded);
                 }
-                return mux_with_mkvmerge(&mut command, &self.config, video_only, &is_cancelled);
+                return mux_with_mkvmerge(
+                    &mut command,
+                    &self.config,
+                    video_only,
+                    sync_offset_ms,
+                    &is_cancelled,
+                );
             }
             MuxPlan::Done => {}
         }
@@ -1418,6 +1517,7 @@ mod tests {
             output_scales: Vec::new(),
             staging_owner: None,
             staged_output_hook: None,
+            source_start_time: None,
         }
     }
 
@@ -2248,6 +2348,143 @@ mod tests {
     }
 
     #[test]
+    fn mkvmerge_args_include_sync_for_nonzero_source_start_time() {
+        let video_only = std::env::temp_dir().join(".output.x.videnoa-video.mkv");
+        let merged = std::env::temp_dir().join(".output.y.videnoa-mux.mkv");
+        let output = merged.to_string_lossy().into_owned();
+        let video = video_only.to_string_lossy().into_owned();
+        let source = test_source_path().to_string_lossy().into_owned();
+
+        // Positive offset: shift re-encoded video forward to match source tracks.
+        let mut positive = default_config();
+        positive.source_start_time = Some(5.0);
+        assert_eq!(
+            positive.build_mkvmerge_args(&video_only, &merged),
+            [
+                "--quiet",
+                "--output",
+                &output,
+                "--no-global-tags",
+                "--default-track-flag",
+                "0:yes",
+                "--sync",
+                "0:5000",
+                &video,
+                "--no-video",
+                &source,
+            ]
+        );
+
+        // Negative offset: shift copied source tracks forward rather than dropping video frames.
+        let mut negative = default_config();
+        negative.source_start_time = Some(-0.025);
+        assert_eq!(
+            negative.build_mkvmerge_args(&video_only, &merged),
+            [
+                "--quiet",
+                "--output",
+                &output,
+                "--no-global-tags",
+                "--default-track-flag",
+                "0:yes",
+                &video,
+                "--no-video",
+                "--sync",
+                "-1:25",
+                &source,
+            ]
+        );
+
+        // Zero, sub-millisecond, or non-finite offsets omit --sync.
+        for start in [Some(0.0), Some(0.0004), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut config = default_config();
+            config.source_start_time = start;
+            let args = config.build_mkvmerge_args(&video_only, &merged);
+            assert!(!args.contains(&"--sync".to_string()), "{start:?}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn mkvmerge_sync_applies_to_matroska_and_skips_normalized_containers() {
+        let mkv = parse_mkvmerge_identification(
+            br#"{
+                "container": {"recognized": true, "supported": true, "type": "Matroska"},
+                "tracks": [
+                    {"id": 0, "type": "video", "properties": {"minimum_timestamp": 5500000000}},
+                    {"id": 1, "type": "audio", "properties": {"minimum_timestamp": 5000000000}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_mkvmerge_sync_ms(Some(5.0), &mkv), 5000);
+        // Direct callers without format.start_time fall back to minimum_timestamp.
+        assert_eq!(resolve_mkvmerge_sync_ms(None, &mkv), 5000);
+
+        // Containers whose timestamps mkvmerge resets to 0 must not receive --sync.
+        for container_type in ["MP4/QuickTime", "MPEG transport stream", "Flash Video"] {
+            let json = format!(
+                r#"{{"container": {{"recognized": true, "supported": true, "type": "{container_type}"}}}}"#
+            );
+            let parsed = parse_mkvmerge_identification(json.as_bytes()).unwrap();
+            assert_eq!(
+                resolve_mkvmerge_sync_ms(Some(6.377), &parsed),
+                0,
+                "{container_type}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkvmerge_plan_passes_resolved_sync_offset_to_mkvmerge_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let mkvmerge = fake_ffmpeg(
+            dir.path(),
+            "mkvmerge-sync",
+            &format!(
+                r#"if [ "$1" = --identify ]; then
+  printf '{{"container": {{"recognized": true, "supported": true, "type": "Matroska"}}}}'
+  exit 0
+fi
+printf '%s\n' "$@" > '{args}'
+while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done
+printf merged > "$out""#,
+                args = args_file.display(),
+            ),
+        );
+        let ffmpeg = fake_ffmpeg(
+            dir.path(),
+            "ffmpeg",
+            r#"for arg in "$@"; do out="$arg"; done; cat > "$out""#,
+        );
+
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode - AI.mkv");
+        config.width = 4;
+        config.height = 2;
+        config.source_start_time = Some(5.0);
+
+        let plan = MuxPlan::for_config_with(&config, &mkvmerge).unwrap();
+        let mut encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
+        encoder
+            .write_frame(&vec![7_u8; config.frame_size()])
+            .unwrap();
+        encoder.finish().unwrap();
+
+        let args: Vec<String> = std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--sync" && window[1] == "0:5000"),
+            "expected --sync 0:5000 in mkvmerge args: {args:?}"
+        );
+    }
+
+    #[test]
     fn tool_arguments_keep_option_like_relative_paths_as_paths() {
         // Given: an operator-typed source and an output folder whose names
         // start like options.
@@ -2310,7 +2547,8 @@ mod tests {
         let cancelled = || started.elapsed() > Duration::from_millis(200);
 
         // When: the mux runs.
-        let outcome = mux_with_mkvmerge(&mut mkvmerge(), &config, video_only, &cancelled).unwrap();
+        let outcome =
+            mux_with_mkvmerge(&mut mkvmerge(), &config, video_only, 0, &cancelled).unwrap();
 
         // Then: mkvmerge is stopped promptly and nothing is published.
         assert!(
@@ -2451,6 +2689,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         let plan = MuxPlan::Mkvmerge {
             video_only,
             command: Box::new(mkvmerge()),
+            sync_offset_ms: 0,
         };
         let encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
         (config, encoder, video_only_path)
@@ -2546,6 +2785,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         let plan = MuxPlan::Mkvmerge {
             video_only,
             command: Box::new(std::process::Command::new(dir.path().join("missing"))),
+            sync_offset_ms: 0,
         };
         let ffmpeg = fake_ffmpeg(
             dir.path(),
@@ -2972,6 +3212,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             output_scales: Vec::new(),
             staging_owner: None,
             staged_output_hook: None,
+            source_start_time: info.format_start_time,
         };
 
         let mut encoder = VideoEncoder::new(&config).unwrap();
@@ -3053,6 +3294,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
                 output_scales: Vec::new(),
                 staging_owner: None,
                 staged_output_hook: None,
+                source_start_time: None,
             };
             let mut encoder = VideoEncoder::new(&config).unwrap();
             let rgb = quadrant_frame(width as usize, height as usize);
@@ -3149,6 +3391,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             output_scales: Vec::new(),
             staging_owner: None,
             staged_output_hook: None,
+            source_start_time: None,
         };
         let mut encoder = VideoEncoder::new(&config).unwrap();
         std::thread::sleep(Duration::from_secs(3));
@@ -3223,6 +3466,142 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         );
         assert_eq!(streams["streams"][0]["disposition"]["default"], 1);
         assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg, ffprobe and mkvmerge; run with the repository bin/ on PATH"]
+    fn mkv_output_preserves_source_start_offset_alignment() {
+        use crate::nodes::video_input::{extract_metadata, run_ffprobe, VideoDecoder};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Matroska source whose video and audio start at 5.0 s.
+        let mkv_source = dir.path().join("offset_5s.mkv");
+        let status = crate::runtime::command_for("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:duration=2",
+                "-vf",
+                "setpts=PTS+5/TB",
+                "-af",
+                "asetpts=PTS+5/TB",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-copyts",
+            ])
+            .arg(&mkv_source)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create 5s-offset MKV source");
+
+        // 2. MPEG-TS source whose start offset is normalized by mkvmerge itself.
+        let ts_source = dir.path().join("offset_5s.ts");
+        let status = crate::runtime::command_for("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:duration=2",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-output_ts_offset",
+                "5.0",
+            ])
+            .arg(&ts_source)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create 5s-offset TS source");
+
+        for (label, source_path, pass_start_time) in [
+            ("mkv-with-format-start-time", &mkv_source, true),
+            ("mkv-from-identify-fallback", &mkv_source, false),
+            ("ts-with-format-start-time", &ts_source, true),
+        ] {
+            let probe = run_ffprobe(source_path).unwrap();
+            let (info, _) = extract_metadata(&probe, source_path).unwrap();
+            let output_path = dir.path().join(format!("out_{label}.mkv"));
+            let config = EncoderConfig {
+                source_path: source_path.clone(),
+                output_path: output_path.clone(),
+                codec: "libx264".to_string(),
+                crf: 30,
+                pixel_format: "yuv420p".to_string(),
+                width: info.width,
+                height: info.height,
+                fps: "24/1".to_string(),
+                bit_depth: info.bit_depth,
+                cq_value: None,
+                nvenc_preset: None,
+                x265_preset: Some("ultrafast".to_string()),
+                output_scales: Vec::new(),
+                staging_owner: None,
+                staged_output_hook: None,
+                source_start_time: pass_start_time.then_some(info.format_start_time).flatten(),
+            };
+            let decoder = VideoDecoder::new(source_path, &info, None).unwrap();
+            let mut encoder = VideoEncoder::new(&config).unwrap();
+            for frame in decoder {
+                let Frame::CpuRgb { data, .. } = frame.unwrap() else {
+                    panic!("expected CpuRgb frame");
+                };
+                encoder.write_frame(&data).unwrap();
+            }
+            encoder.finish().unwrap();
+
+            let probed = probe_json(
+                &output_path,
+                &[
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=codec_type,start_time,nb_read_packets",
+                ],
+            );
+            let streams = probed["streams"].as_array().unwrap();
+            let video = streams
+                .iter()
+                .find(|s| s["codec_type"].as_str() == Some("video"))
+                .unwrap();
+            let audio = streams
+                .iter()
+                .find(|s| s["codec_type"].as_str() == Some("audio"))
+                .unwrap();
+            let video_start: f64 = video["start_time"].as_str().unwrap().parse().unwrap();
+            let audio_start: f64 = audio["start_time"].as_str().unwrap().parse().unwrap();
+            let audio_packets: u64 = audio["nb_read_packets"].as_str().unwrap().parse().unwrap();
+
+            assert!(
+                audio_packets > 50,
+                "{label}: expected copied audio packets, got {audio_packets}"
+            );
+            assert!(
+                (audio_start - video_start).abs() < 0.05,
+                "{label}: video starts at {video_start:.3}s while audio starts at {audio_start:.3}s"
+            );
+        }
     }
 
     #[test]

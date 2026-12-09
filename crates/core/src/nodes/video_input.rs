@@ -82,6 +82,7 @@ struct FfprobeChapter {
 #[derive(serde::Deserialize, Debug)]
 struct FfprobeFormat {
     format_name: Option<String>,
+    start_time: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
 }
@@ -303,6 +304,8 @@ pub struct VideoStreamInfo {
     pub color_space: Option<String>,
     /// Colour primaries tag reported by ffprobe; `None` when untagged.
     pub color_primaries: Option<String>,
+    /// Container start offset in seconds (`format.start_time`), if finite.
+    pub format_start_time: Option<f64>,
 }
 
 pub fn extract_metadata(
@@ -366,6 +369,13 @@ pub fn extract_metadata(
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
 
+    let format_start_time = probe
+        .format
+        .start_time
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite());
+
     let video_info = VideoStreamInfo {
         stream_index: video_stream.index,
         width,
@@ -382,6 +392,7 @@ pub fn extract_metadata(
             .color_primaries
             .clone()
             .filter(|tag| tag != "unknown"),
+        format_start_time,
     };
 
     let mut audio_streams = Vec::new();
@@ -932,6 +943,7 @@ pub(crate) mod tests {
             bit_depth: 8,
             color_space: None,
             color_primaries: None,
+            format_start_time: None,
         }
     }
 
@@ -1928,6 +1940,32 @@ pub(crate) mod tests {
         let untagged = parse_ffprobe_json(SAMPLE_FFPROBE_JSON.as_bytes()).unwrap();
         let (info, _) = extract_metadata(&untagged, Path::new("/tmp/test.mkv")).unwrap();
         assert_eq!(info.color_space, None);
+    }
+
+    #[test]
+    fn extract_metadata_reads_format_start_time() {
+        for (start_time_field, expected) in [
+            (r#", "start_time": "5.000000""#, Some(5.0)),
+            (r#", "start_time": "-0.025000""#, Some(-0.025)),
+            (r#", "start_time": "0.000000""#, Some(0.0)),
+            (r#", "start_time": "N/A""#, None),
+            ("", None),
+        ] {
+            let json = format!(
+                r#"{{
+                    "streams": [{{
+                        "index": 0, "codec_type": "video", "codec_name": "h264",
+                        "width": 1920, "height": 1080, "pix_fmt": "yuv420p",
+                        "r_frame_rate": "24/1"
+                    }}],
+                    "chapters": [],
+                    "format": {{"format_name": "matroska,webm"{start_time_field}}}
+                }}"#
+            );
+            let probe = parse_ffprobe_json(json.as_bytes()).unwrap();
+            let (info, _) = extract_metadata(&probe, Path::new("/tmp/test.mkv")).unwrap();
+            assert_eq!(info.format_start_time, expected, "{start_time_field}");
+        }
     }
 
     pub(crate) const COLOR_QUADRANTS: [[u8; 3]; 4] =

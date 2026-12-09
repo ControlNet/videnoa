@@ -179,6 +179,7 @@ pub struct VideoCompileContext {
     previous_node_type: RefCell<Option<String>>,
     accumulated_stages: RefCell<Vec<PipelineStage>>,
     source_path: RefCell<Option<PathBuf>>,
+    source_start_time: Cell<Option<f64>>,
     pending_superres_emit_tensor: RefCell<Option<Arc<AtomicBool>>>,
     pending_superres_direct_rgb: RefCell<Option<Arc<AtomicBool>>>,
     previous_superres_fp16: Cell<bool>,
@@ -266,14 +267,18 @@ impl VideoCompileContext {
         inputs: &HashMap<String, PortData>,
         outputs: &HashMap<String, PortData>,
     ) -> Result<EncoderConfig> {
+        let decoder_source_path = self.source_path.borrow().clone();
         let source_path = match inputs.get("source_path") {
             Some(PortData::Path(path)) => path.clone(),
             Some(_) => bail!("VideoOutput input 'source_path' must be Path"),
-            None => self
-                .source_path
-                .borrow()
+            None => decoder_source_path
                 .clone()
                 .ok_or_else(|| anyhow!("source path is unavailable in compile context"))?,
+        };
+        let source_start_time = if decoder_source_path.as_ref() == Some(&source_path) {
+            self.source_start_time.get()
+        } else {
+            None
         };
 
         let output_path = match outputs.get("output_path") {
@@ -357,6 +362,7 @@ impl VideoCompileContext {
             output_scales,
             staging_owner: self.staging_owner.clone(),
             staged_output_hook: self.staged_output_hook.borrow().clone(),
+            source_start_time,
         })
     }
 
@@ -370,6 +376,7 @@ impl VideoCompileContext {
             previous_node_type: RefCell::new(None),
             accumulated_stages: RefCell::new(Vec::new()),
             source_path: RefCell::new(None),
+            source_start_time: Cell::new(None),
             pending_superres_emit_tensor: RefCell::new(None),
             pending_superres_direct_rgb: RefCell::new(None),
             previous_superres_fp16: Cell::new(false),
@@ -866,6 +873,7 @@ impl CompileContext for VideoCompileContext {
         decoder.set_frame_pool(Arc::clone(&self.frame_pool));
 
         self.source_path.replace(Some(source_path));
+        self.source_start_time.set(video_info.format_start_time);
         self.output_width.set(video_info.width);
         self.output_height.set(video_info.height);
         self.output_fps_num.set(fps_num);
@@ -1923,6 +1931,7 @@ mod tests {
         // Given: a compile context whose decoder opened `input.mkv`, while VideoOutput
         // is wired to copy non-video streams from a different `source_path`.
         let context = context_with_output(1920, 1080);
+        context.source_start_time.set(Some(5.0));
         let wired_source = PathBuf::from("alternate-tracks.mkv");
         let inputs = HashMap::from([(
             "source_path".to_string(),
@@ -1933,12 +1942,17 @@ mod tests {
             .encoder_config(&inputs, &output_path_outputs())
             .expect("wired source_path should configure stream copy");
         assert_eq!(config.source_path, wired_source);
+        assert_eq!(
+            config.source_start_time, None,
+            "decoder start time must not be applied to a different mux source"
+        );
 
         // When `source_path` is omitted from VideoOutput inputs, fall back to the decoder path.
         let fallback = context
             .encoder_config(&HashMap::new(), &output_path_outputs())
             .expect("missing input source_path should fall back to decoder path");
         assert_eq!(fallback.source_path, PathBuf::from("input.mkv"));
+        assert_eq!(fallback.source_start_time, Some(5.0));
 
         // Non-Path `source_path` inputs are rejected explicitly.
         let bad_inputs = HashMap::from([(
