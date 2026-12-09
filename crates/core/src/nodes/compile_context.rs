@@ -26,7 +26,7 @@ use crate::nodes::frame_interpolation::{
 use crate::nodes::rescale::rescaled_dimensions;
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::nodes::super_res::{SuperResNode, SuperResOutputMode, SuperResPostprocess};
-use crate::nodes::video_input::{extract_metadata, run_ffprobe, VideoDecoder};
+use crate::nodes::video_input::{extract_metadata, fps_to_rational, run_ffprobe, VideoDecoder};
 use crate::nodes::video_output::{
     compatible_pixel_format, default_pixel_format_for_codec, optional_positive_dimension,
     EncoderConfig, OutputScale, VideoEncoder,
@@ -1308,42 +1308,6 @@ fn should_use_fi_micro_stages(model_format: ModelFormat, _tensor_passthrough: bo
 
 const fn should_use_parallel_fi(num_workers: usize, _model_format: ModelFormat) -> bool {
     num_workers > 1
-}
-
-fn fps_to_rational(fps: f64) -> (u32, u32) {
-    if !fps.is_finite() || fps <= 0.0 {
-        return (24000, 1001);
-    }
-
-    let mut best_num = fps.round() as u32;
-    let mut best_den = 1_u32;
-    let mut best_error = (fps - f64::from(best_num)).abs();
-
-    for den in 2_u32..=1001 {
-        let num = (fps * f64::from(den)).round() as u32;
-        let error = (fps - f64::from(num) / f64::from(den)).abs();
-        if error < best_error {
-            best_num = num;
-            best_den = den;
-            best_error = error;
-        }
-    }
-
-    if best_num == 0 {
-        return (24000, 1001);
-    }
-
-    let divisor = gcd(best_num, best_den).max(1);
-    (best_num / divisor, best_den / divisor)
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let next = a % b;
-        a = b;
-        b = next;
-    }
-    a
 }
 
 /// FFprobe arguments that read the frame count of the decoded video stream,

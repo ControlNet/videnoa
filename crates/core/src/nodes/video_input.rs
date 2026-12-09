@@ -98,6 +98,73 @@ pub(crate) fn parse_frame_rate(s: &str) -> Option<f64> {
     s.parse().ok()
 }
 
+/// Above this threshold `r_frame_rate` is typically a container timebase
+/// (e.g. MP4 `90000/1` or WebM/FLV `1000/1`) rather than the video cadence
+/// when `avg_frame_rate` is a normal video rate.
+const TIMEBASE_R_FRAME_RATE_THRESHOLD: f64 = 210.0;
+const TIMEBASE_AVG_FRAME_RATE_LIMIT: f64 = 70.0;
+
+fn select_frame_rate(r_frame_rate: Option<&str>, avg_frame_rate: Option<&str>) -> Option<f64> {
+    let parse_usable = |rate: Option<&str>| {
+        rate.and_then(parse_frame_rate)
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+    };
+    let r_fps = parse_usable(r_frame_rate);
+    let avg_fps = parse_usable(avg_frame_rate);
+
+    match (r_fps, avg_fps) {
+        (Some(r), Some(avg))
+            if r > TIMEBASE_R_FRAME_RATE_THRESHOLD && avg < TIMEBASE_AVG_FRAME_RATE_LIMIT =>
+        {
+            Some(avg)
+        }
+        (Some(r), _) => Some(r),
+        (None, Some(avg)) => Some(avg),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn fps_to_rational(fps: f64) -> (u32, u32) {
+    if !fps.is_finite() || fps <= 0.0 {
+        return (24000, 1001);
+    }
+
+    let mut best_num = fps.round() as u32;
+    let mut best_den = 1_u32;
+    let mut best_error = (fps - f64::from(best_num)).abs();
+
+    for den in 2_u32..=1001 {
+        let num = (fps * f64::from(den)).round() as u32;
+        let error = (fps - f64::from(num) / f64::from(den)).abs();
+        if error < best_error {
+            best_num = num;
+            best_den = den;
+            best_error = error;
+        }
+    }
+
+    if best_num == 0 {
+        return (24000, 1001);
+    }
+
+    let divisor = gcd(best_num, best_den).max(1);
+    (best_num / divisor, best_den / divisor)
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a
+}
+
+fn format_fps_rational(fps: f64) -> String {
+    let (num, den) = fps_to_rational(fps);
+    format!("{num}/{den}")
+}
+
 fn detect_bit_depth(pix_fmt: &str, bits_per_raw_sample: Option<&str>) -> u8 {
     if let Some(bps) = bits_per_raw_sample {
         if let Ok(d) = bps.parse::<u8>() {
@@ -276,25 +343,18 @@ pub fn extract_metadata(
         (width, height)
     };
 
-    // A stream can report r_frame_rate "0/0" next to a valid avg_frame_rate.
-    let is_usable_rate =
-        |rate: &&str| parse_frame_rate(rate).is_some_and(|fps| fps.is_finite() && fps > 0.0);
+    // A stream can report r_frame_rate "0/0" next to a valid avg_frame_rate,
+    // or a container timebase (e.g. 90000/1 in VFR MP4, 1000/1 in WebM/FLV).
     let r_frame_rate = video_stream.r_frame_rate.as_deref();
-    let fps_str = r_frame_rate
-        .filter(is_usable_rate)
-        .or_else(|| {
-            video_stream
-                .avg_frame_rate
-                .as_deref()
-                .filter(is_usable_rate)
-        })
-        .or(r_frame_rate)
-        .unwrap_or("0/0");
-    let fps = parse_frame_rate(fps_str).unwrap_or(0.0);
-    if fps <= 0.0 {
-        warn!("could not determine frame rate (got {fps_str}), defaulting to 23.976");
-    }
-    let fps = if fps <= 0.0 { 23.976 } else { fps };
+    let avg_frame_rate = video_stream.avg_frame_rate.as_deref();
+    let fps = match select_frame_rate(r_frame_rate, avg_frame_rate) {
+        Some(fps) => fps,
+        None => {
+            let raw = r_frame_rate.or(avg_frame_rate).unwrap_or("0/0");
+            warn!("could not determine frame rate (got {raw}), defaulting to 23.976");
+            23.976
+        }
+    };
 
     let pix_fmt = video_stream
         .pix_fmt
@@ -523,6 +583,7 @@ fn build_decoder_args(
     stream_index: usize,
     hwaccel: Option<&str>,
     color_matrix: &str,
+    fps: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["-nostdin".to_string()];
 
@@ -547,6 +608,8 @@ fn build_decoder_args(
         pix_fmt.to_string(),
         "-vsync".to_string(),
         "cfr".to_string(),
+        "-r".to_string(),
+        fps.to_string(),
         "-v".to_string(),
         "error".to_string(),
         "pipe:1".to_string(),
@@ -578,7 +641,8 @@ fn decode_first_frame_with(
     };
     let frame_size = info.width as usize * info.height as usize * bytes_per_pixel;
     let color_matrix = source_color_matrix(info.color_space.as_deref());
-    let mut args = build_decoder_args(path, pix_fmt, info.stream_index, None, color_matrix);
+    let fps = format_fps_rational(info.fps);
+    let mut args = build_decoder_args(path, pix_fmt, info.stream_index, None, color_matrix, &fps);
     // Stop after one frame; the output target stays last.
     let output_index = args.len() - 1;
     args.splice(
@@ -630,8 +694,15 @@ impl VideoDecoder {
                  look less saturated or shifted"
             );
         }
-        let decode_args =
-            build_decoder_args(path, pix_fmt, info.stream_index, hwaccel, color_matrix);
+        let fps = format_fps_rational(info.fps);
+        let decode_args = build_decoder_args(
+            path,
+            pix_fmt,
+            info.stream_index,
+            hwaccel,
+            color_matrix,
+            &fps,
+        );
 
         if hwaccel == Some("cuda") {
             debug!("NVDEC hardware decode enabled (hwaccel=cuda)");
@@ -918,10 +989,52 @@ pub(crate) mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        let mut expected = build_decoder_args(Path::new("frame.png"), "rgb24", 0, None, "bt709");
+        let mut expected =
+            build_decoder_args(Path::new("frame.png"), "rgb24", 0, None, "bt709", "1/1");
         expected.insert(expected.len() - 1, "-frames:v".to_string());
         expected.insert(expected.len() - 1, "1".to_string());
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn decoder_passes_chosen_frame_rate_as_output_option_with_cfr() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let script = format!(
+            "printf '%s\\n' \"$@\" > '{}'; printf abc",
+            args_file.display()
+        );
+        let mut info = one_pixel_info();
+        info.fps = 24_000.0 / 1_001.0;
+
+        decode_first_frame_with(
+            sh_command(&script),
+            Path::new("clip.mp4"),
+            &info,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        let args: Vec<String> = std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let i_idx = args.iter().position(|a| a == "-i").unwrap();
+        let r_idx = args
+            .iter()
+            .position(|a| a == "-r")
+            .unwrap_or_else(|| panic!("expected -r in decoder args: {args:?}"));
+        assert!(
+            r_idx > i_idx,
+            "-r must be an output option after -i: {args:?}"
+        );
+        assert_eq!(args[r_idx + 1], "24000/1001");
+        assert!(
+            args.windows(2).any(|w| w[0] == "-vsync" && w[1] == "cfr"),
+            "expected -vsync cfr in decoder args: {args:?}"
+        );
     }
 
     #[test]
@@ -1131,6 +1244,49 @@ pub(crate) mod tests {
         );
         let (video_info, _) = extract_metadata(&probe, &test_mkv_path()).unwrap();
         assert_eq!(video_info.fps, 25.0);
+    }
+
+    #[test]
+    fn test_timebase_r_frame_rate_prefers_avg_frame_rate() {
+        // VFR MP4 reports a 90 kHz timebase as r_frame_rate.
+        let mp4_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "90000/1", "avg_frame_rate": "24000/1001""#,
+        );
+        let (mp4_info, _) = extract_metadata(&mp4_probe, &test_mkv_path()).unwrap();
+        assert!(
+            (mp4_info.fps - 24_000.0 / 1_001.0).abs() < 1e-6,
+            "got {}",
+            mp4_info.fps
+        );
+
+        // VFR WebM/FLV reports a 1 kHz timebase as r_frame_rate.
+        let webm_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "1000/1", "avg_frame_rate": "30000/1001""#,
+        );
+        let (webm_info, _) = extract_metadata(&webm_probe, &test_mkv_path()).unwrap();
+        assert!(
+            (webm_info.fps - 30_000.0 / 1_001.0).abs() < 1e-6,
+            "got {}",
+            webm_info.fps
+        );
+
+        // Genuine high-frame-rate video (average >= 70) keeps r_frame_rate.
+        let hfr_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "240/1", "avg_frame_rate": "240/1""#,
+        );
+        let (hfr_info, _) = extract_metadata(&hfr_probe, &test_mkv_path()).unwrap();
+        assert_eq!(hfr_info.fps, 240.0);
+
+        // Moderate r_frame_rate (<= 210) keeps r_frame_rate.
+        let moderate_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "120/1", "avg_frame_rate": "60/1""#,
+        );
+        let (moderate_info, _) = extract_metadata(&moderate_probe, &test_mkv_path()).unwrap();
+        assert_eq!(moderate_info.fps, 120.0);
     }
 
     #[test]
@@ -1559,13 +1715,16 @@ pub(crate) mod tests {
     #[test]
     fn test_decoder_args_no_hwaccel() {
         let path = test_mkv_path();
-        let args = build_decoder_args(path.as_path(), "rgb24", 4, None, "bt709");
+        let args = build_decoder_args(path.as_path(), "rgb24", 4, None, "bt709", "24000/1001");
 
         assert!(!args.contains(&"-hwaccel".to_string()));
         let i_idx = args.iter().position(|a| a == "-i").unwrap();
         let map_idx = args.iter().position(|a| a == "-map").unwrap();
+        let r_idx = args.iter().position(|a| a == "-r").unwrap();
         assert_eq!(args[i_idx + 1], path.to_string_lossy());
         assert_eq!(args[map_idx + 1], "0:4");
+        assert!(r_idx > i_idx, "-r must come after -i");
+        assert_eq!(args[r_idx + 1], "24000/1001");
         assert!(args.contains(&"rawvideo".to_string()));
         assert!(args.contains(&"rgb24".to_string()));
         assert!(args.contains(&"pipe:1".to_string()));
@@ -1574,7 +1733,14 @@ pub(crate) mod tests {
     #[test]
     fn test_decoder_args_cuda_hwaccel() {
         let path = test_mkv_path();
-        let args = build_decoder_args(path.as_path(), "rgb48le", 2, Some("cuda"), "bt709");
+        let args = build_decoder_args(
+            path.as_path(),
+            "rgb48le",
+            2,
+            Some("cuda"),
+            "bt709",
+            "24000/1001",
+        );
 
         let hwaccel_idx = args.iter().position(|a| a == "-hwaccel").unwrap();
         let i_idx = args.iter().position(|a| a == "-i").unwrap();
@@ -1590,7 +1756,14 @@ pub(crate) mod tests {
     #[test]
     fn test_decoder_args_none_string_hwaccel() {
         let path = test_mkv_path();
-        let args = build_decoder_args(path.as_path(), "rgb24", 0, Some("none"), "bt709");
+        let args = build_decoder_args(
+            path.as_path(),
+            "rgb24",
+            0,
+            Some("none"),
+            "bt709",
+            "24000/1001",
+        );
 
         assert!(!args.contains(&"-hwaccel".to_string()));
     }
@@ -1598,7 +1771,14 @@ pub(crate) mod tests {
     #[test]
     fn test_decoder_args_unknown_hwaccel_ignored() {
         let path = test_mkv_path();
-        let args = build_decoder_args(path.as_path(), "rgb24", 7, Some("vulkan"), "bt709");
+        let args = build_decoder_args(
+            path.as_path(),
+            "rgb24",
+            7,
+            Some("vulkan"),
+            "bt709",
+            "24000/1001",
+        );
 
         assert!(!args.contains(&"-hwaccel".to_string()));
         let map_idx = args.iter().position(|a| a == "-map").unwrap();
@@ -1608,7 +1788,7 @@ pub(crate) mod tests {
     #[test]
     fn decoder_args_convert_to_rgb_with_the_given_matrix() {
         let path = test_mkv_path();
-        let args = build_decoder_args(path.as_path(), "rgb24", 0, None, "bt601");
+        let args = build_decoder_args(path.as_path(), "rgb24", 0, None, "bt601", "24000/1001");
 
         let i_idx = args.iter().position(|a| a == "-i").unwrap();
         let vf_idx = args.iter().position(|a| a == "-vf").unwrap();
@@ -1984,8 +2164,14 @@ pub(crate) mod tests {
             }
         ));
         let upright = rgb8_samples(frame);
-        let mut stored_args =
-            build_decoder_args(&rotated, "rgb24", info.stream_index, None, "bt709");
+        let mut stored_args = build_decoder_args(
+            &rotated,
+            "rgb24",
+            info.stream_index,
+            None,
+            "bt709",
+            &format_fps_rational(info.fps),
+        );
         stored_args.insert(1, "-noautorotate".to_string());
         let stored = crate::runtime::command_for("ffmpeg")
             .args(&stored_args)
