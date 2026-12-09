@@ -1,11 +1,14 @@
 import { z } from "zod"
 
 const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
+const positiveIntegerSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
 const positiveU16Schema = z.number().int().min(1).max(65_535)
+const positiveU32Schema = z.number().int().min(1).max(4_294_967_295)
 // One hundred years, the Controller's MAX_SESSION_SECONDS.
 export const MAX_SESSION_SECONDS = 3_153_600_000
 const sessionDurationSchema = z.number().int().min(1).max(MAX_SESSION_SECONDS)
-const durationSchema = z.number().int().min(1).max(604_800)
+// Update requests are capped by operations/settings/validate.rs (seven days, 100 attempts).
+const updateDurationSchema = z.number().int().min(1).max(604_800)
 
 // Settings groups are read loosely from responses (a newer Controller may add
 // a field) and sent strictly: settingsUpdateRequestSchema uses `.strict()`.
@@ -34,20 +37,39 @@ export const schedulerStatusSchema = z.object({
   max_concurrent_downloads: positiveU16Schema,
 })
 
+// Response schemas follow startup validation (config/validate.rs) so a valid
+// controller.toml never makes the Settings page unloadable.
 export const timeoutSettingsSchema = z.object({
-  health_seconds: durationSchema,
-  poll_seconds: durationSchema,
-  transfer_seconds: durationSchema,
+  health_seconds: positiveIntegerSchema,
+  poll_seconds: positiveIntegerSchema,
+  transfer_seconds: positiveIntegerSchema,
 })
 
+const timeoutSettingsUpdateSchema = z
+  .object({
+    health_seconds: updateDurationSchema,
+    poll_seconds: updateDurationSchema,
+    transfer_seconds: updateDurationSchema,
+  })
+  .strict()
+
 const retrySettingsObject = z.object({
-  initial_seconds: durationSchema,
-  maximum_seconds: durationSchema,
-  max_attempts: z.number().int().min(1).max(100),
+  initial_seconds: positiveIntegerSchema,
+  maximum_seconds: positiveIntegerSchema,
+  max_attempts: positiveU32Schema,
 })
-const retryInOrder = (retry: z.infer<typeof retrySettingsObject>) => retry.initial_seconds <= retry.maximum_seconds
+const retrySettingsUpdateObject = z
+  .object({
+    initial_seconds: updateDurationSchema,
+    maximum_seconds: updateDurationSchema,
+    max_attempts: z.number().int().min(1).max(100),
+  })
+  .strict()
+const retryInOrder = (retry: { readonly initial_seconds: number; readonly maximum_seconds: number }) =>
+  retry.initial_seconds <= retry.maximum_seconds
 const retryOrderIssue = { message: "Initial delay must not exceed maximum delay.", path: ["initial_seconds"] }
 export const retrySettingsSchema = retrySettingsObject.refine(retryInOrder, retryOrderIssue)
+const retrySettingsUpdateSchema = retrySettingsUpdateObject.refine(retryInOrder, retryOrderIssue)
 
 // Mirrors the Controller check: each relay is an absolute http or https URL.
 const relayUrlSchema = z.string().refine((value) => {
@@ -65,8 +87,8 @@ export const settingsUpdateRequestSchema = z
     server: serverSettingsSchema.strict(),
     auth: authSettingsSchema,
     scheduler: schedulerStatusSchema.strict(),
-    timeouts: timeoutSettingsSchema.strict(),
-    retry: retrySettingsObject.strict().refine(retryInOrder, retryOrderIssue),
+    timeouts: timeoutSettingsUpdateSchema,
+    retry: retrySettingsUpdateSchema,
     iroh: z.object({ relay_urls: z.array(relayUrlSchema), use_public_relays: z.boolean() }).strict().optional(),
   })
   .strict()

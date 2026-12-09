@@ -226,6 +226,28 @@ describe("Settings page", () => {
     expect(healthTimeout).toHaveAttribute("aria-describedby", "settings-health_seconds-error")
     expect(screen.getByText("Enter a valid health timeout.")).toHaveAttribute("role", "alert")
   })
+
+  it("loads settings whose transfer timeout and retry attempts exceed update caps", async () => {
+    // Given: startup-valid settings from controller.toml above the API update caps.
+    const startupSettings = {
+      ...testOnlySettings,
+      timeouts: { ...testOnlySettings.timeouts, transfer_seconds: 1_000_000 },
+      retry: { ...testOnlySettings.retry, max_attempts: 500 },
+    }
+    const apiClient = createApiClient({
+      fetcher: async (input) => new URL(input instanceof Request ? input.url : input).pathname === "/api/readiness"
+        ? Response.json({ status: "ready", checks: [] })
+        : Response.json(startupSettings),
+      onUnauthorized: () => undefined,
+    })
+
+    // When: the Settings page loads.
+    render(<SettingsPage apiClient={apiClient} />)
+
+    // Then: the page renders the startup-valid values instead of failing to load.
+    expect(await screen.findByLabelText("Transfer timeout seconds")).toHaveValue(1_000_000)
+    expect(screen.getByLabelText("Maximum retry attempts")).toHaveValue(500)
+  })
 })
 
 // Synthetic settings and HTTP responses exercise the real page and event store.

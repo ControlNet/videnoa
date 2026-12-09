@@ -48,6 +48,39 @@ describe("settings API schemas", () => {
     expect(parsed.success).toBe(true)
   })
 
+  it("accepts startup-valid timeout and retry values above the update caps in responses", () => {
+    // Given: settings loaded from controller.toml within startup validation bounds.
+    const startupValid = {
+      ...testOnlySettings,
+      timeouts: {
+        health_seconds: 604_801,
+        poll_seconds: 1_000_000,
+        transfer_seconds: 2_592_000,
+      },
+      retry: {
+        initial_seconds: 604_801,
+        maximum_seconds: 2_592_000,
+        max_attempts: 4_294_967_295,
+      },
+    }
+
+    // When: the GET /api/settings response crosses the frontend boundary.
+    const parsed = settingsResponseSchema.safeParse(startupValid)
+
+    // Then: the Settings page can load instead of failing schema validation.
+    expect(parsed.success).toBe(true)
+  })
+
+  it.each([
+    ["zero transfer timeout", { timeouts: { ...testOnlySettings.timeouts, transfer_seconds: 0 } }],
+    ["zero max attempts", { retry: { ...testOnlySettings.retry, max_attempts: 0 } }],
+    ["max attempts above u32 maximum", { retry: { ...testOnlySettings.retry, max_attempts: 4_294_967_296 } }],
+    ["inverted retry delays", { retry: { ...testOnlySettings.retry, initial_seconds: 60, maximum_seconds: 30 } }],
+  ])("rejects startup-invalid response %s", (_label, patch) => {
+    const parsed = settingsResponseSchema.safeParse({ ...testOnlySettings, ...patch })
+    expect(parsed.success).toBe(false)
+  })
+
   it("rejects removed root and password-hash response fields", () => {
     // Given: the prior response shape with fixed media roots and a credential file path.
     const legacy = {
