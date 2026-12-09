@@ -90,14 +90,15 @@ enum StageError {
 impl StageError {
     const fn retryable(&self) -> bool {
         match self {
-            // A lifecycle CAS miss only means another writer, such as an
-            // operator's cancel, moved the task on; the next pass reloads and
-            // converges.
+            // A lifecycle CAS miss or mismatched task/attempt snapshot only
+            // means another writer, such as an operator's cancel or abandon,
+            // moved the task on; the next pass reloads and converges.
             Self::Recovery(
                 crate::recovery::RecoveryError::Conflict
                 | crate::recovery::RecoveryError::LocalCleanup(_)
                 | crate::recovery::RecoveryError::Lifecycle(
-                    crate::lifecycle::LifecycleError::Conflict,
+                    crate::lifecycle::LifecycleError::Conflict
+                    | crate::lifecycle::LifecycleError::AttemptMismatch,
                 ),
             )
             | Self::Transfer(
@@ -106,7 +107,8 @@ impl StageError {
                 | crate::scheduler::TransferError::RetryNotDue
                 | crate::scheduler::TransferError::WorkerRejected(_)
                 | crate::scheduler::TransferError::Lifecycle(
-                    crate::lifecycle::LifecycleError::Conflict,
+                    crate::lifecycle::LifecycleError::Conflict
+                    | crate::lifecycle::LifecycleError::AttemptMismatch,
                 ),
             ) => true,
             Self::Recovery(crate::recovery::RecoveryError::Remote(error))
@@ -188,6 +190,48 @@ async fn advance_task_inner(
             RecoveryCommandKind::AwaitReservation | RecoveryCommandKind::Terminal => {
                 return Ok(false);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lifecycle::LifecycleError;
+    use crate::recovery::RecoveryError;
+    use crate::scheduler::TransferError;
+
+    use super::StageError;
+
+    #[test]
+    fn attempt_mismatch_is_retryable_for_both_recovery_and_transfer_stages() {
+        for error in [
+            StageError::Recovery(RecoveryError::Lifecycle(LifecycleError::Conflict)),
+            StageError::Recovery(RecoveryError::Lifecycle(LifecycleError::AttemptMismatch)),
+            StageError::Transfer(TransferError::Lifecycle(LifecycleError::Conflict)),
+            StageError::Transfer(TransferError::Lifecycle(LifecycleError::AttemptMismatch)),
+        ] {
+            assert!(error.retryable(), "expected retryable: {error}");
+        }
+
+        for error in [
+            StageError::Recovery(RecoveryError::Lifecycle(LifecycleError::IllegalCommand)),
+            StageError::Recovery(RecoveryError::Lifecycle(LifecycleError::AttemptRequired)),
+            StageError::Recovery(RecoveryError::Lifecycle(
+                LifecycleError::RemoteStateAmbiguous,
+            )),
+            StageError::Recovery(RecoveryError::Lifecycle(
+                LifecycleError::PublicationAmbiguous,
+            )),
+            StageError::Transfer(TransferError::Lifecycle(LifecycleError::IllegalCommand)),
+            StageError::Transfer(TransferError::Lifecycle(LifecycleError::AttemptRequired)),
+            StageError::Transfer(TransferError::Lifecycle(
+                LifecycleError::RemoteEvidenceMismatch,
+            )),
+            StageError::Transfer(TransferError::Lifecycle(
+                LifecycleError::WorkspaceEvidenceMismatch,
+            )),
+        ] {
+            assert!(!error.retryable(), "expected fatal: {error}");
         }
     }
 }

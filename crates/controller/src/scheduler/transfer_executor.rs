@@ -166,6 +166,11 @@ impl TransferExecutor {
             .current_attempt(task_id)
             .await?
             .ok_or(TransferError::MissingEvidence)?;
+        if attempt.attempt.task_id != task.id || attempt.attempt.status != task.status {
+            return Err(TransferError::Lifecycle(
+                crate::lifecycle::LifecycleError::AttemptMismatch,
+            ));
+        }
         Ok((task, attempt))
     }
 

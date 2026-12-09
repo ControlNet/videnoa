@@ -232,6 +232,45 @@ async fn rate_limited_download_waits_for_the_worker() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn mismatched_task_and_attempt_snapshots_return_attempt_mismatch_without_remote_io(
+) -> TestResult {
+    // Given: a reserved task whose attempt snapshot moved to a different status.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.reserved_task(vec![41_u8; 4_096]).await?;
+    sqlx::query("UPDATE task_attempts SET status = 'cancelled' WHERE task_id = ?")
+        .bind(prepared.task_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+
+    // When: reconciliation and transfer observe the disagreeing snapshots.
+    let reconcile_error = reconciler(&fixture)?
+        .reconcile_task_id(prepared.task_id, fixture.now)
+        .await
+        .expect_err("disagreeing snapshots must not reconcile");
+    let upload_error = fixture
+        .executor()?
+        .upload(prepared.task_id, fixture.now, JitterSample::default())
+        .await
+        .expect_err("disagreeing snapshots must not upload");
+
+    // Then: both report AttemptMismatch without touching the worker.
+    assert!(matches!(
+        reconcile_error,
+        videnoa_controller::recovery::RecoveryError::Lifecycle(
+            videnoa_controller::lifecycle::LifecycleError::AttemptMismatch
+        )
+    ));
+    assert!(matches!(
+        upload_error,
+        TransferError::Lifecycle(videnoa_controller::lifecycle::LifecycleError::AttemptMismatch)
+    ));
+    assert_eq!(server.counters().await.get(Route::Health), 0);
+    assert_eq!(server.counters().await.get(Route::Upload), 0);
+    Ok(())
+}
+
 fn reconciler(fixture: &Fixture) -> TestResult<Reconciler> {
     Ok(Reconciler::new(
         fixture.store.clone(),

@@ -160,6 +160,11 @@ impl Reconciler {
                 )
                 .await;
         };
+        if attempt.attempt.task_id != task.id || attempt.attempt.status != task.status {
+            return Err(RecoveryError::Lifecycle(
+                crate::lifecycle::LifecycleError::AttemptMismatch,
+            ));
+        }
         if task.cancel_requested_at.is_none() {
             if let Some(command) = local_first_command(Lifecycle::recovery(task.status)) {
                 report.push(task.id, command);
