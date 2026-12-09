@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ModelType {
@@ -134,9 +134,16 @@ impl ModelRegistry {
         let read_dir = fs::read_dir(dir)
             .with_context(|| format!("Failed to read models directory: {}", dir.display()))?;
 
+        let mut paths: Vec<PathBuf> = Vec::new();
         for entry in read_dir {
-            let entry = entry?;
-            let path = entry.path();
+            paths.push(entry?.path());
+        }
+        paths.sort();
+
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
 
             let is_onnx = path
                 .extension()
@@ -162,19 +169,24 @@ impl ModelRegistry {
                 .unwrap_or(&filename)
                 .to_string();
 
-            info!(filename = %filename, "Discovered unknown ONNX model");
+            debug!(filename = %filename, "Discovered unknown ONNX model");
 
             let lower = filename.to_lowercase();
             let is_fp16 = lower.contains("fp16");
-            let input_format = if lower.contains("rife") {
-                "concatenated".to_string()
+            let is_rife = lower.contains("rife");
+            let (model_type, pad_align, input_format) = if is_rife {
+                (
+                    ModelType::FrameInterpolation,
+                    32,
+                    "concatenated".to_string(),
+                )
             } else {
-                "standard".to_string()
+                (ModelType::SuperResolution, 4, "standard".to_string())
             };
 
             self.entries.push(ModelEntry {
                 name,
-                model_type: ModelType::SuperResolution,
+                model_type,
                 filename,
                 url: None,
                 sha256: None,
@@ -182,7 +194,7 @@ impl ModelRegistry {
                 input_names: Vec::new(),
                 output_names: Vec::new(),
                 normalization_range: (0.0, 1.0),
-                pad_align: 4,
+                pad_align,
                 description: "Discovered model (metadata unknown)".into(),
                 is_fp16,
                 input_format,
@@ -649,6 +661,8 @@ mod tests {
         let mut reg = ModelRegistry::new(dir.clone());
         reg.discover().unwrap();
         let model = reg.get("AnimeJaNai_fp16_x2").unwrap();
+        assert_eq!(model.model_type, ModelType::SuperResolution);
+        assert_eq!(model.pad_align, 4);
         assert!(model.is_fp16);
         assert_eq!(model.input_format, "standard");
         cleanup(&dir);
@@ -659,11 +673,24 @@ mod tests {
         let dir = tempdir();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("rife_v4.26_fp16.onnx"), b"data").unwrap();
+        fs::write(dir.join("RIFE_v4.25.onnx"), b"data").unwrap();
         let mut reg = ModelRegistry::new(dir.clone());
         reg.discover().unwrap();
+
         let model = reg.get("rife_v4.26_fp16").unwrap();
+        assert_eq!(model.model_type, ModelType::FrameInterpolation);
+        assert_eq!(model.pad_align, 32);
         assert!(model.is_fp16);
         assert_eq!(model.input_format, "concatenated");
+
+        let upper = reg.get("RIFE_v4.25").unwrap();
+        assert_eq!(upper.model_type, ModelType::FrameInterpolation);
+        assert_eq!(upper.pad_align, 32);
+        assert!(!upper.is_fp16);
+        assert_eq!(upper.input_format, "concatenated");
+
+        assert_eq!(reg.list_by_type(ModelType::FrameInterpolation).len(), 2);
+        assert!(reg.list_by_type(ModelType::SuperResolution).is_empty());
         cleanup(&dir);
     }
 
