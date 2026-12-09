@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +8,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Method;
 use url::Url;
 
-use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::node::{
+    block_on_http, check_cancelled_rx, select_or_cancel, sleep_or_cancel, ExecutionContext, Node,
+    PortDefinition,
+};
 use crate::types::{PortData, PortType};
 
 pub struct HttpRequestNode;
@@ -207,13 +209,6 @@ impl Node for HttpRequestNode {
             reqwest::redirect::Policy::default().redirect(attempt)
         });
 
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .redirect(redirect_policy)
-            .build()
-            .context("failed to build HTTP client for HttpRequest")?;
-
         let max_attempts = (max_retries as usize).saturating_add(1);
         // The body is user data that may hold secrets, so errors only say how
         // long it was.
@@ -225,52 +220,66 @@ impl Node for HttpRequestNode {
             body.len()
         ));
 
-        for attempt in 1..=max_attempts {
-            ctx.check_cancelled()?;
-            match execute_once(
-                &client,
-                &redirect_tracker,
-                method.clone(),
-                &url,
-                headers.clone(),
-                body.clone(),
-                max_response_bytes,
-                &request_context,
-                ctx,
-            ) {
-                Ok(outputs) => return Ok(outputs),
-                Err(attempt_error) => {
-                    if attempt_error.retryable && attempt < max_attempts {
-                        let delay_ms = (retry_backoff_ms as u64).saturating_mul(attempt as u64);
-                        sleep_unless_cancelled(Duration::from_millis(delay_ms), ctx)?;
-                        continue;
-                    }
+        ctx.check_cancelled()?;
+        let mut cancel_rx = ctx.cancellation.clone();
+        block_on_http(async move {
+            let client = reqwest::Client::builder()
+                .connect_timeout(connect_timeout)
+                .timeout(request_timeout)
+                .redirect(redirect_policy)
+                .build()
+                .context("failed to build HTTP client for HttpRequest")?;
 
-                    if attempt_error.retryable {
-                        return Err(anyhow!(
-                            "HttpRequest failed after {} attempts ({}): {}",
-                            max_attempts,
-                            request_context,
-                            attempt_error.error
-                        ));
-                    }
+            for attempt in 1..=max_attempts {
+                check_cancelled_rx(&cancel_rx)?;
+                match execute_once(
+                    &client,
+                    &redirect_tracker,
+                    method.clone(),
+                    &url,
+                    headers.clone(),
+                    body.clone(),
+                    max_response_bytes,
+                    &request_context,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    Ok(outputs) => return Ok(outputs),
+                    Err(attempt_error) => {
+                        if attempt_error.retryable && attempt < max_attempts {
+                            let delay_ms = (retry_backoff_ms as u64).saturating_mul(attempt as u64);
+                            sleep_or_cancel(&mut cancel_rx, Duration::from_millis(delay_ms))
+                                .await?;
+                            continue;
+                        }
 
-                    return Err(attempt_error.error);
+                        if attempt_error.retryable {
+                            return Err(anyhow!(
+                                "HttpRequest failed after {} attempts ({}): {}",
+                                max_attempts,
+                                request_context,
+                                attempt_error.error
+                            ));
+                        }
+
+                        return Err(attempt_error.error);
+                    }
                 }
             }
-        }
 
-        Err(anyhow!(
-            "HttpRequest failed after {} attempts ({})",
-            max_attempts,
-            request_context
-        ))
+            Err(anyhow!(
+                "HttpRequest failed after {} attempts ({})",
+                max_attempts,
+                request_context
+            ))
+        })
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_once(
-    client: &reqwest::blocking::Client,
+async fn execute_once(
+    client: &reqwest::Client,
     redirect_tracker: &RedirectTracker,
     method: Method,
     url: &Url,
@@ -278,8 +287,9 @@ fn execute_once(
     body: String,
     max_response_bytes: usize,
     request_context: &str,
-    ctx: &ExecutionContext,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<HashMap<String, PortData>, RequestAttemptError> {
+    check_cancelled_rx(cancel_rx).map_err(RequestAttemptError::fatal)?;
     let resend_safe = is_idempotent(&method);
     let attempt_redirected = redirect_tracker.begin_attempt();
     let mut request = client.request(method, url.as_str());
@@ -291,20 +301,23 @@ fn execute_once(
         request = request.body(body);
     }
 
-    let mut response = request.send().map_err(|err| {
-        let redirected = attempt_redirected.load(Ordering::SeqCst);
-        let retryable = is_retryable_reqwest_error(&err, resend_safe, redirected);
-        let wrapped = anyhow!(
-            "HttpRequest transport error for {}: {}",
-            request_context,
-            sanitized_context(err.without_url().to_string())
-        );
-        if retryable {
-            RequestAttemptError::retryable(wrapped)
-        } else {
-            RequestAttemptError::fatal(wrapped)
-        }
-    })?;
+    let mut response = select_or_cancel(cancel_rx, request.send())
+        .await
+        .map_err(RequestAttemptError::fatal)?
+        .map_err(|err| {
+            let redirected = attempt_redirected.load(Ordering::SeqCst);
+            let retryable = is_retryable_reqwest_error(&err, resend_safe, redirected);
+            let wrapped = anyhow!(
+                "HttpRequest transport error for {}: {}",
+                request_context,
+                sanitized_context(err.without_url().to_string())
+            );
+            if retryable {
+                RequestAttemptError::retryable(wrapped)
+            } else {
+                RequestAttemptError::fatal(wrapped)
+            }
+        })?;
 
     let status = response.status();
     let content_type = response
@@ -315,7 +328,8 @@ fn execute_once(
         .to_string();
     let response_url = response.url().to_string();
 
-    let response_body = read_response_body_limited(&mut response, max_response_bytes, ctx)
+    let response_body = read_response_body_limited(&mut response, max_response_bytes, cancel_rx)
+        .await
         .map_err(|err| {
             if crate::node::is_cancellation(&err) {
                 return RequestAttemptError::fatal(err);
@@ -416,28 +430,28 @@ fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-fn read_response_body_limited(
-    response: &mut reqwest::blocking::Response,
+async fn read_response_body_limited(
+    response: &mut reqwest::Response,
     max_response_bytes: usize,
-    ctx: &ExecutionContext,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String> {
     let mut bytes = Vec::with_capacity(max_response_bytes.min(16 * 1024));
-    let mut buffer = [0u8; 8192];
 
     loop {
-        ctx.check_cancelled()?;
-        let read_count = response
-            .read(&mut buffer)
-            .context("failed to read HTTP response body")?;
-        if read_count == 0 {
+        let chunk = select_or_cancel(cancel_rx, response.chunk())
+            .await?
+            .map_err(|err| {
+                anyhow::Error::new(err.without_url()).context("failed to read HTTP response body")
+            })?;
+        let Some(chunk) = chunk else {
             break;
-        }
+        };
 
-        if bytes.len().saturating_add(read_count) > max_response_bytes {
+        if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
             bail!("response body exceeded max_response_bytes={max_response_bytes}");
         }
 
-        bytes.extend_from_slice(&buffer[..read_count]);
+        bytes.extend_from_slice(&chunk);
     }
 
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -492,20 +506,6 @@ fn is_idempotent(method: &Method) -> bool {
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE
     )
-}
-
-/// Waits out a retry backoff, returning early with the cancellation error.
-fn sleep_unless_cancelled(delay: Duration, ctx: &ExecutionContext) -> Result<()> {
-    const SLICE: Duration = Duration::from_millis(50);
-    let end = std::time::Instant::now() + delay;
-    loop {
-        ctx.check_cancelled()?;
-        let now = std::time::Instant::now();
-        if now >= end {
-            return Ok(());
-        }
-        std::thread::sleep(SLICE.min(end - now));
-    }
 }
 
 fn redacted_url_for_display(url: &Url) -> String {
@@ -1395,5 +1395,167 @@ mod tests {
 
         let error = result.err().expect("a cancelled read must not complete");
         assert!(crate::node::is_cancellation(&error), "{error:#}");
+    }
+
+    #[test]
+    fn test_http_request_cancel_interrupts_stalled_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            // Hold the connection open without replying until the client disconnects.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/stall")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        let error = result.err().expect("cancelled stalled send must fail");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled send: {cancel_latency:?}"
+        );
+    }
+
+    #[test]
+    fn test_http_request_cancel_interrupts_stalled_body_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (first_sent_tx, first_sent_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabcd",
+            );
+            let _ = stream.flush();
+            let _ = first_sent_tx.send(());
+            // Stall mid-body without ever sending remaining bytes.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_sent_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/body")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        let error = result.err().expect("cancelled stalled body read must fail");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled body read: {cancel_latency:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_request_runs_and_cancels_inside_tokio_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/tokio-stall")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let err = tokio::task::spawn_blocking(move || {
+            HttpRequestNode::new()
+                .execute(&inputs, &ctx)
+                .err()
+                .expect("cancelled request inside spawn_blocking must fail")
+        })
+        .await
+        .unwrap();
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "{cancel_latency:?}"
+        );
     }
 }

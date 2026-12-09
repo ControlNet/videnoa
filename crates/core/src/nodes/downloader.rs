@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use tracing::debug;
 use url::Url;
 
-use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::node::{
+    block_on_http, check_cancelled_rx, select_or_cancel, sleep_or_cancel, ExecutionContext, Node,
+    PortDefinition,
+};
 use crate::types::{PortData, PortType};
 
 pub struct DownloaderNode;
@@ -104,84 +107,76 @@ fn download_to_file(
     ctx: &ExecutionContext,
 ) -> Result<PathBuf> {
     ctx.check_cancelled()?;
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
-        .build()
-        .context("failed to build HTTP client for downloader")?;
+    let mut cancel_rx = ctx.cancellation.clone();
+    block_on_http(async move {
+        let client = reqwest::Client::builder()
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(DOWNLOAD_REQUEST_TIMEOUT)
+            .build()
+            .context("failed to build HTTP client for downloader")?;
 
-    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
-        ctx.check_cancelled()?;
-        match download_once(&client, url, redacted_url, download_dir, ctx) {
-            Ok(final_path) => return Ok(final_path),
-            Err(attempt_error) => {
-                let DownloadAttemptError { retryable, error } = attempt_error;
+        for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+            check_cancelled_rx(&cancel_rx)?;
+            match download_once(&client, url, redacted_url, download_dir, &mut cancel_rx).await {
+                Ok(final_path) => return Ok(final_path),
+                Err(attempt_error) => {
+                    let DownloadAttemptError { retryable, error } = attempt_error;
 
-                if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
-                    debug!(
-                        url = %redacted_url,
-                        attempt,
-                        max_attempts = DOWNLOAD_MAX_ATTEMPTS,
-                        error = %error,
-                        "download attempt failed; retrying"
-                    );
+                    if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                        debug!(
+                            url = %redacted_url,
+                            attempt,
+                            max_attempts = DOWNLOAD_MAX_ATTEMPTS,
+                            error = %error,
+                            "download attempt failed; retrying"
+                        );
 
-                    let backoff_ms = DOWNLOAD_RETRY_BACKOFF_MS.saturating_mul(attempt as u64);
-                    sleep_unless_cancelled(Duration::from_millis(backoff_ms), ctx)?;
-                    continue;
+                        let backoff_ms = DOWNLOAD_RETRY_BACKOFF_MS.saturating_mul(attempt as u64);
+                        sleep_or_cancel(&mut cancel_rx, Duration::from_millis(backoff_ms)).await?;
+                        continue;
+                    }
+
+                    if retryable {
+                        return Err(anyhow!(
+                            "download failed after {} attempts for {}: {}",
+                            DOWNLOAD_MAX_ATTEMPTS,
+                            redacted_url,
+                            error
+                        ));
+                    }
+
+                    return Err(error);
                 }
-
-                if retryable {
-                    return Err(anyhow!(
-                        "download failed after {} attempts for {}: {}",
-                        DOWNLOAD_MAX_ATTEMPTS,
-                        redacted_url,
-                        error
-                    ));
-                }
-
-                return Err(error);
             }
         }
-    }
 
-    Err(anyhow!(
-        "download failed after {} attempts for {}",
-        DOWNLOAD_MAX_ATTEMPTS,
-        redacted_url
-    ))
+        Err(anyhow!(
+            "download failed after {} attempts for {}",
+            DOWNLOAD_MAX_ATTEMPTS,
+            redacted_url
+        ))
+    })
 }
 
-fn sleep_unless_cancelled(duration: Duration, ctx: &ExecutionContext) -> Result<()> {
-    let deadline = Instant::now() + duration;
-    loop {
-        ctx.check_cancelled()?;
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(());
-        };
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
-}
-
-fn download_once(
-    client: &reqwest::blocking::Client,
+async fn download_once(
+    client: &reqwest::Client,
     url: &Url,
     redacted_url: &str,
     download_dir: &Path,
-    ctx: &ExecutionContext,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<PathBuf, DownloadAttemptError> {
-    ctx.check_cancelled().map_err(DownloadAttemptError::fatal)?;
-    let mut response = client.get(url.as_str()).send().map_err(|err| {
-        let wrapped = anyhow!("failed to start download from {redacted_url}");
-        if is_retryable_reqwest_error(&err) {
-            DownloadAttemptError::retryable(wrapped)
-        } else {
-            DownloadAttemptError::fatal(wrapped)
-        }
-    })?;
+    check_cancelled_rx(cancel_rx).map_err(DownloadAttemptError::fatal)?;
+    let mut response = select_or_cancel(cancel_rx, client.get(url.as_str()).send())
+        .await
+        .map_err(DownloadAttemptError::fatal)?
+        .map_err(|err| {
+            let wrapped = anyhow!("failed to start download from {redacted_url}");
+            if is_retryable_reqwest_error(&err) {
+                DownloadAttemptError::retryable(wrapped)
+            } else {
+                DownloadAttemptError::fatal(wrapped)
+            }
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -202,27 +197,25 @@ fn download_once(
 
     cleanup_file_if_exists(&tmp_path);
 
+    let mut tmp_guard = TempFileCleanupGuard::new(&tmp_path);
     let mut tmp_file = fs::File::create(&tmp_path)
         .with_context(|| format!("failed to create temp file: {}", tmp_path.display()))
         .map_err(DownloadAttemptError::fatal)?;
-    let mut tmp_guard = TempFileCleanupGuard::new(&tmp_path);
 
-    let mut buffer = [0u8; 64 * 1024];
     loop {
-        ctx.check_cancelled().map_err(DownloadAttemptError::fatal)?;
-        let read_bytes = response.read(&mut buffer).map_err(|err| {
-            let wrapped = anyhow!("failed while reading HTTP body from {redacted_url}");
-            if err.kind() == std::io::ErrorKind::InvalidData {
-                DownloadAttemptError::fatal(wrapped)
-            } else {
-                DownloadAttemptError::retryable(wrapped)
-            }
-        })?;
-        if read_bytes == 0 {
+        let chunk = select_or_cancel(cancel_rx, response.chunk())
+            .await
+            .map_err(DownloadAttemptError::fatal)?
+            .map_err(|_| {
+                DownloadAttemptError::retryable(anyhow!(
+                    "failed while reading HTTP body from {redacted_url}"
+                ))
+            })?;
+        let Some(chunk) = chunk else {
             break;
-        }
+        };
         tmp_file
-            .write_all(&buffer[..read_bytes])
+            .write_all(&chunk)
             .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))
             .map_err(DownloadAttemptError::fatal)?;
     }
@@ -239,7 +232,7 @@ fn download_once(
 
     drop(tmp_file);
 
-    ctx.check_cancelled().map_err(DownloadAttemptError::fatal)?;
+    check_cancelled_rx(cancel_rx).map_err(DownloadAttemptError::fatal)?;
 
     fs::rename(&tmp_path, &final_path)
         .with_context(|| {
@@ -618,7 +611,7 @@ mod tests {
         Arc,
     };
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn unique_id() -> u128 {
         SystemTime::now()
@@ -1450,6 +1443,180 @@ mod tests {
             scratch_files(&ctx),
             Vec::<PathBuf>::new(),
             "cancelled download must not leave .part or final files"
+        );
+    }
+
+    #[test]
+    fn test_execute_cancel_interrupts_stalled_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            // Stall indefinitely without sending response headers; exit once the
+            // client closes the socket (or after the safety timeout).
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let mut node = DownloaderNode::new();
+        let url = format!("http://{addr}/stalled-send-{}.mkv", unique_id());
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled stalled download must fail");
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled send: {cancel_latency:?}"
+        );
+        assert_eq!(
+            scratch_files(&ctx),
+            Vec::<PathBuf>::new(),
+            "cancelled stalled download must not leave files"
+        );
+    }
+
+    #[test]
+    fn test_execute_cancel_interrupts_stalled_body_read_and_cleans_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&vec![b'x'; 1024]);
+            let _ = stream.flush();
+            let _ = first_chunk_tx.send(());
+            // Stall mid-body without ever sending another byte; exit once the
+            // client closes the socket (or after the safety timeout).
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_chunk_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let mut node = DownloaderNode::new();
+        let url = format!("http://{addr}/stalled-body-{}.mkv", unique_id());
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled stalled body read must fail");
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled read: {cancel_latency:?}"
+        );
+        assert_eq!(
+            scratch_files(&ctx),
+            Vec::<PathBuf>::new(),
+            "cancelled stalled download must clean up .part file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_runs_and_cancels_inside_tokio_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let url = format!("http://{addr}/tokio-stall-{}.mkv", unique_id());
+        let err = tokio::task::spawn_blocking(move || {
+            let mut node = DownloaderNode::new();
+            node.execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled download inside spawn_blocking must fail")
+        })
+        .await
+        .unwrap();
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "{cancel_latency:?}"
         );
     }
 }

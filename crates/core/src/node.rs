@@ -179,6 +179,98 @@ pub fn is_cancellation(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<WorkflowCancelled>())
 }
 
+/// Checks a cloned cancellation receiver without requiring an `ExecutionContext`.
+pub(crate) fn check_cancelled_rx(
+    cancel_rx: &Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(WorkflowCancelled.into());
+    }
+    Ok(())
+}
+
+/// Runs `future` to completion on a dedicated current-thread Tokio runtime.
+///
+/// Outside a Tokio runtime (CLI, synchronous tests), the runtime runs on the
+/// calling thread. Inside a Tokio runtime (`spawn_blocking` workers or async
+/// tests), it runs on a scoped thread so `block_on` never panics on nested
+/// runtime entry and always joins before returning.
+pub(crate) fn block_on_http<F, T>(future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    let run = move || -> Result<T> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to build async HTTP runtime")?;
+        rt.block_on(future)
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(run)
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP worker thread panicked")))
+        })
+    } else {
+        run()
+    }
+}
+
+/// Resolves as soon as cancellation becomes `true` on `cancel_rx`, and stays
+/// pending forever if there is no receiver or the sender drops while `false`.
+pub(crate) async fn wait_for_cancellation(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(rx) = cancel_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Awaits `future`, dropping it and returning [`WorkflowCancelled`] as soon as
+/// cancellation fires on `cancel_rx`.
+pub(crate) async fn select_or_cancel<F, T>(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation(cancel_rx) => Err(WorkflowCancelled.into()),
+        output = future => Ok(output),
+    }
+}
+
+/// Sleeps for `duration`, returning [`WorkflowCancelled`] promptly if
+/// cancellation fires first.
+pub(crate) async fn sleep_or_cancel(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    duration: std::time::Duration,
+) -> Result<()> {
+    if duration.is_zero() {
+        return check_cancelled_rx(cancel_rx);
+    }
+    select_or_cancel(cancel_rx, tokio::time::sleep(duration)).await
+}
+
 impl ExecutionContext {
     pub fn check_cancelled(&self) -> Result<()> {
         if self.cancellation.as_ref().is_some_and(|rx| *rx.borrow()) {
