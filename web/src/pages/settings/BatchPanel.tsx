@@ -125,13 +125,32 @@ function normalizeRows(value: string): string[] {
 	return rows;
 }
 
+const STRICT_INT_PATTERN = /^[+-]?\d+$/;
+const STRICT_FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictNumber(
+	portType: "Int" | "Float",
+	rawValue: string,
+): number | null {
+	const trimmed = rawValue.trim();
+	if (portType === "Int") {
+		if (!STRICT_INT_PATTERN.test(trimmed)) return null;
+		const parsed = Number(trimmed);
+		if (!Number.isSafeInteger(parsed)) return null;
+		return parsed === 0 ? 0 : parsed;
+	}
+	if (!STRICT_FLOAT_PATTERN.test(trimmed)) return null;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed)) return null;
+	return parsed === 0 ? 0 : parsed;
+}
+
 function isValidTypedCell(port: WorkflowPort, rawValue: string): boolean {
 	const trimmed = rawValue.trim();
 	if (!trimmed) return true;
 
 	if (port.port_type === "Int" || port.port_type === "Float") {
-		const converted = convertParam(port, trimmed);
-		return typeof converted === "number" && !Number.isNaN(converted);
+		return parseStrictNumber(port.port_type, trimmed) !== null;
 	}
 
 	if (port.port_type === "Bool") {
@@ -257,6 +276,13 @@ function buildParamsForRow(
 				}
 				if (normalized === "false") {
 					return [port.name, false];
+				}
+			}
+
+			if (port.port_type === "Int" || port.port_type === "Float") {
+				const parsed = parseStrictNumber(port.port_type, resolvedValue);
+				if (parsed !== null) {
+					return [port.name, parsed];
 				}
 			}
 

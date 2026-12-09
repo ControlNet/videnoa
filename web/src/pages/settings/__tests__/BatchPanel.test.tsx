@@ -354,4 +354,74 @@ describe("BatchPanel", () => {
 			screen.queryByText(/1 row has mismatched line counts across ports\./),
 		).not.toBeInTheDocument();
 	});
+
+	it.each([
+		{ portType: "Int" as const, badValue: "2.9" },
+		{ portType: "Int" as const, badValue: "0,5" },
+		{ portType: "Int" as const, badValue: "12px" },
+		{ portType: "Int" as const, badValue: "1e3" },
+		{ portType: "Int" as const, badValue: "0x10" },
+		{ portType: "Int" as const, badValue: "9007199254740993" },
+		{ portType: "Float" as const, badValue: "0,5" },
+		{ portType: "Float" as const, badValue: "1.5px" },
+		{ portType: "Float" as const, badValue: "Infinity" },
+		{ portType: "Float" as const, badValue: "0x10" },
+		{ portType: "Float" as const, badValue: "1.2.3" },
+	])(
+		"rejects non-strict $portType cell '$badValue' without submitting",
+		async ({ portType, badValue }) => {
+			renderBatchPanel([{ name: "amount", port_type: portType }]);
+
+			fireEvent.change(screen.getByLabelText("amount values (one per line)"), {
+				target: { value: badValue },
+			});
+			fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+
+			await waitFor(() => {
+				expect(
+					screen.getByText(
+						new RegExp(`amount row 1: invalid ${portType} value "${badValue}"`),
+					),
+				).toBeInTheDocument();
+			});
+			expect(submitJob).not.toHaveBeenCalled();
+			expect(submitJobWithParams).not.toHaveBeenCalled();
+		},
+	);
+
+	it("accepts strictly formatted signed integers and floats", async () => {
+		renderBatchPanel([
+			{ name: "offset", port_type: "Int" },
+			{ name: "gain", port_type: "Float" },
+		]);
+		vi.mocked(submitJobWithParams)
+			.mockResolvedValueOnce(makeJobResponse("job-1"))
+			.mockResolvedValueOnce(makeJobResponse("job-2"))
+			.mockResolvedValueOnce(makeJobResponse("job-3"));
+
+		fireEvent.change(screen.getByLabelText("offset values (one per line)"), {
+			target: { value: "-10\n+5\n0" },
+		});
+		fireEvent.change(screen.getByLabelText("gain values (one per line)"), {
+			target: { value: "-2.5\n.25\n1e-2" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+
+		const workflow = useWorkflowStore.getState().exportWorkflow();
+		await waitFor(() => {
+			expect(submitJobWithParams).toHaveBeenCalledTimes(3);
+		});
+		expect(submitJobWithParams).toHaveBeenNthCalledWith(1, workflow, {
+			offset: -10,
+			gain: -2.5,
+		});
+		expect(submitJobWithParams).toHaveBeenNthCalledWith(2, workflow, {
+			offset: 5,
+			gain: 0.25,
+		});
+		expect(submitJobWithParams).toHaveBeenNthCalledWith(3, workflow, {
+			offset: 0,
+			gain: 0.01,
+		});
+	});
 });
