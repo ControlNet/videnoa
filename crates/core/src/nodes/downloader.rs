@@ -641,7 +641,7 @@ mod tests {
         }
         let mut files = Vec::new();
         if let Some(root) = ctx.scratch.root() {
-            walk(root, &mut files);
+            walk(&root, &mut files);
         }
         files
     }
@@ -894,7 +894,12 @@ mod tests {
             _ => panic!("expected path Path output"),
         };
 
-        assert!(output_path.starts_with(downloads_root()));
+        let scratch_root = ctx
+            .scratch
+            .root()
+            .expect("download should allocate a private scratch root");
+        assert!(output_path.starts_with(&scratch_root));
+        assert!(!output_path.starts_with(shared_downloads_root()));
         assert_eq!(
             output_path.file_name().and_then(|name| name.to_str()),
             Some(format!("{id}.mp4").as_str())
@@ -1128,8 +1133,8 @@ mod tests {
         }
     }
 
-    fn downloads_root() -> PathBuf {
-        std::env::temp_dir().join("videnoa").join("downloads")
+    fn shared_downloads_root() -> PathBuf {
+        std::env::temp_dir().join("videnoa")
     }
 
     fn single_downloader_graph(url: &str) -> crate::graph::PipelineGraph {
@@ -1191,8 +1196,12 @@ mod tests {
                             spawn_single_response_server(ServerResponse::Success(body.clone()));
                         let ctx = ExecutionContext::default();
                         let path = download(&format!("{base}/{name}"), &ctx);
+                        let scratch_root = ctx
+                            .scratch
+                            .root()
+                            .expect("download should allocate scratch root");
                         server.join().unwrap();
-                        (path.clone(), fs::read(&path).unwrap(), body)
+                        (path.clone(), scratch_root, fs::read(&path).unwrap(), body)
                     })
                 })
                 .collect();
@@ -1204,9 +1213,11 @@ mod tests {
 
         // Then: neither job sees the other's file or temporary file.
         assert_ne!(results[0].0.parent(), results[1].0.parent());
-        for (path, bytes, body) in &results {
+        assert_ne!(results[0].1, results[1].1);
+        for (path, scratch_root, bytes, body) in &results {
             assert_eq!(bytes, body, "{} holds another job's bytes", path.display());
-            assert!(path.starts_with(downloads_root()));
+            assert!(path.starts_with(scratch_root));
+            assert!(!path.starts_with(shared_downloads_root()));
         }
     }
 
@@ -1217,6 +1228,10 @@ mod tests {
             spawn_single_response_server(ServerResponse::Success(b"payload".to_vec()));
         let ctx = ExecutionContext::default();
         let path = download(&format!("{base}/{}.mp4", unique_id()), &ctx);
+        let execution_dir = ctx
+            .scratch
+            .root()
+            .expect("download lives in a per-execution directory");
         server.join().unwrap();
         assert!(
             path.exists(),
@@ -1228,10 +1243,6 @@ mod tests {
 
         // Then: its download directory is gone.
         assert!(!path.exists());
-        let execution_dir = path
-            .ancestors()
-            .find(|dir| dir.parent() == Some(downloads_root().as_path()))
-            .expect("download lives in a per-execution directory");
         assert!(!execution_dir.exists());
     }
 
@@ -1250,8 +1261,13 @@ mod tests {
 
         // Then: the downloaded file was cleaned up with the job.
         let path = output_path(&outputs);
-        assert!(path.starts_with(downloads_root()));
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert!(!path.starts_with(shared_downloads_root()));
         assert!(!path.exists(), "download should be removed at job end");
+        assert!(
+            !path.parent().unwrap().parent().unwrap().exists(),
+            "execution scratch root should be removed at job end"
+        );
     }
 
     #[test]
