@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -315,6 +318,100 @@ for (const name of ["package-linux64", "package-win64"]) {
 	assert.ok(archive, "package-win64: missing 7z archive step");
 	archive.run = archive.run.replaceAll("$LASTEXITCODE", "$null");
 	expectContractFailure("release Windows archive ignores 7z failures", () => validateReleaseWorkflow(workflow), /package-win64.*7z/);
+}
+
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const gateStep = workflow.jobs["version-gate"].steps[1];
+	gateStep.run = gateStep.run.replace(
+		/if probe\.returncode == 0:[\s\S]*?raise SystemExit\([\s\S]*?\)/,
+		'publish = "false" if probe.returncode == 0 else "true"',
+	);
+	expectContractFailure(
+		"version-gate treats any ls-remote error as tag absent",
+		() => validateReleaseWorkflow(workflow),
+		/version-gate.*exit-code returns 2/,
+	);
+}
+
+{
+	const workflow = loadWorkflow(releasePath);
+	const gateStep = workflow.jobs["version-gate"].steps.find(
+		(step) => step.id === "gate",
+	);
+	assert.ok(gateStep?.run, "version-gate: missing gate step script");
+	const match = gateStep.run.match(/python - <<'PY'\n([\s\S]*?)\nPY\s*$/);
+	assert.ok(match, "version-gate: missing inline Python script");
+	const script = match[1];
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "videnoa-version-gate-"));
+	try {
+		const binDir = path.join(tmpDir, "bin");
+		fs.mkdirSync(binDir);
+		const fakeGit = path.join(binDir, "git");
+		fs.writeFileSync(
+			fakeGit,
+			[
+				"#!/bin/sh",
+				'if [ "$1" = "ls-remote" ]; then',
+				'  echo "simulated ls-remote stderr" >&2',
+				'  exit "$FAKE_LS_REMOTE_EXIT"',
+				"fi",
+				"exit 0",
+				"",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+
+		const pythonBin =
+			spawnSync("python3", ["--version"]).status === 0 ? "python3" : "python";
+		const runGate = (exitCode) => {
+			const outputFile = path.join(tmpDir, `github-output-${exitCode}.txt`);
+			fs.writeFileSync(outputFile, "");
+			const res = spawnSync(pythonBin, ["-c", script], {
+				cwd: repoRoot,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+					GITHUB_EVENT_NAME: "push",
+					GITHUB_REF: "refs/heads/master",
+					FORCE_PUBLISH: "false",
+					GITHUB_OUTPUT: outputFile,
+					FAKE_LS_REMOTE_EXIT: String(exitCode),
+				},
+			});
+			const output = fs.readFileSync(outputFile, "utf8");
+			return { res, output };
+		};
+
+		const existing = runGate(0);
+		assert.equal(existing.res.status, 0, existing.res.stderr);
+		assert.match(existing.output, /^publish=false$/m);
+
+		const absent = runGate(2);
+		assert.equal(absent.res.status, 0, absent.res.stderr);
+		assert.match(absent.output, /^publish=true$/m);
+
+		for (const failureCode of [1, 128]) {
+			const failed = runGate(failureCode);
+			assert.notEqual(
+				failed.res.status,
+				0,
+				`version-gate must fail when git ls-remote exits ${failureCode}`,
+			);
+			assert.doesNotMatch(
+				failed.output,
+				/^publish=true$/m,
+				`version-gate must not set publish=true when git ls-remote exits ${failureCode}`,
+			);
+		}
+		console.log(
+			"[workflow-contracts][behavioral] version-gate git ls-remote exit codes (0, 2, 1, 128): PASS",
+		);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 }
 
 console.log(

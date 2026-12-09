@@ -20,11 +20,23 @@ export function validateReleaseWorkflow(workflow) {
 	const jobs = workflow.jobs;
 	validateGraph(jobs, "release");
 	validateJobHygiene(jobs, "release");
-	requireText(requireJob(jobs, "version-gate"), "version-gate", [
+	const versionGate = requireJob(jobs, "version-gate");
+	requireText(versionGate, "version-gate", [
 		"crates/controller/Cargo.toml",
 		"Version mismatch detected across crates",
 		"Workspace version is not semver",
+		"ls-remote",
+		"--exit-code",
 	]);
+	const gateScript = versionGate.steps
+		.map((step) => step.run ?? "")
+		.join("\n");
+	requireValue(
+		/if\s+probe\.returncode\s*==\s*0:[\s\S]*?elif\s+probe\.returncode\s*==\s*2:[\s\S]*?else:[\s\S]*?raise\s+SystemExit/.test(
+			gateScript,
+		),
+		"version-gate must publish only when git ls-remote --exit-code returns 2 and fail otherwise",
+	);
 	for (const step of requireJob(jobs, "release-skipped").steps) {
 		requireValue(
 			!step.run?.includes("${{"),
