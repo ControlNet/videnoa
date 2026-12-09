@@ -182,6 +182,47 @@ fn detect_startup_locale() -> String {
         .unwrap_or_else(|| videnoa_core::config::FALLBACK_LOCALE.to_string())
 }
 
+trait FocusableWindow {
+    fn unminimize_window(&self) -> tauri::Result<()>;
+    fn show_window(&self) -> tauri::Result<()>;
+    fn focus_window(&self) -> tauri::Result<()>;
+}
+
+impl<R: tauri::Runtime> FocusableWindow for tauri::WebviewWindow<R> {
+    fn unminimize_window(&self) -> tauri::Result<()> {
+        self.unminimize()
+    }
+
+    fn show_window(&self) -> tauri::Result<()> {
+        self.show()
+    }
+
+    fn focus_window(&self) -> tauri::Result<()> {
+        self.set_focus()
+    }
+}
+
+fn focus_existing_window<W: FocusableWindow>(window: Option<&W>) {
+    let Some(window) = window else {
+        warn!("Second desktop launch received before main window was ready");
+        return;
+    };
+    if let Err(err) = window.unminimize_window() {
+        warn!(error = %err, "Failed to unminimize existing desktop window");
+    }
+    if let Err(err) = window.show_window() {
+        warn!(error = %err, "Failed to show existing desktop window");
+    }
+    if let Err(err) = window.focus_window() {
+        warn!(error = %err, "Failed to focus existing desktop window");
+    }
+}
+
+fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let window = app.get_webview_window("main");
+    focus_existing_window(window.as_ref());
+}
+
 fn main() {
     // SAFETY: configure malloc before Tauri and the native inference libraries start threads.
     unsafe { videnoa_core::runtime::configure_host_memory() };
@@ -191,6 +232,9 @@ fn main() {
     videnoa_core::runtime::log_runtime_lib_status();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
         .setup(move |app| {
             let data_dir = startup_data_dir.clone();
             let cfg_path = config_path(&data_dir);
@@ -326,5 +370,53 @@ mod tests {
         assert_eq!(local_server_url(4321), "http://127.0.0.1:4321");
         let capability = include_str!("../capabilities/main-window-controls.json");
         assert!(!capability.contains("localhost"), "{capability}");
+    }
+
+    #[test]
+    fn focus_existing_window_restores_shows_and_focuses_in_order() {
+        use std::cell::RefCell;
+
+        struct FakeWindow {
+            calls: RefCell<Vec<&'static str>>,
+            fail_unminimize: bool,
+        }
+
+        impl FocusableWindow for FakeWindow {
+            fn unminimize_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("unminimize");
+                if self.fail_unminimize {
+                    return Err(tauri::Error::WindowNotFound);
+                }
+                Ok(())
+            }
+
+            fn show_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("show");
+                Ok(())
+            }
+
+            fn focus_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("focus");
+                Ok(())
+            }
+        }
+
+        let window = FakeWindow {
+            calls: RefCell::new(Vec::new()),
+            fail_unminimize: false,
+        };
+        focus_existing_window(Some(&window));
+        assert_eq!(*window.calls.borrow(), vec!["unminimize", "show", "focus"]);
+
+        // An error on one step does not panic or skip focusing.
+        let failing = FakeWindow {
+            calls: RefCell::new(Vec::new()),
+            fail_unminimize: true,
+        };
+        focus_existing_window(Some(&failing));
+        assert_eq!(*failing.calls.borrow(), vec!["unminimize", "show", "focus"]);
+
+        // Missing window during early startup does not panic.
+        focus_existing_window::<FakeWindow>(None);
     }
 }
