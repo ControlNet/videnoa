@@ -2583,12 +2583,15 @@ fn validate_run_workflow_name(raw_name: Option<&str>) -> Result<String, AppError
         ));
     }
 
-    if workflow_name.contains('/')
-        || workflow_name.contains('\\')
-        || files::path::has_windows_drive_prefix(workflow_name)
-    {
+    if workflow_name.contains('/') || workflow_name.contains('\\') {
         return Err(AppError::BadRequest(
             "workflow_name must not contain path separators".to_string(),
+        ));
+    }
+
+    if workflow_name.contains(':') {
+        return Err(AppError::BadRequest(
+            "workflow_name must not contain ':'".to_string(),
         ));
     }
 
@@ -3079,19 +3082,21 @@ async fn list_presets(State(state): State<AppState>) -> Json<Vec<PresetResponse>
 // Workflow CRUD (user-saved workflows on disk)
 // ---------------------------------------------------------------------------
 
-/// Sanitize a workflow filename: reject path separators, `..`, and empty names.
+/// Sanitize a workflow filename: reject path separators, `:`, `..`, and empty names.
+/// Colons are rejected across all platforms so names cannot form Windows drive
+/// prefixes (`C:x.json`) or NTFS alternate data streams (`name:stream.json`).
 fn sanitize_workflow_filename(filename: &str) -> Result<(), AppError> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("filename must not be empty".into()));
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || files::path::has_windows_drive_prefix(trimmed)
-    {
+    if trimmed.contains('/') || trimmed.contains('\\') {
         return Err(AppError::BadRequest(
             "filename must not contain path separators".into(),
         ));
+    }
+    if trimmed.contains(':') {
+        return Err(AppError::BadRequest("filename must not contain ':'".into()));
     }
     if trimmed.contains("..") {
         return Err(AppError::BadRequest(
@@ -3234,6 +3239,11 @@ async fn save_workflow(
     if trimmed.contains('/') || trimmed.contains('\\') {
         return Err(AppError::BadRequest(
             "workflow name must not contain path separators".into(),
+        ));
+    }
+    if trimmed.contains(':') {
+        return Err(AppError::BadRequest(
+            "workflow name must not contain ':'".into(),
         ));
     }
     if trimmed.contains("..") {
@@ -9147,14 +9157,51 @@ mod tests {
         assert!(json["error"].as_str().unwrap().contains("not found"));
     }
 
-    /// On Windows `dir.join("C:x.json")` replaces `dir`, escaping it.
+    /// On Windows `dir.join("C:x.json")` escapes `dir` and any `:` (`anime: 2x.json`)
+    /// targets an NTFS alternate data stream instead of a `.json` file.
     #[test]
-    fn workflow_names_reject_windows_drive_prefixes() {
+    fn workflow_names_reject_colons() {
         assert!(sanitize_workflow_filename("C:evil.json").is_err());
         assert!(sanitize_workflow_filename(" c:evil.json").is_err());
+        assert!(sanitize_workflow_filename("anime: 2x.json").is_err());
+        assert!(sanitize_workflow_filename("foo.json:stream").is_err());
         assert!(validate_run_workflow_name(Some("C:evil")).is_err());
-        assert!(sanitize_workflow_filename("anime: 2x.json").is_ok());
-        assert!(validate_run_workflow_name(Some("anime: 2x")).is_ok());
+        assert!(validate_run_workflow_name(Some("anime: 2x")).is_err());
+        assert!(sanitize_workflow_filename("anime - 2x.json").is_ok());
+        assert!(validate_run_workflow_name(Some("anime - 2x")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_save_workflow_rejects_colons() {
+        let dir = unique_temp_dir("videnoa-wf-colon");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+
+        for body in [
+            serde_json::json!({
+                "name": "anime: 2x",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+            serde_json::json!({
+                "name": "C:evil",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+            serde_json::json!({
+                "name": "valid",
+                "filename": "valid:stream.json",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+        ] {
+            let (status, _) = post_workflow(&mut app, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        assert!(
+            !dir.exists(),
+            "rejected saves must not create workflow files or streams"
+        );
     }
 
     #[tokio::test]
