@@ -102,6 +102,39 @@ pub(crate) fn is_same_origin_or_https_upgrade(origin: &Url, target: &Url) -> boo
     same_origin || upgrade
 }
 
+/// Appends `segments` onto `base_url`'s existing path prefix (trimming trailing
+/// empty slash segments so both `/jellyfin` and `/jellyfin/` produce
+/// `/jellyfin/<segments>`), clearing any query or fragment from `base_url`.
+pub(crate) fn append_path_segments<'a>(
+    base_url: &Url,
+    segments: impl IntoIterator<Item = &'a str>,
+) -> Result<Url> {
+    let mut url = base_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+
+    let trailing_empty = url
+        .path_segments()
+        .ok_or_else(|| anyhow::anyhow!("invalid Jellyfin base URL"))?
+        .rev()
+        .take_while(|segment| segment.is_empty())
+        .count();
+
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid Jellyfin base URL"))?;
+        for _ in 0..trailing_empty {
+            path_segments.pop_if_empty();
+        }
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+
+    Ok(url)
+}
+
 /// Authenticated Jellyfin REST API client.
 #[derive(Debug)]
 pub struct JellyfinClient {
@@ -146,8 +179,8 @@ impl JellyfinClient {
     }
 
     fn url(&self, path: &str) -> Result<Url> {
-        self.base_url
-            .join(path)
+        let segments = path.split('/').filter(|segment| !segment.is_empty());
+        append_path_segments(&self.base_url, segments)
             .with_context(|| format!("failed to build URL for path: {path}"))
     }
 
@@ -312,6 +345,58 @@ mod tests {
         let client = JellyfinClient::new("http://myserver:8096/", "key").unwrap();
         let url = client.url("/Items").unwrap();
         assert_eq!(url.as_str(), "http://myserver:8096/Items");
+    }
+
+    #[test]
+    fn test_client_url_preserves_base_path_prefix() {
+        for (base, path, expected) in [
+            (
+                "http://myserver:8096/jellyfin",
+                "/System/Info",
+                "http://myserver:8096/jellyfin/System/Info",
+            ),
+            (
+                "http://myserver:8096/jellyfin/",
+                "/Library/VirtualFolders",
+                "http://myserver:8096/jellyfin/Library/VirtualFolders",
+            ),
+            (
+                "https://media.example.com/apps/my%20jellyfin//",
+                "/Items",
+                "https://media.example.com/apps/my%20jellyfin/Items",
+            ),
+            (
+                "http://myserver:8096/jellyfin/?foo=bar#frag",
+                "/Library/Refresh",
+                "http://myserver:8096/jellyfin/Library/Refresh",
+            ),
+        ] {
+            let client = JellyfinClient::new(base, "key").unwrap();
+            let url = client.url(path).unwrap();
+            assert_eq!(url.as_str(), expected, "base={base} path={path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_requests_keep_base_path_prefix() {
+        let seen = SeenToken::default();
+        let seen_by_app = seen.clone();
+        let app = axum::Router::new().route(
+            "/jellyfin/Library/VirtualFolders",
+            axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                *seen_by_app.lock().unwrap() = headers
+                    .get("X-Emby-Token")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                axum::Json(serde_json::json!([]))
+            }),
+        );
+        let jellyfin = serve(app).await;
+        let client =
+            JellyfinClient::new(&format!("http://{jellyfin}/jellyfin"), "synthetic-key").unwrap();
+
+        assert!(client.get_libraries().await.unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("synthetic-key"));
     }
 
     #[test]

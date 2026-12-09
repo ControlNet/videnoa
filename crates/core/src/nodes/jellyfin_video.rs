@@ -27,20 +27,9 @@ impl JellyfinVideoNode {
     }
 
     fn build_download_url(base_url: &str, item_id: &str, api_key: &str) -> Result<Url> {
-        let mut url = Url::parse(base_url).context("invalid Jellyfin base URL")?;
-
-        {
-            let mut path_segments = url
-                .path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("invalid Jellyfin base URL"))?;
-            path_segments.clear();
-            path_segments.push("Items");
-            path_segments.push(item_id);
-            path_segments.push("Download");
-        }
-
+        let base = Url::parse(base_url).context("invalid Jellyfin base URL")?;
+        let mut url = crate::jellyfin::append_path_segments(&base, ["Items", item_id, "Download"])?;
         url.query_pairs_mut().clear().append_pair("ApiKey", api_key);
-
         Ok(url)
     }
 }
@@ -161,8 +150,51 @@ mod tests {
 
         assert_eq!(
             actual,
-            "http://localhost:8096/Items/episode%2001%2F%CE%B1/Download?ApiKey=k%26%3D1"
+            "http://localhost:8096/library/Items/episode%2001%2F%CE%B1/Download?ApiKey=k%26%3D1"
         );
+    }
+
+    #[test]
+    fn test_execute_preserves_base_path_prefixes_and_root_urls() {
+        let mut node = JellyfinVideoNode;
+        let ctx = ExecutionContext::default();
+
+        for (base_url, expected) in [
+            (
+                "http://localhost:8096",
+                "http://localhost:8096/Items/abc123/Download?ApiKey=test-key",
+            ),
+            (
+                "http://localhost:8096/",
+                "http://localhost:8096/Items/abc123/Download?ApiKey=test-key",
+            ),
+            (
+                "http://localhost:8096/jellyfin",
+                "http://localhost:8096/jellyfin/Items/abc123/Download?ApiKey=test-key",
+            ),
+            (
+                "http://localhost:8096/jellyfin/",
+                "http://localhost:8096/jellyfin/Items/abc123/Download?ApiKey=test-key",
+            ),
+            (
+                "https://media.example.com/apps/my%20jellyfin//?unused=1#frag",
+                "https://media.example.com/apps/my%20jellyfin/Items/abc123/Download?ApiKey=test-key",
+            ),
+        ] {
+            let mut inputs = valid_inputs();
+            inputs.insert(
+                "jellyfin_url".to_string(),
+                PortData::Str(base_url.to_string()),
+            );
+
+            let outputs = node.execute(&inputs, &ctx).unwrap();
+            let actual = match outputs.get("video_url") {
+                Some(PortData::Str(url)) => url,
+                _ => panic!("expected PortData::Str for video_url"),
+            };
+
+            assert_eq!(actual, expected, "base_url={base_url}");
+        }
     }
 
     #[test]
