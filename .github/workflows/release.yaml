@@ -392,15 +392,17 @@ jobs:
           path: ${{ runner.temp }}/controller-windows/${{ env.ARCHIVE_NAME }}
           if-no-files-found: error
 
-  # Docker tags (including `latest`) are pushed only after every release
-  # archive has been built, so a packaging failure cannot move `latest`
-  # without a matching tag and GitHub release.
+  # Both images are built locally before either is pushed, and only after every
+  # release archive has been built, so a build or packaging failure cannot move
+  # one `latest` tag without the other image, the Git tag, and the GitHub release.
   dockerhub-publish:
-    name: Publish Docker image
+    name: Publish Docker images
     needs: [version-gate, quality-gate, package-linux64, package-win64, package-controller-linux, package-controller-windows]
     if: needs.version-gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      DIST_VERSION: ${{ needs.version-gate.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -421,64 +423,52 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Login to DockerHub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          driver: docker
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          push: true
-          tags: |
-            controlnet/videnoa:${{ needs.version-gate.outputs.version }}
-            controlnet/videnoa:latest
-
-  controller-dockerhub-publish:
-    name: Publish Controller Docker image
-    needs: [version-gate, quality-gate, package-linux64, package-win64, package-controller-linux, package-controller-windows]
-    if: needs.version-gate.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Preflight DockerHub credentials
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [[ -z "${DOCKERHUB_USERNAME}" ]]; then
-            echo "Missing required secret: DOCKERHUB_USERNAME" >&2
-            exit 1
-          fi
-          if [[ -z "${DOCKERHUB_TOKEN}" ]]; then
-            echo "Missing required secret: DOCKERHUB_TOKEN" >&2
-            exit 1
-          fi
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Login to DockerHub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build and push Controller Docker image
+      - name: Build Controller Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile.controller
-          push: true
+          load: true
+          push: false
+          provenance: false
           tags: |
             controlnet/videnoa-controller:${{ needs.version-gate.outputs.version }}
             controlnet/videnoa-controller:latest
 
+      - name: Reclaim Controller build cache
+        run: docker builder prune -af
+
+      - name: Build Worker Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          tags: |
+            controlnet/videnoa:${{ needs.version-gate.outputs.version }}
+            controlnet/videnoa:latest
+
+      - name: Login to DockerHub
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push Docker images
+        run: |
+          set -euo pipefail
+          docker push "controlnet/videnoa:${DIST_VERSION}"
+          docker push "controlnet/videnoa-controller:${DIST_VERSION}"
+          docker push "controlnet/videnoa:latest"
+          docker push "controlnet/videnoa-controller:latest"
+
   github-release:
     name: Publish GitHub Release
-    needs: [version-gate, quality-gate, package-linux64, package-win64, dockerhub-publish, package-controller-linux, package-controller-windows, controller-dockerhub-publish]
+    needs: [version-gate, quality-gate, package-linux64, package-win64, dockerhub-publish, package-controller-linux, package-controller-windows]
     if: needs.version-gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -573,7 +563,7 @@ jobs:
 
   release-verify:
     name: Verify Release Outcome
-    needs: [version-gate, github-release, dockerhub-publish, controller-dockerhub-publish]
+    needs: [version-gate, github-release, dockerhub-publish]
     if: needs.version-gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -621,13 +611,8 @@ jobs:
             exit 1
           fi
 
-          if [[ "${{ needs.dockerhub-publish.result }}" == "success" ]]; then
-            docker pull controlnet/videnoa:${RELEASE_VERSION}
-            docker pull controlnet/videnoa:latest
-          else
-            echo "Skipping Docker pull verification because dockerhub-publish result is '${{ needs.dockerhub-publish.result }}'."
-          fi
-
+          docker pull controlnet/videnoa:${RELEASE_VERSION}
+          docker pull controlnet/videnoa:latest
           docker pull controlnet/videnoa-controller:${RELEASE_VERSION}
           docker pull controlnet/videnoa-controller:latest
 

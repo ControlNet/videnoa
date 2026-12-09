@@ -135,8 +135,11 @@ console.log("[workflow-contracts][positive] complete CI/release matrix: PASS");
 
 {
 	const workflow = structuredClone(loadWorkflow(releasePath));
-	workflow.jobs["controller-dockerhub-publish"].steps.at(-1).with.tags =
-		"controlnet/videnoa-controller:latest";
+	const controllerBuild = workflow.jobs["dockerhub-publish"].steps.find(
+		(step) => step.with?.file === "Dockerfile.controller",
+	);
+	assert.ok(controllerBuild, "dockerhub-publish: missing Controller build step");
+	controllerBuild.with.tags = "controlnet/videnoa-controller:latest";
 	expectContractFailure(
 		"missing Controller version tag",
 		() => validateReleaseWorkflow(workflow),
@@ -270,10 +273,65 @@ for (const [label, command] of [["lint", "npm run lint"], ["tests", "npm test"]]
 	deny.with.command = "check advisories";
 	expectContractFailure("license check omitted", () => validateUnitWorkflow(workflow), /workspace-quality.*check advisories licenses/);
 }
-for (const name of ["dockerhub-publish", "controller-dockerhub-publish"]) {
+{
 	const workflow = structuredClone(loadWorkflow(releasePath));
-	workflow.jobs[name].needs = ["version-gate", "quality-gate"];
-	expectContractFailure(`${name} publishes before packaging finishes`, () => validateReleaseWorkflow(workflow), new RegExp(`${name} must need package-linux64`));
+	workflow.jobs["dockerhub-publish"].needs = ["version-gate", "quality-gate"];
+	expectContractFailure(
+		"dockerhub-publish publishes before packaging finishes",
+		() => validateReleaseWorkflow(workflow),
+		/dockerhub-publish must need package-linux64/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	workflow.jobs["controller-dockerhub-publish"] = {
+		"timeout-minutes": 60,
+		needs: ["version-gate", "quality-gate"],
+		steps: [],
+	};
+	expectContractFailure(
+		"independent controller-dockerhub-publish job can move latest alone",
+		() => validateReleaseWorkflow(workflow),
+		/independent controller-dockerhub-publish/,
+	);
+}
+for (const [label, predicate] of [
+	["Controller", (step) => step.with?.file === "Dockerfile.controller"],
+	[
+		"Worker",
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file !== "Dockerfile.controller",
+	],
+]) {
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const buildStep = workflow.jobs["dockerhub-publish"].steps.find(predicate);
+	assert.ok(buildStep, `dockerhub-publish: missing ${label} build step`);
+	buildStep.with.push = true;
+	expectContractFailure(
+		`${label} image pushes during build before both images are built`,
+		() => validateReleaseWorkflow(workflow),
+		new RegExp(`dockerhub-publish: ${label} image build must set load: true and push: false`),
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const steps = workflow.jobs["dockerhub-publish"].steps;
+	const workerIdx = steps.findIndex(
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file !== "Dockerfile.controller",
+	);
+	assert.ok(workerIdx >= 0, "dockerhub-publish: missing Worker build step");
+	steps.splice(workerIdx, 0, {
+		name: "Premature push",
+		run: 'docker push "controlnet/videnoa-controller:latest"',
+	});
+	expectContractFailure(
+		"docker push runs before second image finishes building",
+		() => validateReleaseWorkflow(workflow),
+		/must not push any Docker image before both images finish building/,
+	);
 }
 
 {
