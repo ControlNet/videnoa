@@ -1,55 +1,123 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use super::ConfigError;
-use crate::paths::normalize_resolved;
+use crate::paths::{normalize_resolved, validate_absolute};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RootExistence {
+    Existing,
+    Missing,
+}
 
 pub(super) fn prepare_data_root(workspace: &Path) -> Result<PathBuf, ConfigError> {
     prepare_root(&workspace.join("data"), "data_root")
 }
 
-pub(super) fn prepare_root(path: &Path, field: &'static str) -> Result<PathBuf, ConfigError> {
+/// Verifies that `path` is acceptable as a private Controller root without creating
+/// directories or changing permissions.
+pub(super) fn validate_root_location(
+    path: &Path,
+    field: &'static str,
+) -> Result<RootExistence, ConfigError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(ConfigError::InvalidRoot {
+            field,
+            path: path.to_path_buf(),
+            reason: "path must be absolute and contain no parent traversal",
+        });
+    }
+    if validate_absolute(path).is_err() {
+        return Err(ConfigError::InvalidRoot {
+            field,
+            path: path.to_path_buf(),
+            reason: "path must be an unambiguous absolute path",
+        });
+    }
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(redirected(field, path));
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(redirected(field, path)),
+        Ok(metadata) if metadata.is_dir() => {
+            require_canonical(path, field)?;
+            Ok(RootExistence::Existing)
         }
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(ConfigError::InvalidRoot {
+        Ok(_) => Err(ConfigError::InvalidRoot {
+            field,
+            path: path.to_path_buf(),
+            reason: "path is not a directory",
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            Err(ConfigError::InvalidRoot {
                 field,
                 path: path.to_path_buf(),
-                reason: "path is not a directory",
-            });
+                reason: "parent path is not a directory",
+            })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Never create directories through a symbolic link in an existing ancestor.
-            if let Some(ancestor) = path
-                .ancestors()
-                .skip(1)
-                .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
-            {
-                require_canonical(ancestor, field)?;
+            // Never create directories through a symbolic link or non-directory ancestor.
+            for ancestor in path.ancestors().skip(1) {
+                match fs::symlink_metadata(ancestor) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(redirected(field, path));
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(ConfigError::InvalidRoot {
+                            field,
+                            path: path.to_path_buf(),
+                            reason: "parent path is not a directory",
+                        });
+                    }
+                    Ok(_) => {
+                        require_canonical(ancestor, field)?;
+                        return Ok(RootExistence::Missing);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(ConfigError::InvalidRoot {
+                            field,
+                            path: path.to_path_buf(),
+                            reason: "parent path is not a directory",
+                        });
+                    }
+                    Err(source) => {
+                        return Err(ConfigError::Io {
+                            path: ancestor.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
             }
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder.create(path).map_err(|source| ConfigError::Io {
+            Err(ConfigError::InvalidRoot {
+                field,
                 path: path.to_path_buf(),
-                source,
-            })?;
+                reason: "parent path does not exist",
+            })
         }
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
-    require_canonical(path, field)?;
+}
+
+pub(super) fn prepare_root(path: &Path, field: &'static str) -> Result<PathBuf, ConfigError> {
+    if validate_root_location(path, field)? == RootExistence::Missing {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        require_canonical(path, field)?;
+    }
     make_private_directory(path)?;
     Ok(path.to_path_buf())
 }

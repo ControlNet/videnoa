@@ -35,8 +35,8 @@ pub(super) fn build_config(
         paths: PathConfig {
             input_roots: paths.input_roots.clone(),
             output_roots: paths.output_roots.clone(),
-            data_root: request.paths.data_root.clone(),
-            temp_root: request.paths.cache_root.clone(),
+            data_root: request.paths.data_root.components().collect(),
+            temp_root: request.paths.cache_root.components().collect(),
         },
         auth: AuthConfig {
             secure_cookie: request.auth.secure_cookie,
@@ -127,6 +127,12 @@ fn validate_path(field: &'static str, path: &Path) -> Result<(), OperationsError
         return Err(OperationsError::InvalidField(
             field,
             "parent traversal is not allowed",
+        ));
+    }
+    if crate::paths::validate_absolute(path).is_err() {
+        return Err(OperationsError::InvalidField(
+            field,
+            "path must be an unambiguous absolute path",
         ));
     }
     Ok(())

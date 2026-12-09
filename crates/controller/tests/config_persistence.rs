@@ -233,3 +233,81 @@ fn restart_rejects_a_data_root_nested_inside_the_active_root() -> TestResult {
     assert!(!workspace.path().join("data/nested").exists());
     Ok(())
 }
+
+#[test]
+fn restart_rejects_nonempty_data_root_without_changing_permissions() -> TestResult {
+    // Given: an existing non-empty directory outside the active data root.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let destination = bootstrap.workspace().join("existing-data");
+    fs::create_dir(&destination)?;
+    fs::write(destination.join("keep.txt"), "user data")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut changed = bootstrap.config().clone();
+    changed.paths.data_root.clone_from(&destination);
+    bootstrap.persist(&changed.to_toml()?)?;
+
+    // When: startup rejects the non-empty migration destination.
+    let result = ConfigBootstrap::open(workspace.path());
+
+    // Then: startup fails and the existing directory keeps its permissions.
+    assert!(matches!(
+        result,
+        Err(videnoa_controller::config::ConfigError::InvalidRoot {
+            field: "paths.data_root",
+            ..
+        })
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&destination)?.permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_rejects_nonempty_cache_root_without_changing_permissions() -> TestResult {
+    // Given: an existing non-empty directory configured as cache_root.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let cache_root = bootstrap.workspace().join("existing-media");
+    fs::create_dir(&cache_root)?;
+    fs::write(cache_root.join("movie.mkv"), "user media")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut changed = bootstrap.config().clone();
+    changed.paths.temp_root.clone_from(&cache_root);
+    bootstrap.persist(&changed.to_toml()?)?;
+
+    // When: startup checks the configured cache_root.
+    let result = ConfigBootstrap::open(workspace.path());
+
+    // Then: startup rejects the non-empty directory without chmodding it to 0700.
+    assert!(matches!(
+        result,
+        Err(videnoa_controller::config::ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            ..
+        })
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cache_root)?.permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    Ok(())
+}

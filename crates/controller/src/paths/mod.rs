@@ -8,7 +8,7 @@ use crate::config::PathConfig;
 mod batch;
 mod batch_pattern;
 mod boundary;
-pub(crate) use boundary::normalize_resolved;
+pub(crate) use boundary::{normalize_resolved, path_contains, paths_equal};
 mod completion;
 pub(crate) use completion::PathSuggestions;
 mod input;
@@ -26,6 +26,7 @@ mod temp;
 use input_identity::content_identity;
 pub(crate) use publication::PublicationArtifact;
 pub(crate) use publication_finalizer::PublicationFinalizer;
+pub(crate) use root::validate_absolute;
 use root::{identity, select_root, Root};
 pub(crate) use temp::{TempArtifact, TempWorkspace};
 

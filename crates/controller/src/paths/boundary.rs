@@ -114,6 +114,21 @@ fn reserved(path: &Path, boundary: &Path) -> bool {
     }
 }
 
+pub(crate) fn path_contains(parent: &Path, child: &Path) -> bool {
+    reserved(child, parent)
+}
+
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+    #[cfg(windows)]
+    {
+        windows_spelling(left) == windows_spelling(right)
+    }
+}
+
 /// Compares Windows paths case-insensitively and with either separator. A drive root
 /// such as `D:\` already ends in a separator and reserves the whole drive. Pure string
 /// work, so Linux tests exercise it too.

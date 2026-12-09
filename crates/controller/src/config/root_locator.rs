@@ -6,12 +6,16 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use super::private::RootExistence;
 use super::{atomic_file, private, ConfigError};
+use crate::paths::{path_contains, paths_equal};
 
 const LOCATOR_FILE: &str = ".videnoa-data-root.toml";
 const LOCATOR_PENDING: &str = ".videnoa-data-root.toml.pending";
 const MIGRATION_MARKER: &str = ".videnoa-data-root-migration.toml";
 const MIGRATION_MARKER_PENDING: &str = ".videnoa-data-root-migration.toml.pending";
+const CACHE_MARKER: &str = ".videnoa-cache-root.toml";
+const CACHE_MARKER_PENDING: &str = ".videnoa-cache-root.toml.pending";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,11 +30,30 @@ enum MigrationState {
     Active,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MigrationDestination {
+    MissingOrEmpty,
+    Copying,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CacheRootKind {
+    SharedWithOwnedRoot,
+    Dedicated,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationMarker {
     source: PathBuf,
     state: MigrationState,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CacheMarker {
+    managed: bool,
 }
 
 pub(super) fn load(bootstrap_root: &Path) -> Result<Option<PathBuf>, ConfigError> {
@@ -63,17 +86,32 @@ pub(super) fn persist(bootstrap_root: &Path, data_root: &Path) -> Result<(), Con
     )
 }
 
-pub(super) fn migrate_data_root(source: &Path, destination: &Path) -> Result<(), ConfigError> {
-    if source == destination {
-        return Ok(());
+pub(super) fn validate_migration_destination(
+    source: &Path,
+    destination: &Path,
+) -> Result<MigrationDestination, ConfigError> {
+    if paths_equal(source, destination) {
+        return Ok(MigrationDestination::Active);
     }
-    if source.starts_with(destination) || destination.starts_with(source) {
+    if path_contains(source, destination) || path_contains(destination, source) {
         return Err(ConfigError::InvalidRoot {
             field: "paths.data_root",
             path: destination.to_path_buf(),
             reason: "current and new data roots must not contain each other",
         });
     }
+    match private::validate_root_location(destination, "paths.data_root")? {
+        RootExistence::Missing => Ok(MigrationDestination::MissingOrEmpty),
+        RootExistence::Existing => inspect_migration_directory(destination, source),
+    }
+}
+
+pub(super) fn migrate_data_root(source: &Path, destination: &Path) -> Result<(), ConfigError> {
+    if paths_equal(source, destination) {
+        return Ok(());
+    }
+    // Check location, containment, and emptiness/marker before preparing or chmodding.
+    validate_migration_destination(source, destination)?;
     let destination = private::prepare_root(destination, "paths.data_root")?;
     let marker = destination.join(MIGRATION_MARKER);
     if prepare_destination(&destination, &marker, source)? == MigrationState::Active {
@@ -81,6 +119,48 @@ pub(super) fn migrate_data_root(source: &Path, destination: &Path) -> Result<(),
     }
     copy_directory(source, &destination)?;
     persist_migration_marker(&destination, source, MigrationState::Active)
+}
+
+pub(super) fn validate_cache_root_destination(
+    cache_root: &Path,
+    data_root: &Path,
+    owned_roots: &[PathBuf],
+) -> Result<CacheRootKind, ConfigError> {
+    if paths_equal(cache_root, data_root) {
+        private::validate_root_location(cache_root, "paths.cache_root")?;
+        return Ok(CacheRootKind::SharedWithOwnedRoot);
+    }
+    if path_contains(cache_root, data_root) {
+        return Err(ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            path: cache_root.to_path_buf(),
+            reason: "cache root must not contain data root",
+        });
+    }
+    match private::validate_root_location(cache_root, "paths.cache_root")? {
+        RootExistence::Missing => Ok(CacheRootKind::Dedicated),
+        RootExistence::Existing => {
+            if owned_roots.iter().any(|root| paths_equal(cache_root, root)) {
+                return Ok(CacheRootKind::SharedWithOwnedRoot);
+            }
+            inspect_cache_directory(cache_root)?;
+            Ok(CacheRootKind::Dedicated)
+        }
+    }
+}
+
+pub(super) fn prepare_cache_root(
+    cache_root: &Path,
+    data_root: &Path,
+    owned_roots: &[PathBuf],
+) -> Result<(), ConfigError> {
+    // Check location and emptiness/marker before preparing or chmodding.
+    let kind = validate_cache_root_destination(cache_root, data_root, owned_roots)?;
+    let prepared = private::prepare_root(cache_root, "paths.cache_root")?;
+    if kind == CacheRootKind::Dedicated {
+        persist_cache_marker(&prepared)?;
+    }
+    Ok(())
 }
 
 pub(super) fn retained_sources(active_root: &Path) -> Result<Vec<PathBuf>, ConfigError> {
@@ -118,22 +198,77 @@ pub(super) fn retained_sources(active_root: &Path) -> Result<Vec<PathBuf>, Confi
     Ok(roots)
 }
 
+fn inspect_migration_directory(
+    destination: &Path,
+    source: &Path,
+) -> Result<MigrationDestination, ConfigError> {
+    if directory_is_empty(destination)? {
+        return Ok(MigrationDestination::MissingOrEmpty);
+    }
+    match read_migration_marker(destination, &destination.join(MIGRATION_MARKER), source)? {
+        MigrationState::Copying => Ok(MigrationDestination::Copying),
+        MigrationState::Active => Ok(MigrationDestination::Active),
+    }
+}
+
+fn inspect_cache_directory(cache_root: &Path) -> Result<(), ConfigError> {
+    if directory_is_empty(cache_root)? {
+        return Ok(());
+    }
+    let marker = cache_root.join(CACHE_MARKER);
+    reject_symlink(&marker, "paths.cache_root")?;
+    let recorded = fs::read_to_string(&marker).map_err(|error| ConfigError::InvalidRoot {
+        field: "paths.cache_root",
+        path: cache_root.to_path_buf(),
+        reason: if error.kind() == std::io::ErrorKind::NotFound {
+            "destination must be empty"
+        } else {
+            "cache root marker is unreadable"
+        },
+    })?;
+    let parsed: CacheMarker = toml::from_str(&recorded).map_err(|_| ConfigError::InvalidRoot {
+        field: "paths.cache_root",
+        path: cache_root.to_path_buf(),
+        reason: "cache root marker is invalid",
+    })?;
+    if !parsed.managed {
+        return Err(ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            path: cache_root.to_path_buf(),
+            reason: "cache root marker is invalid",
+        });
+    }
+    Ok(())
+}
+
+fn directory_is_empty(directory: &Path) -> Result<bool, ConfigError> {
+    let mut entries =
+        fs::read_dir(directory).map_err(|error| io_error(directory.to_path_buf(), error))?;
+    Ok(entries
+        .next()
+        .transpose()
+        .map_err(|error| io_error(directory.to_path_buf(), error))?
+        .is_none())
+}
+
 fn prepare_destination(
     destination: &Path,
     marker: &Path,
     source: &Path,
 ) -> Result<MigrationState, ConfigError> {
-    let mut entries =
-        fs::read_dir(destination).map_err(|error| io_error(destination.to_path_buf(), error))?;
-    if entries
-        .next()
-        .transpose()
-        .map_err(|error| io_error(destination.to_path_buf(), error))?
-        .is_none()
-    {
+    if directory_is_empty(destination)? {
         persist_migration_marker(destination, source, MigrationState::Copying)?;
         return Ok(MigrationState::Copying);
     }
+    read_migration_marker(destination, marker, source)
+}
+
+fn read_migration_marker(
+    destination: &Path,
+    marker: &Path,
+    source: &Path,
+) -> Result<MigrationState, ConfigError> {
+    reject_symlink(marker, "paths.data_root")?;
     let recorded = fs::read_to_string(marker).map_err(|error| ConfigError::InvalidRoot {
         field: "paths.data_root",
         path: destination.to_path_buf(),
@@ -149,7 +284,7 @@ fn prepare_destination(
             path: destination.to_path_buf(),
             reason: "destination migration marker is invalid",
         })?;
-    if recorded.source != source {
+    if !paths_equal(&recorded.source, source) {
         return Err(ConfigError::InvalidRoot {
             field: "paths.data_root",
             path: destination.to_path_buf(),
@@ -157,6 +292,19 @@ fn prepare_destination(
         });
     }
     Ok(recorded.state)
+}
+
+fn persist_cache_marker(cache_root: &Path) -> Result<(), ConfigError> {
+    let contents =
+        toml::to_string(&CacheMarker { managed: true }).map_err(|error| ConfigError::Schema {
+            detail: error.to_string(),
+        })?;
+    replace_private_file(
+        &cache_root.join(CACHE_MARKER),
+        &cache_root.join(CACHE_MARKER_PENDING),
+        &contents,
+        "paths.cache_root",
+    )
 }
 
 fn persist_migration_marker(
@@ -219,6 +367,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             || entry.file_name() == MIGRATION_MARKER_PENDING
             || entry.file_name() == LOCATOR_FILE
             || entry.file_name() == LOCATOR_PENDING
+            || entry.file_name() == CACHE_MARKER_PENDING
         {
             continue;
         }
