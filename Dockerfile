@@ -71,6 +71,10 @@ ARG ORT_VERSION=1.23.2
 RUN wget -q "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
     && tar xzf "onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
     && mv "onnxruntime-linux-x64-gpu-${ORT_VERSION}/lib" /ort-lib \
+    && mkdir -p /ort-licenses \
+    && cp "onnxruntime-linux-x64-gpu-${ORT_VERSION}/LICENSE" \
+          "onnxruntime-linux-x64-gpu-${ORT_VERSION}/ThirdPartyNotices.txt" \
+          /ort-licenses/ \
     && rm -rf "onnxruntime-linux-x64-gpu-${ORT_VERSION}"*
 
 # ---------------------------------------------------------------------------
@@ -80,11 +84,12 @@ FROM python:3.12-slim-bookworm AS trt-download
 
 ARG TRT_VERSION=10.9.0.34
 RUN pip install --no-cache-dir "tensorrt-cu12-libs==${TRT_VERSION}" \
-    && mkdir /trt-lib \
+    && mkdir -p /trt-lib /trt-licenses \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer.so.10 /trt-lib/ \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer_plugin.so.10 /trt-lib/ \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer_builder_resource.so.* /trt-lib/ \
-    && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvonnxparser.so.10 /trt-lib/
+    && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvonnxparser.so.10 /trt-lib/ \
+    && cp "/usr/local/lib/python3.12/site-packages/tensorrt_cu12_libs-${TRT_VERSION}.dist-info/LICENSE.txt" /trt-licenses/LICENSE.txt
 
 # ---------------------------------------------------------------------------
 # Stage 4: Download the release media tools bundle (FFmpeg 8.1, ffprobe,
@@ -147,7 +152,9 @@ WORKDIR /app
 COPY --from=builder /build/target/release/videnoa /usr/local/bin/videnoa
 
 COPY --from=ort-download /ort-lib/ /usr/local/lib/
+COPY --from=ort-download /ort-licenses/ /usr/share/licenses/onnxruntime/
 COPY --from=trt-download /trt-lib/ /usr/local/lib/
+COPY --from=trt-download /trt-licenses/ /usr/share/licenses/tensorrt/
 
 RUN ldconfig
 
