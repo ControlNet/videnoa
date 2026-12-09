@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Duration;
 
 use crate::persistence::WorkerRecord;
 use crate::recovery::StagePermit;
@@ -14,6 +15,8 @@ pub(super) enum ProbeOutcome {
         catalog: CompatibilityCatalog,
         /// Whether the catalog was fetched now rather than taken from the cache.
         fetched: bool,
+        /// Monotonic cache timestamp recorded when this probe started.
+        observed_at: Duration,
     },
     Failed {
         worker: WorkerRecord,
@@ -76,6 +79,7 @@ impl ProbeFailure {
 pub(super) async fn probe(
     record: WorkerRecord,
     cached: Option<CompatibilityCatalog>,
+    observed_at: Duration,
     settings: RuntimeSettings,
     limits: PayloadLimits,
     // Held only while the probe runs: a finished probe waiting to be joined
@@ -137,6 +141,7 @@ pub(super) async fn probe(
         worker,
         catalog,
         fetched,
+        observed_at,
     }
 }
 

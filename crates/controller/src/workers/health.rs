@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
+use tokio::time::sleep;
 
 use crate::domain::{WorkerCapabilities, WorkerId};
 use crate::operations::EventHub;
@@ -74,7 +74,6 @@ impl WorkerHealthService {
         let cancellation = self.shutdown.cancellation_token();
         let mut cadence = self.health_cadence();
         let mut cache = CapabilityCache::new(SystemClock::new(), cadence);
-        let mut poll = ticker(cadence);
 
         loop {
             // The cadence is a live setting: follow it, and keep the catalog
@@ -83,17 +82,20 @@ impl WorkerHealthService {
             if live != cadence {
                 cadence = live;
                 cache = CapabilityCache::new(SystemClock::new(), cadence);
-                poll = ticker(cadence);
             }
-            self.refresh_due(&mut cache).await?;
+            let delay = self.refresh_due(&mut cache, cadence).await?;
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
             tokio::select! {
+                biased;
                 () = cancellation.cancelled() => return Ok(()),
                 received = self.wakeups.recv() => {
                     if matches!(received, Err(broadcast::error::RecvError::Closed)) {
                         return Ok(());
                     }
                 }
-                _ = poll.tick() => {}
+                () = sleep(delay) => {}
             }
         }
     }
@@ -101,18 +103,21 @@ impl WorkerHealthService {
     async fn refresh_due(
         &mut self,
         cache: &mut CapabilityCache<SystemClock>,
-    ) -> Result<(), WorkerHealthError> {
+        cadence: Duration,
+    ) -> Result<Duration, WorkerHealthError> {
         let now = Utc::now();
         let workers = self.store.workers().await?;
         self.authentication_blocks
             .retain(|id, _| workers.iter().any(|worker| worker.id == *id));
         let mut pending: VecDeque<_> = workers
-            .into_iter()
+            .iter()
             .filter(|worker| match self.authentication_blocks.get(&worker.id) {
                 Some(version) => worker.enabled && *version != worker.version,
                 None => due(worker, now),
             })
+            .cloned()
             .collect();
+        let probed_any = !pending.is_empty();
         let mut probes = JoinSet::new();
         while !pending.is_empty() || !probes.is_empty() {
             while probes.len() < MAX_CONCURRENT_PROBES {
@@ -130,9 +135,10 @@ impl WorkerHealthService {
                     );
                 }
                 let cached = cache.catalog(&worker.api_url);
+                let observed_at = cache.now();
                 let settings = self.runtime_settings.clone();
                 let limits = self.payload_limits;
-                probes.spawn(probe(worker, cached, settings, limits, stage));
+                probes.spawn(probe(worker, cached, observed_at, settings, limits, stage));
             }
             let Some(joined) = probes.join_next().await else {
                 break;
@@ -140,7 +146,17 @@ impl WorkerHealthService {
             let outcome = joined?;
             self.persist(outcome, cache, Utc::now()).await?;
         }
-        Ok(())
+        let workers = if probed_any {
+            self.store.workers().await?
+        } else {
+            workers
+        };
+        Ok(next_wakeup_delay(
+            &workers,
+            &self.authentication_blocks,
+            Utc::now(),
+            cadence,
+        ))
     }
 
     async fn persist(
@@ -171,6 +187,7 @@ impl WorkerHealthService {
                 worker,
                 catalog,
                 fetched,
+                observed_at,
             } => (
                 WorkerHealthUpdate {
                     id: worker.id,
@@ -195,7 +212,7 @@ impl WorkerHealthService {
                 },
                 // Re-inserting a cached catalog would renew its lifetime, so
                 // it would never be fetched again.
-                fetched.then_some(catalog),
+                fetched.then_some((catalog, observed_at)),
             ),
             ProbeOutcome::Failed { worker, failure } => {
                 cache.invalidate(&worker.api_url, failure.invalidation());
@@ -242,8 +259,8 @@ impl WorkerHealthService {
                 } else if !record.online {
                     tracing::warn!(worker_id = %record.id, retry_count = record.health_retry_count, next_check_at = ?record.next_health_check_at, "Worker unavailable; health check will retry");
                 }
-                if let Some(catalog) = catalog {
-                    cache.insert(&record.api_url, catalog);
+                if let Some((catalog, observed_at)) = catalog {
+                    cache.insert_at(&record.api_url, catalog, observed_at);
                 }
                 Ok(())
             }
@@ -264,11 +281,28 @@ impl WorkerHealthService {
     }
 }
 
-/// Ticks every `cadence`, starting one `cadence` from now.
-fn ticker(cadence: Duration) -> Interval {
-    let mut poll = interval_at(Instant::now() + cadence, cadence);
-    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    poll
+/// Computes the delay until the earliest enabled, non-blocked worker becomes due,
+/// bounded above by `cadence` so live cadence reductions are still observed.
+fn next_wakeup_delay(
+    workers: &[WorkerRecord],
+    authentication_blocks: &HashMap<WorkerId, u64>,
+    now: DateTime<Utc>,
+    cadence: Duration,
+) -> Duration {
+    workers
+        .iter()
+        .filter(|worker| worker.enabled)
+        .filter(|worker| {
+            authentication_blocks
+                .get(&worker.id)
+                .is_none_or(|version| *version != worker.version)
+        })
+        .map(|worker| match worker.next_health_check_at {
+            None => Duration::ZERO,
+            Some(target) => (target - now).to_std().unwrap_or(Duration::ZERO),
+        })
+        .min()
+        .map_or(cadence, |delay| delay.min(cadence))
 }
 
 fn due(worker: &WorkerRecord, now: DateTime<Utc>) -> bool {
@@ -293,9 +327,126 @@ fn retry(worker: &WorkerRecord, settings: &RuntimeSettings) -> (u32, Duration) {
     (retry_count, Duration::from_secs(seconds))
 }
 
+/// Computes the next health check timestamp, rounding any sub-millisecond remainder
+/// up to the next millisecond so SQLite millisecond storage never moves a deadline
+/// earlier than `now + delay`.
 fn deadline(now: DateTime<Utc>, delay: Duration) -> Result<DateTime<Utc>, WorkerHealthError> {
-    now.checked_add_signed(
-        chrono::Duration::from_std(delay).map_err(|_| WorkerHealthError::DeadlineRange)?,
-    )
-    .ok_or(WorkerHealthError::DeadlineRange)
+    let target = now
+        .checked_add_signed(
+            chrono::Duration::from_std(delay).map_err(|_| WorkerHealthError::DeadlineRange)?,
+        )
+        .ok_or(WorkerHealthError::DeadlineRange)?;
+    let sub_ms_nanos = target.timestamp_subsec_nanos() % 1_000_000;
+    if sub_ms_nanos == 0 {
+        Ok(target)
+    } else {
+        target
+            .checked_add_signed(chrono::Duration::nanoseconds(i64::from(
+                1_000_000 - sub_ms_nanos,
+            )))
+            .ok_or(WorkerHealthError::DeadlineRange)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use chrono::{DateTime, Utc};
+
+    use crate::domain::{ComputeSlots, WorkerApiUrl, WorkerCapabilities, WorkerId, WorkerName};
+    use crate::persistence::WorkerRecord;
+
+    use super::{deadline, next_wakeup_delay};
+
+    fn worker(
+        enabled: bool,
+        version: u64,
+        next_health_check_at: Option<DateTime<Utc>>,
+    ) -> WorkerRecord {
+        let now = DateTime::from_timestamp_millis(1_700_000_000_000).expect("timestamp");
+        WorkerRecord {
+            id: WorkerId::random(),
+            name: WorkerName::new("worker"),
+            api_url: WorkerApiUrl::parse("http://127.0.0.1:3000").expect("url"),
+            password: None,
+            enabled,
+            compute_slots: ComputeSlots::try_from(1).expect("slot"),
+            version,
+            online: true,
+            capabilities: WorkerCapabilities {
+                workflows: Vec::new(),
+                invalid_workflows: Vec::new(),
+                refreshed_at: None,
+            },
+            last_seen_at: Some(now),
+            last_assigned_at: None,
+            health_retry_count: 0,
+            next_health_check_at,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn next_wakeup_delay_targets_earliest_due_worker_without_waiting_another_cadence() {
+        let now = DateTime::from_timestamp_millis(1_700_000_000_000).expect("timestamp");
+        let cadence = Duration::from_secs(10);
+        let blocks = HashMap::new();
+
+        // No workers -> fall back to full cadence.
+        assert_eq!(next_wakeup_delay(&[], &blocks, now, cadence), cadence);
+
+        // Disabled worker is ignored.
+        let disabled = worker(false, 1, Some(now + chrono::Duration::milliseconds(50)));
+        assert_eq!(
+            next_wakeup_delay(&[disabled], &blocks, now, cadence),
+            cadence
+        );
+
+        // A worker whose deadline is 15 ms past a tick only waits 15 ms, not 10 s.
+        let slightly_after = worker(true, 1, Some(now + chrono::Duration::milliseconds(15)));
+        let later = worker(true, 1, Some(now + chrono::Duration::seconds(9)));
+        assert_eq!(
+            next_wakeup_delay(&[later, slightly_after], &blocks, now, cadence),
+            Duration::from_millis(15)
+        );
+
+        // Long retry backoff is bounded by cadence so live settings updates still run.
+        let backed_off = worker(true, 1, Some(now + chrono::Duration::seconds(60)));
+        assert_eq!(
+            next_wakeup_delay(&[backed_off], &blocks, now, cadence),
+            cadence
+        );
+
+        // Auth-blocked workers at the blocked version are skipped; edited versions wake at once.
+        let blocked = worker(true, 2, None);
+        let mut auth_blocks = HashMap::from([(blocked.id, 2)]);
+        assert_eq!(
+            next_wakeup_delay(std::slice::from_ref(&blocked), &auth_blocks, now, cadence),
+            cadence
+        );
+        auth_blocks.insert(blocked.id, 1);
+        assert_eq!(
+            next_wakeup_delay(&[blocked], &auth_blocks, now, cadence),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn deadline_rounds_up_submillisecond_remainder() {
+        let exact = DateTime::from_timestamp(1_700_000_000, 5_000_000).expect("timestamp");
+        assert_eq!(
+            deadline(exact, Duration::from_secs(10)).expect("deadline"),
+            DateTime::from_timestamp(1_700_000_010, 5_000_000).expect("timestamp")
+        );
+
+        let fractional = DateTime::from_timestamp(1_700_000_000, 5_200_000).expect("timestamp");
+        assert_eq!(
+            deadline(fractional, Duration::from_secs(10)).expect("deadline"),
+            DateTime::from_timestamp(1_700_000_010, 6_000_000).expect("timestamp")
+        );
+    }
 }

@@ -71,8 +71,22 @@ impl<C: MonotonicClock> CapabilityCache<C> {
         }
     }
 
+    pub(crate) fn now(&self) -> Duration {
+        self.clock.now()
+    }
+
     pub fn insert(&mut self, worker: &WorkerApiUrl, catalog: CompatibilityCatalog) {
-        let expires_at = self.clock.now().saturating_add(self.ttl);
+        let now = self.clock.now();
+        self.insert_at(worker, catalog, now);
+    }
+
+    pub(crate) fn insert_at(
+        &mut self,
+        worker: &WorkerApiUrl,
+        catalog: CompatibilityCatalog,
+        observed_at: Duration,
+    ) {
+        let expires_at = observed_at.saturating_add(self.ttl);
         self.entries.insert(
             worker.as_url().as_str().to_owned(),
             CacheEntry {

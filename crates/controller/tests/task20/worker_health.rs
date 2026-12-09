@@ -537,3 +537,72 @@ async fn lowered_health_cadence_still_refreshes_the_catalog() -> TestResult {
     health.await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_health_probes_run_every_health_seconds_not_double() -> TestResult {
+    // Given: a health service started with a 2 s cadence against one idle online worker.
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let registered = fixture.register_worker(&worker, "idle-cadence").await?;
+    fixture.crash().await?;
+    sqlx::query("UPDATE workers SET next_health_check_at_ms = NULL WHERE id = ?")
+        .bind(registered.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    let scheduler = videnoa_controller::scheduler::Scheduler::load(fixture.store.clone())?;
+    let settings = fixture.store.config_manager().settings()?;
+    let mut timeouts = settings.timeouts;
+    timeouts.health_seconds = 2;
+    scheduler
+        .update_settings(videnoa_controller::persistence::SettingsUpdate {
+            expected_version: settings.version,
+            scheduler: settings.scheduler,
+            timeouts,
+            retry: settings.retry,
+            updated_at: chrono::Utc::now(),
+        })
+        .await?;
+    let initial_health = worker.counters().await.get(Route::Health);
+    let initial_workflows = worker.counters().await.get(Route::Workflows);
+    let shutdown = videnoa_controller::recovery::ShutdownCoordinator::new();
+    let events = videnoa_controller::operations::EventHub::new();
+    let service = videnoa_controller::workers::WorkerHealthService::new(
+        fixture.store.clone(),
+        scheduler.runtime_settings().clone(),
+        videnoa_controller::remote::PayloadLimits::new(1024 * 1024, 4096)?,
+        shutdown.clone(),
+        &events,
+    );
+    let health = tokio::spawn(service.run());
+
+    // When: the initial probe completes and two more cadences elapse.
+    wait_for(|| async {
+        (worker.counters().await.get(Route::Health) > initial_health).then_some(())
+    })
+    .await?;
+    let after_first_health = worker.counters().await.get(Route::Health);
+    let after_first_workflows = worker.counters().await.get(Route::Workflows);
+    assert!(after_first_workflows > initial_workflows);
+
+    // Then: two additional health probes and catalog refreshes complete well before 2 x 2 x 2 s.
+    tokio::time::timeout(Duration::from_millis(5_800), async {
+        loop {
+            let counters = worker.counters().await;
+            if counters.get(Route::Health) >= after_first_health + 2
+                && counters.get(Route::Workflows) >= after_first_workflows + 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::other(
+            "idle health probes did not run at the configured health_seconds cadence",
+        )
+    })?;
+    shutdown.stop_stage_intake();
+    health.await??;
+    Ok(())
+}
