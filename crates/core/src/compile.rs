@@ -54,6 +54,9 @@ pub struct AfterStreamNodes {
 impl AfterStreamNodes {
     /// Runs the nodes in execution order. Call it only after the stream has
     /// finished successfully; a node's error is the run's error.
+    ///
+    /// Once the sink has published its output, a late cancel can no longer undo
+    /// the job, so these nodes run with cancellation cleared.
     pub fn run(
         mut self,
         graph: &PipelineGraph,
@@ -61,14 +64,22 @@ impl AfterStreamNodes {
         exec_ctx: &ExecutionContext,
         mut node_debug_callback: Option<&mut NodeDebugEventCallback<'_>>,
     ) -> Result<()> {
+        let post_publish_ctx = ExecutionContext {
+            total_frames: exec_ctx.total_frames,
+            current_frame: exec_ctx.current_frame,
+            executing_workflows: exec_ctx.executing_workflows.clone(),
+            nesting_depth: exec_ctx.nesting_depth,
+            cancellation: None,
+            scratch: exec_ctx.scratch.clone(),
+            staged_output_hook: exec_ctx.staged_output_hook.clone(),
+        };
         for node_idx in self.order {
-            exec_ctx.check_cancelled()?;
             execute_scalar_node(
                 graph,
                 registry,
                 node_idx,
                 &mut self.outputs_by_node,
-                exec_ctx,
+                &post_publish_ctx,
                 &mut node_debug_callback,
             )?;
         }
@@ -1937,5 +1948,130 @@ mod tests {
         assert!(events
             .iter()
             .all(|event| event.value_preview == "preview-value"));
+    }
+
+    #[test]
+    fn after_stream_nodes_ignore_late_cancellation_and_preserve_execution_context() {
+        use std::sync::{Arc, Mutex};
+
+        struct ContextRecorderNode {
+            seen: Arc<Mutex<Vec<(u32, bool, bool)>>>,
+        }
+
+        impl Node for ContextRecorderNode {
+            fn node_type(&self) -> &str {
+                "context_recorder"
+            }
+
+            fn input_ports(&self) -> Vec<PortDefinition> {
+                vec![PortDefinition {
+                    name: "path".to_string(),
+                    port_type: PortType::Path,
+                    required: true,
+                    default_value: None,
+                }]
+            }
+
+            fn output_ports(&self) -> Vec<PortDefinition> {
+                vec![]
+            }
+
+            fn execute(
+                &mut self,
+                _inputs: &HashMap<String, PortData>,
+                ctx: &ExecutionContext,
+            ) -> Result<HashMap<String, PortData>> {
+                ctx.check_cancelled()?;
+                self.seen.lock().unwrap().push((
+                    ctx.nesting_depth,
+                    ctx.cancellation.is_none(),
+                    ctx.staged_output_hook.is_some(),
+                ));
+                Ok(HashMap::new())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = build_video_registry();
+        let seen_clone = Arc::clone(&seen);
+        registry.register("context_recorder", move |_| {
+            Ok(Box::new(ContextRecorderNode {
+                seen: Arc::clone(&seen_clone),
+            }))
+        });
+
+        let source_file = tempfile::NamedTempFile::new().unwrap();
+        let output_path = source_file.path().with_extension("out.mkv");
+        let mut graph = PipelineGraph::new();
+        graph
+            .add_node(NodeInstance {
+                id: "source".to_string(),
+                node_type: "mock_source".to_string(),
+                params: HashMap::new(),
+            })
+            .unwrap();
+        graph
+            .add_node(NodeInstance {
+                id: "sink".to_string(),
+                node_type: "VideoOutput".to_string(),
+                params: HashMap::from([
+                    (
+                        "source_path".to_string(),
+                        serde_json::json!(source_file.path()),
+                    ),
+                    ("output_path".to_string(), serde_json::json!(output_path)),
+                ]),
+            })
+            .unwrap();
+        graph
+            .add_node(NodeInstance {
+                id: "after".to_string(),
+                node_type: "context_recorder".to_string(),
+                params: HashMap::new(),
+            })
+            .unwrap();
+        graph
+            .add_connection(
+                "source",
+                PortConnection {
+                    source_port: "frames".to_string(),
+                    target_port: "frames".to_string(),
+                    port_type: PortType::VideoFrames,
+                },
+                "sink",
+            )
+            .unwrap();
+        graph
+            .add_connection(
+                "sink",
+                PortConnection {
+                    source_port: "output_path".to_string(),
+                    target_port: "path".to_string(),
+                    port_type: PortType::Path,
+                },
+                "after",
+            )
+            .unwrap();
+
+        let compile_ctx = MockCompileContext::new(1);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let exec_ctx = ExecutionContext {
+            nesting_depth: 2,
+            cancellation: Some(cancel_rx),
+            staged_output_hook: Some(crate::node::StagedOutputHook::new(|_| Ok(()))),
+            ..Default::default()
+        };
+        let compiled =
+            compile_graph_with_execution_context(&graph, &registry, &compile_ctx, &exec_ctx, None)
+                .expect("pipeline should compile before cancel");
+
+        // Cancel arrives after publication.
+        cancel_tx.send_replace(true);
+        compiled
+            .after_stream
+            .run(&graph, &registry, &exec_ctx, None)
+            .expect("after-stream nodes must run even when cancelled after publication");
+
+        assert_eq!(*seen.lock().unwrap(), vec![(2, true, true)]);
     }
 }

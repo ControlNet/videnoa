@@ -1249,6 +1249,7 @@ mod tests {
     /// A "done" notification: records whether the path it is given exists.
     struct ObserveOutputNode {
         observations: Observations,
+        cancel_on_execute: Option<tokio::sync::watch::Sender<bool>>,
     }
 
     impl Node for ObserveOutputNode {
@@ -1285,12 +1286,16 @@ mod tests {
         fn execute(
             &mut self,
             inputs: &HashMap<String, PortData>,
-            _ctx: &ExecutionContext,
+            ctx: &ExecutionContext,
         ) -> Result<HashMap<String, PortData>> {
+            ctx.check_cancelled()?;
             let Some(PortData::Path(path)) = inputs.get("path") else {
                 bail!("missing path");
             };
             self.observations.lock().unwrap().push(path.exists());
+            if let Some(cancel) = &self.cancel_on_execute {
+                cancel.send_replace(true);
+            }
             if matches!(inputs.get("fail"), Some(PortData::Bool(true))) {
                 bail!("notification endpoint refused the request");
             }
@@ -1301,15 +1306,36 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    enum SinkCancelTiming {
+        OnFirstFrame(tokio::sync::watch::Sender<bool>),
+        BeforePublish(tokio::sync::watch::Sender<bool>),
+        AfterPublish(tokio::sync::watch::Sender<bool>),
+    }
+
     /// Publishes its output file when the stream finishes, unless cancelled.
     struct PublishingSink {
         path: PathBuf,
-        cancel_on_first_frame: Option<tokio::sync::watch::Sender<bool>>,
+        cancel: Option<SinkCancelTiming>,
+    }
+
+    impl PublishingSink {
+        fn cancel_and_wait(
+            cancel: &tokio::sync::watch::Sender<bool>,
+            cancelled: &std::sync::atomic::AtomicBool,
+        ) {
+            cancel.send_replace(true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "cancel was not seen");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 
     impl FrameSink for PublishingSink {
         fn write_frame(&mut self, _frame: &Frame) -> Result<()> {
-            if let Some(cancel) = &self.cancel_on_first_frame {
+            if let Some(SinkCancelTiming::OnFirstFrame(cancel)) = &self.cancel {
                 cancel.send_replace(true);
             }
             Ok(())
@@ -1324,6 +1350,22 @@ mod tests {
             &mut self,
             cancelled: &std::sync::atomic::AtomicBool,
         ) -> Result<crate::streaming_executor::SinkFinish> {
+            match self.cancel.clone() {
+                // If all three frames drained before the async cancel watcher
+                // polled, wait for it here so OnFirstFrame stays a pre-publish
+                // cancel rather than racing into a published output.
+                Some(SinkCancelTiming::OnFirstFrame(cancel))
+                | Some(SinkCancelTiming::BeforePublish(cancel)) => {
+                    Self::cancel_and_wait(&cancel, cancelled);
+                    return Ok(crate::streaming_executor::SinkFinish::Discarded);
+                }
+                Some(SinkCancelTiming::AfterPublish(cancel)) => {
+                    self.finish()?;
+                    Self::cancel_and_wait(&cancel, cancelled);
+                    return Ok(crate::streaming_executor::SinkFinish::Published);
+                }
+                None => {}
+            }
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(crate::streaming_executor::SinkFinish::Discarded);
             }
@@ -1335,7 +1377,7 @@ mod tests {
     #[derive(Default)]
     struct StreamCompileContext {
         fail_decoding_at: Option<usize>,
-        cancel_on_first_frame: Option<tokio::sync::watch::Sender<bool>>,
+        cancel: Option<SinkCancelTiming>,
     }
 
     impl CompileContext for StreamCompileContext {
@@ -1370,7 +1412,7 @@ mod tests {
             };
             Ok(Box::new(PublishingSink {
                 path: path.clone(),
-                cancel_on_first_frame: self.cancel_on_first_frame.clone(),
+                cancel: self.cancel.clone(),
             }))
         }
 
@@ -1443,6 +1485,13 @@ mod tests {
     }
 
     fn stream_registry(observations: &Observations) -> NodeRegistry {
+        stream_registry_with_cancel(observations, None)
+    }
+
+    fn stream_registry_with_cancel(
+        observations: &Observations,
+        cancel_on_execute: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> NodeRegistry {
         let mut registry = NodeRegistry::new();
         registry.register("frame_source", |_| Ok(Box::new(FrameSourceNode)));
         registry.register("publishing_sink", |_| Ok(Box::new(PublishingSinkNode)));
@@ -1450,6 +1499,7 @@ mod tests {
         registry.register("observe_output", move |_| {
             Ok(Box::new(ObserveOutputNode {
                 observations: observations.clone(),
+                cancel_on_execute: cancel_on_execute.clone(),
             }))
         });
         registry
@@ -1518,7 +1568,7 @@ mod tests {
         let graph = graph_notifying_on_output(&output, false);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let compile_ctx = StreamCompileContext {
-            cancel_on_first_frame: Some(cancel_tx),
+            cancel: Some(SinkCancelTiming::OnFirstFrame(cancel_tx)),
             ..Default::default()
         };
 
@@ -1526,6 +1576,73 @@ mod tests {
             .expect_err("a cancelled stream must not complete");
 
         assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(!output.exists());
+        assert!(observations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_after_publication_runs_downstream_nodes_and_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("out.mkv");
+        let observations = Observations::default();
+        let registry = stream_registry(&observations);
+        let graph = graph_notifying_on_output(&output, false);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let compile_ctx = StreamCompileContext {
+            cancel: Some(SinkCancelTiming::AfterPublish(cancel_tx)),
+            ..Default::default()
+        };
+
+        run_stream(&graph, &registry, &compile_ctx, Some(cancel_rx))
+            .expect("a cancel after publication must not cancel the job");
+
+        assert!(output.exists(), "published output must remain in place");
+        assert_eq!(
+            *observations.lock().unwrap(),
+            vec![true, true],
+            "downstream nodes must run once the output is published"
+        );
+    }
+
+    #[test]
+    fn cancel_during_after_stream_nodes_does_not_cancel_published_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("out.mkv");
+        let observations = Observations::default();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let registry = stream_registry_with_cancel(&observations, Some(cancel_tx));
+        let graph = graph_notifying_on_output(&output, false);
+
+        run_stream(
+            &graph,
+            &registry,
+            &StreamCompileContext::default(),
+            Some(cancel_rx),
+        )
+        .expect("a cancel arriving while post-stream nodes run must not cancel the published job");
+
+        assert!(output.exists());
+        assert_eq!(*observations.lock().unwrap(), vec![true, true]);
+    }
+
+    #[test]
+    fn cancel_before_publication_discards_output_and_skips_downstream_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("out.mkv");
+        let observations = Observations::default();
+        let registry = stream_registry(&observations);
+        let graph = graph_notifying_on_output(&output, false);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let compile_ctx = StreamCompileContext {
+            cancel: Some(SinkCancelTiming::BeforePublish(cancel_tx)),
+            ..Default::default()
+        };
+
+        let err = run_stream(&graph, &registry, &compile_ctx, Some(cancel_rx))
+            .expect_err("a cancel before publication must cancel the job");
+
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(!output.exists());
         assert!(observations.lock().unwrap().is_empty());
     }
 
