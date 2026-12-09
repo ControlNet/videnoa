@@ -37,6 +37,36 @@ const DEFAULT_TILE_OVERLAP: usize = 16;
 /// Model requires spatial dimensions to be multiples of this.
 const PAD_ALIGN: usize = 4;
 
+/// The largest width or height a SuperResolution output frame may have
+/// (matches `MAX_RESCALED_SIDE` in `nodes/rescale.rs`).
+const MAX_SUPERRES_OUTPUT_SIDE: usize = 16384;
+
+/// Validates `height * scale` and `width * scale` against zero, overflow, and
+/// [`MAX_SUPERRES_OUTPUT_SIDE`] before allocating output buffers.
+fn checked_output_dimensions(height: usize, width: usize, scale: usize) -> Result<(usize, usize)> {
+    if scale == 0 {
+        bail!("SuperResolution scale must be positive, got 0");
+    }
+    if height == 0 || width == 0 {
+        bail!("SuperResolution input dimensions must be positive, got {width}x{height}");
+    }
+    match (height.checked_mul(scale), width.checked_mul(scale)) {
+        (Some(out_h), Some(out_w))
+            if out_h <= MAX_SUPERRES_OUTPUT_SIDE && out_w <= MAX_SUPERRES_OUTPUT_SIDE =>
+        {
+            Ok((out_h, out_w))
+        }
+        (Some(out_h), Some(out_w)) => bail!(
+            "SuperResolution output dimensions {out_w}x{out_h} from {width}x{height} \
+             (scale={scale}) exceed {MAX_SUPERRES_OUTPUT_SIDE} pixels per side"
+        ),
+        _ => bail!(
+            "SuperResolution output dimensions from {width}x{height} (scale={scale}) \
+             exceed {MAX_SUPERRES_OUTPUT_SIDE} pixels per side"
+        ),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct InferenceShape {
     height: usize,
@@ -414,10 +444,9 @@ impl FrameProcessor for SuperResInference {
             3 * h * w,
             data.len()
         );
+        let (out_h, out_w) = checked_output_dimensions(h, w, self.scale)?;
         let padded_h = h + pad_amount(h);
         let padded_w = w + pad_amount(w);
-        let out_h = h * self.scale;
-        let out_w = w * self.scale;
 
         // Aligned frames feed the model straight from the frame buffer.
         let padded = if (padded_h, padded_w) == (h, w) {
@@ -666,7 +695,11 @@ impl Node for SuperResNode {
         };
 
         if let Some(PortData::Int(s)) = inputs.get("scale") {
-            self.scale = *s as u32;
+            if *s <= 0 {
+                bail!("scale must be positive, got {s}");
+            }
+            self.scale =
+                u32::try_from(*s).map_err(|_| anyhow::anyhow!("scale {s} is out of range"))?;
         }
         if let Some(native_scale) = builtin_model_scale(&model_path) {
             if native_scale != self.scale {
@@ -680,7 +713,11 @@ impl Node for SuperResNode {
         }
 
         if let Some(PortData::Int(t)) = inputs.get("tile_size") {
-            self.tile_size = *t as u32;
+            if *t < 0 {
+                bail!("tile_size must be non-negative, got {t}");
+            }
+            self.tile_size =
+                u32::try_from(*t).map_err(|_| anyhow::anyhow!("tile_size {t} is out of range"))?;
         }
 
         if let Some(PortData::Str(b)) = inputs.get("backend") {
@@ -775,6 +812,8 @@ impl FrameProcessor for SuperResNode {
                 let tile_size = self.tile_size as usize;
                 let in_name = self.input_name.as_deref().unwrap_or("image.1");
                 let out_name = self.output_name.as_deref().unwrap_or("image");
+                let (out_h, out_w) =
+                    checked_output_dimensions(height as usize, width as usize, scale)?;
 
                 if self.is_fp16_model {
                     let (input_f16, orig_h, orig_w) = cpu_rgb_to_f16_nchw_into(
@@ -813,9 +852,6 @@ impl FrameProcessor for SuperResNode {
                             out_name,
                         )?
                     };
-
-                    let out_h = orig_h * scale;
-                    let out_w = orig_w * scale;
 
                     if self.emit_tensor {
                         let owned_contig;
@@ -877,8 +913,6 @@ impl FrameProcessor for SuperResNode {
                         )?
                     };
 
-                    let out_h = orig_h * scale;
-                    let out_w = orig_w * scale;
                     let out_data = nchw_to_cpu_rgb(&output_array, out_h, out_w)?;
 
                     Ok(Frame::CpuRgb {
@@ -900,6 +934,7 @@ impl FrameProcessor for SuperResNode {
                 let out_name = self.output_name.as_deref().unwrap_or("image");
                 let h = height as usize;
                 let w = width as usize;
+                let (out_h, out_w) = checked_output_dimensions(h, w, scale)?;
                 let shape = InferenceShape {
                     height: h,
                     width: w,
@@ -932,9 +967,6 @@ impl FrameProcessor for SuperResNode {
                             out_name,
                         )?
                     };
-
-                    let out_h = h * scale;
-                    let out_w = w * scale;
 
                     if self.emit_tensor {
                         let owned_contig;
@@ -977,8 +1009,6 @@ impl FrameProcessor for SuperResNode {
                         run_single_inference(&session_arc, &padded, shape, use_iobinding, bindings)?
                     };
 
-                    let out_h = h * scale;
-                    let out_w = w * scale;
                     let out_data = nchw_to_cpu_rgb(&output_array, out_h, out_w)?;
 
                     Ok(Frame::CpuRgb {
@@ -1420,6 +1450,7 @@ fn run_single_inference(
     use_iobinding: bool,
     bindings: ModelBindings<'_>,
 ) -> Result<Array4<f32>> {
+    let (out_h, out_w) = checked_output_dimensions(shape.height, shape.width, shape.scale)?;
     let output_owned = {
         let mut session = session_arc.lock().unwrap();
         if use_iobinding {
@@ -1438,9 +1469,6 @@ fn run_single_inference(
     check_output_scale(padded_h, padded_w, output_owned.shape(), shape.scale)?;
     let pad_h = padded_h - shape.height;
     let pad_w = padded_w - shape.width;
-
-    let out_h = shape.height * shape.scale;
-    let out_w = shape.width * shape.scale;
 
     if pad_h > 0 || pad_w > 0 {
         let cropped = output_owned
@@ -1472,8 +1500,13 @@ fn check_output_scale(
         output_shape.len() == 4 && output_shape[0] == 1 && output_shape[1] == 3,
         "SuperResolution: expected model output shape [1, 3, H, W], got {output_shape:?}"
     );
+    anyhow::ensure!(
+        input_h > 0 && input_w > 0,
+        "SuperResolution: input dimensions must be positive, got {input_w}x{input_h}"
+    );
     let (output_h, output_w) = (output_shape[2], output_shape[3]);
-    if output_h == input_h * scale && output_w == input_w * scale {
+    if input_h.checked_mul(scale) == Some(output_h) && input_w.checked_mul(scale) == Some(output_w)
+    {
         return Ok(());
     }
     if output_h % input_h == 0
@@ -1557,24 +1590,24 @@ fn tile_spans(len: usize, padded_len: usize, tile_size: usize, overlap: usize) -
         .collect()
 }
 
-fn run_tiled_inference(
-    session_arc: &Arc<Mutex<Session>>,
+fn run_tiled_f32_with<F, A>(
     input: &Array4<f32>,
     shape: InferenceShape,
     tile_size: usize,
-    use_iobinding: bool,
-    bindings: ModelBindings<'_>,
-) -> Result<Array4<f32>> {
-    let out_h = shape.height * shape.scale;
-    let out_w = shape.width * shape.scale;
-    let mut output = Array4::<f32>::zeros((1, 3, out_h, out_w));
-
+    mut run_tile: F,
+    mut alloc_output: A,
+) -> Result<Array4<f32>>
+where
+    F: FnMut(Array4<f32>) -> Result<ndarray::ArrayD<f32>>,
+    A: FnMut(usize, usize) -> Array4<f32>,
+{
     let overlap = DEFAULT_TILE_OVERLAP;
     let step = tile_size.saturating_sub(overlap * 2);
     if step == 0 {
         bail!("tile_size ({tile_size}) is too small for overlap ({overlap})");
     }
 
+    let (out_h, out_w) = checked_output_dimensions(shape.height, shape.width, shape.scale)?;
     let padded_h = input.shape()[2];
     let padded_w = input.shape()[3];
 
@@ -1585,6 +1618,7 @@ fn run_tiled_inference(
 
     let row_spans = tile_spans(shape.height, padded_h, tile_size, overlap);
     let col_spans = tile_spans(shape.width, padded_w, tile_size, overlap);
+    let mut output: Option<Array4<f32>> = None;
     for rows in &row_spans {
         for cols in &col_spans {
             let (y, in_y0, in_y1) = (rows.start, rows.in0, rows.in1);
@@ -1613,24 +1647,9 @@ fn run_tiled_inference(
             };
 
             let (tile_in_h, tile_in_w) = (tile_input.shape()[2], tile_input.shape()[3]);
-            let tile_output_owned = {
-                let mut session = session_arc.lock().unwrap();
-                if use_iobinding {
-                    let input_tensor = Tensor::from_array(tile_input)?;
-                    run_with_iobinding(
-                        &mut session,
-                        bindings.input,
-                        &input_tensor,
-                        bindings.output,
-                    )?
-                } else {
-                    let input_tensor = Tensor::from_array(tile_input)?;
-                    let outputs = session.run(ort::inputs![bindings.input => &input_tensor])?;
-                    let output_view = outputs[bindings.output].try_extract_array::<f32>()?;
-                    output_view.to_owned()
-                }
-            };
+            let tile_output_owned = run_tile(tile_input)?;
             check_output_scale(tile_in_h, tile_in_w, tile_output_owned.shape(), shape.scale)?;
+            let output = output.get_or_insert_with(|| alloc_output(out_h, out_w));
 
             let out_y0 = y * shape.scale;
             let out_x0 = x * shape.scale;
@@ -1658,7 +1677,35 @@ fn run_tiled_inference(
         }
     }
 
-    Ok(output)
+    output.ok_or_else(|| anyhow::anyhow!("tiled inference produced no tiles"))
+}
+
+fn run_tiled_inference(
+    session_arc: &Arc<Mutex<Session>>,
+    input: &Array4<f32>,
+    shape: InferenceShape,
+    tile_size: usize,
+    use_iobinding: bool,
+    bindings: ModelBindings<'_>,
+) -> Result<Array4<f32>> {
+    run_tiled_f32_with(
+        input,
+        shape,
+        tile_size,
+        |tile_input| {
+            let mut session = session_arc.lock().unwrap();
+            if use_iobinding {
+                let input_tensor = Tensor::from_array(tile_input)?;
+                run_with_iobinding(&mut session, bindings.input, &input_tensor, bindings.output)
+            } else {
+                let input_tensor = Tensor::from_array(tile_input)?;
+                let outputs = session.run(ort::inputs![bindings.input => &input_tensor])?;
+                let output_view = outputs[bindings.output].try_extract_array::<f32>()?;
+                Ok(output_view.to_owned())
+            }
+        },
+        |out_h, out_w| Array4::<f32>::zeros((1, 3, out_h, out_w)),
+    )
 }
 
 fn run_single_f16_inference(
@@ -1670,6 +1717,7 @@ fn run_single_f16_inference(
     input_name: &str,
     output_name: &str,
 ) -> Result<ndarray::ArrayD<f16>> {
+    let (out_h, out_w) = checked_output_dimensions(orig_h, orig_w, scale)?;
     let output_owned = {
         let mut session = session_arc.lock().unwrap();
         run_direct_fp16_inference(&mut session, input, input_name, output_name)?
@@ -1681,9 +1729,6 @@ fn run_single_f16_inference(
     let pad_h = padded_h - orig_h;
     let pad_w = padded_w - orig_w;
 
-    let out_h = orig_h * scale;
-    let out_w = orig_w * scale;
-
     if pad_h > 0 || pad_w > 0 {
         Ok(output_owned
             .slice(s![.., .., ..out_h, ..out_w])
@@ -1694,23 +1739,24 @@ fn run_single_f16_inference(
     }
 }
 
-fn run_tiled_f16_inference(
-    session_arc: &Arc<Mutex<Session>>,
+fn run_tiled_f16_with<F, A>(
     input: &ndarray::ArrayD<f16>,
     shape: InferenceShape,
     tile_size: usize,
-    bindings: ModelBindings<'_>,
-) -> Result<ndarray::ArrayD<f16>> {
-    let out_h = shape.height * shape.scale;
-    let out_w = shape.width * shape.scale;
-    let mut output = ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, out_h, out_w]), f16::ZERO);
-
+    mut run_tile: F,
+    mut alloc_output: A,
+) -> Result<ndarray::ArrayD<f16>>
+where
+    F: FnMut(ndarray::ArrayD<f16>) -> Result<ndarray::ArrayD<f16>>,
+    A: FnMut(usize, usize) -> ndarray::ArrayD<f16>,
+{
     let overlap = DEFAULT_TILE_OVERLAP;
     let step = tile_size.saturating_sub(overlap * 2);
     if step == 0 {
         bail!("tile_size ({tile_size}) is too small for overlap ({overlap})");
     }
 
+    let (out_h, out_w) = checked_output_dimensions(shape.height, shape.width, shape.scale)?;
     let padded_h = input.shape()[2];
     let padded_w = input.shape()[3];
 
@@ -1721,6 +1767,7 @@ fn run_tiled_f16_inference(
 
     let row_spans = tile_spans(shape.height, padded_h, tile_size, overlap);
     let col_spans = tile_spans(shape.width, padded_w, tile_size, overlap);
+    let mut output: Option<ndarray::ArrayD<f16>> = None;
     for rows in &row_spans {
         for cols in &col_spans {
             let (y, in_y0, in_y1) = (rows.start, rows.in0, rows.in1);
@@ -1743,21 +1790,10 @@ fn run_tiled_f16_inference(
                 raw_tile
             };
 
-            let tile_output_owned = {
-                let mut session = session_arc.lock().unwrap();
-                run_direct_fp16_inference(
-                    &mut session,
-                    &tile_input,
-                    bindings.input,
-                    bindings.output,
-                )?
-            };
-            check_output_scale(
-                tile_input.shape()[2],
-                tile_input.shape()[3],
-                tile_output_owned.shape(),
-                shape.scale,
-            )?;
+            let (tile_in_h, tile_in_w) = (tile_input.shape()[2], tile_input.shape()[3]);
+            let tile_output_owned = run_tile(tile_input)?;
+            check_output_scale(tile_in_h, tile_in_w, tile_output_owned.shape(), shape.scale)?;
+            let output = output.get_or_insert_with(|| alloc_output(out_h, out_w));
 
             let out_y0 = y * shape.scale;
             let out_x0 = x * shape.scale;
@@ -1785,7 +1821,26 @@ fn run_tiled_f16_inference(
         }
     }
 
-    Ok(output)
+    output.ok_or_else(|| anyhow::anyhow!("tiled f16 inference produced no tiles"))
+}
+
+fn run_tiled_f16_inference(
+    session_arc: &Arc<Mutex<Session>>,
+    input: &ndarray::ArrayD<f16>,
+    shape: InferenceShape,
+    tile_size: usize,
+    bindings: ModelBindings<'_>,
+) -> Result<ndarray::ArrayD<f16>> {
+    run_tiled_f16_with(
+        input,
+        shape,
+        tile_size,
+        |tile_input| {
+            let mut session = session_arc.lock().unwrap();
+            run_direct_fp16_inference(&mut session, &tile_input, bindings.input, bindings.output)
+        },
+        |out_h, out_w| ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, out_h, out_w]), f16::ZERO),
+    )
 }
 
 #[cfg(test)]
@@ -2725,6 +2780,378 @@ mod tests {
     fn output_scale_check_rejects_unexpected_rank() {
         let error = check_output_scale(8, 8, &[3, 32, 32], 4).unwrap_err();
         assert!(error.to_string().contains("[1, 3, H, W]"), "{error}");
+    }
+
+    #[test]
+    fn output_scale_check_rejects_overflowing_scale() {
+        let error = check_output_scale(64, 64, &[1, 3, 256, 256], usize::MAX).unwrap_err();
+        assert!(error.to_string().contains("4x"), "{error}");
+    }
+
+    #[test]
+    fn tiled_f32_checks_first_tile_scale_before_allocating_output() {
+        let input = Array4::<f32>::zeros((1, 3, 80, 96));
+        let shape = InferenceShape {
+            height: 80,
+            width: 96,
+            scale: 4,
+        };
+        let mut tile_calls = 0usize;
+        let mut alloc_calls = 0usize;
+
+        let err = run_tiled_f32_with(
+            &input,
+            shape,
+            64,
+            |tile| {
+                tile_calls += 1;
+                let (h, w) = (tile.shape()[2], tile.shape()[3]);
+                // Simulate a 2x model when scale=4 was requested.
+                Ok(ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[
+                    1,
+                    3,
+                    h * 2,
+                    w * 2,
+                ])))
+            },
+            |out_h, out_w| {
+                alloc_calls += 1;
+                Array4::<f32>::zeros((1, 3, out_h, out_w))
+            },
+        )
+        .expect_err("mismatched scale on first tile must fail");
+
+        assert!(err.to_string().contains("2x model"), "{err:#}");
+        assert_eq!(tile_calls, 1, "must fail on the first tile");
+        assert_eq!(
+            alloc_calls, 0,
+            "full output buffer must not be allocated before verifying the first tile"
+        );
+    }
+
+    #[test]
+    fn tiled_f16_checks_first_tile_scale_before_allocating_output() {
+        let input = ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, 80, 96]), f16::ZERO);
+        let shape = InferenceShape {
+            height: 80,
+            width: 96,
+            scale: 4,
+        };
+        let mut tile_calls = 0usize;
+        let mut alloc_calls = 0usize;
+
+        let err = run_tiled_f16_with(
+            &input,
+            shape,
+            64,
+            |tile| {
+                tile_calls += 1;
+                let (h, w) = (tile.shape()[2], tile.shape()[3]);
+                // Simulate a 2x model when scale=4 was requested.
+                Ok(ndarray::ArrayD::from_elem(
+                    ndarray::IxDyn(&[1, 3, h * 2, w * 2]),
+                    f16::ZERO,
+                ))
+            },
+            |out_h, out_w| {
+                alloc_calls += 1;
+                ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, out_h, out_w]), f16::ZERO)
+            },
+        )
+        .expect_err("mismatched scale on first tile must fail");
+
+        assert!(err.to_string().contains("2x model"), "{err:#}");
+        assert_eq!(tile_calls, 1, "must fail on the first tile");
+        assert_eq!(
+            alloc_calls, 0,
+            "full output buffer must not be allocated before verifying the first tile"
+        );
+    }
+
+    #[test]
+    fn tiled_f32_rejects_oversized_and_overflowing_output_before_allocating() {
+        let input = Array4::<f32>::zeros((1, 3, 8, 8));
+        for (height, width, scale) in [
+            (1080, 1920, 40),
+            (4097, 64, 4),
+            (64, 64, 0),
+            (1080, 1920, usize::MAX),
+        ] {
+            let mut tile_calls = 0usize;
+            let mut alloc_calls = 0usize;
+            let err = run_tiled_f32_with(
+                &input,
+                InferenceShape {
+                    height,
+                    width,
+                    scale,
+                },
+                64,
+                |_| {
+                    tile_calls += 1;
+                    unreachable!("tile inference must not run for invalid output dimensions")
+                },
+                |_, _| {
+                    alloc_calls += 1;
+                    unreachable!("output buffer must not be allocated for invalid dimensions")
+                },
+            )
+            .expect_err("oversized or invalid output dimensions must fail");
+
+            assert_eq!(tile_calls, 0, "{err:#}");
+            assert_eq!(alloc_calls, 0, "{err:#}");
+            if scale == 0 {
+                assert!(err.to_string().contains("positive"), "{err:#}");
+            } else {
+                assert!(err.to_string().contains("16384"), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_f16_rejects_oversized_and_overflowing_output_before_allocating() {
+        let input = ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, 8, 8]), f16::ZERO);
+        for (height, width, scale) in [
+            (1080, 1920, 40),
+            (64, 4097, 4),
+            (64, 64, 0),
+            (1080, 1920, usize::MAX),
+        ] {
+            let mut tile_calls = 0usize;
+            let mut alloc_calls = 0usize;
+            let err = run_tiled_f16_with(
+                &input,
+                InferenceShape {
+                    height,
+                    width,
+                    scale,
+                },
+                64,
+                |_| {
+                    tile_calls += 1;
+                    unreachable!("tile inference must not run for invalid output dimensions")
+                },
+                |_, _| {
+                    alloc_calls += 1;
+                    unreachable!("output buffer must not be allocated for invalid dimensions")
+                },
+            )
+            .expect_err("oversized or invalid output dimensions must fail");
+
+            assert_eq!(tile_calls, 0, "{err:#}");
+            assert_eq!(alloc_calls, 0, "{err:#}");
+            if scale == 0 {
+                assert!(err.to_string().contains("positive"), "{err:#}");
+            } else {
+                assert!(err.to_string().contains("16384"), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_inference_rejects_too_small_tile_size_before_allocating() {
+        let input_f32 = Array4::<f32>::zeros((1, 3, 64, 64));
+        let shape = InferenceShape {
+            height: 64,
+            width: 64,
+            scale: 4,
+        };
+        let err = run_tiled_f32_with(
+            &input_f32,
+            shape,
+            DEFAULT_TILE_OVERLAP * 2,
+            |_| unreachable!("tile inference must not run"),
+            |_, _| unreachable!("output buffer must not be allocated when tile_size is invalid"),
+        )
+        .expect_err("tile_size <= 2*overlap must fail");
+        assert!(err.to_string().contains("too small for overlap"), "{err:#}");
+
+        let input_f16 = ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, 64, 64]), f16::ZERO);
+        let err = run_tiled_f16_with(
+            &input_f16,
+            shape,
+            DEFAULT_TILE_OVERLAP * 2,
+            |_| unreachable!("tile inference must not run"),
+            |_, _| unreachable!("output buffer must not be allocated when tile_size is invalid"),
+        )
+        .expect_err("tile_size <= 2*overlap must fail");
+        assert!(err.to_string().contains("too small for overlap"), "{err:#}");
+    }
+
+    #[test]
+    fn tiled_inference_allocates_once_and_stitches_multiple_tiles() {
+        let (h, w, scale, tile_size) = (80usize, 96usize, 2usize, 64usize);
+
+        let mut input_f32 = Array4::<f32>::zeros((1, 3, h, w));
+        for y in 0..h {
+            for x in 0..w {
+                input_f32[[0, 0, y, x]] = y as f32 / h as f32;
+                input_f32[[0, 1, y, x]] = x as f32 / w as f32;
+                input_f32[[0, 2, y, x]] = 0.5;
+            }
+        }
+
+        let mut alloc_calls = 0usize;
+        let mut tile_calls = 0usize;
+        let out_f32 = run_tiled_f32_with(
+            &input_f32,
+            InferenceShape {
+                height: h,
+                width: w,
+                scale,
+            },
+            tile_size,
+            |tile| {
+                tile_calls += 1;
+                let (th, tw) = (tile.shape()[2], tile.shape()[3]);
+                let mut upscaled =
+                    ndarray::ArrayD::<f32>::zeros(ndarray::IxDyn(&[1, 3, th * scale, tw * scale]));
+                for c in 0..3 {
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let val = tile[[0, c, y, x]];
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    upscaled[[0, c, y * scale + dy, x * scale + dx]] = val;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(upscaled)
+            },
+            |out_h, out_w| {
+                alloc_calls += 1;
+                Array4::<f32>::zeros((1, 3, out_h, out_w))
+            },
+        )
+        .expect("matching tiled f32 inference should succeed");
+
+        assert_eq!(alloc_calls, 1);
+        assert!(tile_calls > 1, "expected multiple tiles, got {tile_calls}");
+        assert_eq!(out_f32.shape(), &[1, 3, h * scale, w * scale]);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    out_f32[[0, 0, y * scale, x * scale]],
+                    input_f32[[0, 0, y, x]]
+                );
+                assert_eq!(
+                    out_f32[[0, 1, y * scale, x * scale]],
+                    input_f32[[0, 1, y, x]]
+                );
+                assert_eq!(out_f32[[0, 2, y * scale, x * scale]], 0.5);
+            }
+        }
+
+        let input_f16 = ndarray::ArrayD::from_shape_fn(ndarray::IxDyn(&[1, 3, h, w]), |idx| {
+            f16::from_f32(input_f32[[idx[0], idx[1], idx[2], idx[3]]])
+        });
+        let mut f16_alloc_calls = 0usize;
+        let mut f16_tile_calls = 0usize;
+        let out_f16 = run_tiled_f16_with(
+            &input_f16,
+            InferenceShape {
+                height: h,
+                width: w,
+                scale,
+            },
+            tile_size,
+            |tile| {
+                f16_tile_calls += 1;
+                let (th, tw) = (tile.shape()[2], tile.shape()[3]);
+                let mut upscaled = ndarray::ArrayD::from_elem(
+                    ndarray::IxDyn(&[1, 3, th * scale, tw * scale]),
+                    f16::ZERO,
+                );
+                for c in 0..3 {
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let val = tile[[0, c, y, x]];
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    upscaled[[0, c, y * scale + dy, x * scale + dx]] = val;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(upscaled)
+            },
+            |out_h, out_w| {
+                f16_alloc_calls += 1;
+                ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, out_h, out_w]), f16::ZERO)
+            },
+        )
+        .expect("matching tiled f16 inference should succeed");
+
+        assert_eq!(f16_alloc_calls, 1);
+        assert_eq!(f16_tile_calls, tile_calls);
+        assert_eq!(out_f16.shape(), &[1, 3, h * scale, w * scale]);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    out_f16[[0, 0, y * scale, x * scale]],
+                    input_f16[[0, 0, y, x]]
+                );
+                assert_eq!(
+                    out_f16[[0, 1, y * scale, x * scale]],
+                    input_f16[[0, 1, y, x]]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_output_dimensions_enforces_cap_and_allows_boundary() {
+        assert_eq!(
+            checked_output_dimensions(2160, 4096, 4).unwrap(),
+            (8640, 16384)
+        );
+        let err = checked_output_dimensions(1080, 1920, 40).unwrap_err();
+        assert!(err.to_string().contains("16384"), "{err:#}");
+        assert!(checked_output_dimensions(1080, 1920, usize::MAX).is_err());
+        assert!(checked_output_dimensions(0, 1920, 4).is_err());
+        assert!(checked_output_dimensions(1080, 0, 4).is_err());
+        assert!(checked_output_dimensions(1080, 1920, 0).is_err());
+    }
+
+    #[test]
+    fn execute_rejects_non_positive_scale_before_loading() {
+        for bad_scale in [0, -1, i64::MAX] {
+            let mut node = SuperResNode::new();
+            let inputs = HashMap::from([
+                (
+                    "model_path".to_string(),
+                    PortData::Path(PathBuf::from("/nonexistent/custom_model.onnx")),
+                ),
+                ("scale".to_string(), PortData::Int(bad_scale)),
+            ]);
+
+            let err = node
+                .execute(&inputs, &ExecutionContext::default())
+                .err()
+                .expect("invalid scale must fail before loading the model");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("scale"),
+                "expected scale error for {bad_scale}, got: {msg}"
+            );
+        }
+
+        let mut node = SuperResNode::new();
+        let inputs = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("/nonexistent/custom_model.onnx")),
+            ),
+            ("tile_size".to_string(), PortData::Int(-1)),
+        ]);
+        let err = node
+            .execute(&inputs, &ExecutionContext::default())
+            .err()
+            .expect("negative tile_size must fail before loading the model");
+        assert!(err.to_string().contains("tile_size"), "{err:#}");
     }
 
     #[test]
