@@ -8967,7 +8967,7 @@ mod tests {
             .await
             .unwrap();
         let json: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json.len(), 20);
+        assert_eq!(json.len(), crate::descriptor::all_node_descriptors().len());
         let node_types: Vec<&str> = json
             .iter()
             .map(|n| n["node_type"].as_str().unwrap())
