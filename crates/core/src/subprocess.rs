@@ -21,7 +21,9 @@ pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
 ///   being killed mid-write next to the user's output.
 /// - Windows: before the first child starts, this process joins a job
 ///   object that kills its members when Videnoa exits, however it exits;
-///   children inherit it, so FFmpeg never outlives Videnoa.
+///   children inherit it, so FFmpeg never outlives Videnoa. Each child is
+///   also started with `CREATE_NO_WINDOW` so the GUI-subsystem desktop build
+///   does not open a console window for child processes.
 pub(crate) fn configure_child(command: &mut Command) {
     #[cfg(unix)]
     {
@@ -30,13 +32,16 @@ pub(crate) fn configure_child(command: &mut Command) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
         static JOINED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         JOINED.get_or_init(|| {
             if let Err(error) = kill_children_with_this_process() {
                 tracing::warn!(%error, "Child processes are not tied to Videnoa's lifetime and may outlive it");
             }
         });
-        let _ = command;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 }
 
