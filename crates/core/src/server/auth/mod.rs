@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 use super::AppState;
 use crate::config::AuthConfig;
 
-const COOKIE: &str = "videnoa_service_session";
+const COOKIE_PREFIX: &str = "videnoa_service_session";
 
 #[derive(Clone)]
 pub struct AuthService(Arc<Inner>);
@@ -38,6 +38,9 @@ struct Inner {
 }
 struct Database {
     connection: Connection,
+    // Per-instance session cookie name so Workers on the same host (different
+    // ports) do not overwrite each other's cookies.
+    cookie_name: String,
     failures: HashMap<RateLimitKey, VecDeque<i64>>,
     // Iroh endpoint ids that have authenticated with the current password keep
     // their own rate-limit bucket; all other iroh dialers share one bucket.
@@ -141,10 +144,10 @@ impl RequestContext {
         matches!(url.scheme(), "http" | "https")
             && url.origin().ascii_serialization() == format!("{}://{host}", url.scheme())
     }
-    fn cookie(&self) -> Option<&str> {
+    fn cookie(&self, name: &str) -> Option<&str> {
         // Parse header bytes directly so a non-ASCII foreign cookie on the same
         // host cannot make HeaderValue::to_str() reject the whole Cookie header.
-        let prefix = COOKIE.as_bytes();
+        let prefix = name.as_bytes();
         self.headers
             .get_all(header::COOKIE)
             .iter()
@@ -203,9 +206,12 @@ fn random_token() -> String {
 fn valid_password(value: &str) -> bool {
     !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
 }
-fn session_cookie(policy: &AuthConfig, token: &str, clear: bool) -> String {
+fn valid_cookie_scope(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn session_cookie(cookie_name: &str, policy: &AuthConfig, token: &str, clear: bool) -> String {
     format!(
-        "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        "{cookie_name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
         if clear {
             0
         } else {
@@ -244,7 +250,8 @@ fn open_database(dir: &Path) -> anyhow::Result<(File, Connection)> {
     connection.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (token_digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, fingerprint TEXT NOT NULL,
-            created INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires INTEGER NOT NULL, idle_expires INTEGER NOT NULL, secure INTEGER NOT NULL);")?;
+            created INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires INTEGER NOT NULL, idle_expires INTEGER NOT NULL, secure INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY CHECK(id=1), cookie_scope TEXT NOT NULL);")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -274,10 +281,36 @@ pub fn reset(dir: &Path) -> anyhow::Result<()> {
     transaction.commit()?;
     Ok(())
 }
+fn load_or_create_cookie_name(conn: &Connection) -> anyhow::Result<String> {
+    let scope = match conn
+        .query_row("SELECT cookie_scope FROM instance WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        Some(scope) => {
+            anyhow::ensure!(
+                valid_cookie_scope(&scope),
+                "Invalid stored authentication instance"
+            );
+            scope
+        }
+        None => {
+            let scope = uuid::Uuid::new_v4().simple().to_string();
+            conn.execute(
+                "INSERT INTO instance (id, cookie_scope) VALUES (1, ?)",
+                [&scope],
+            )?;
+            scope
+        }
+    };
+    Ok(format!("{COOKIE_PREFIX}_{scope}"))
+}
 impl AuthService {
     pub fn open(dir: &Path, policy: AuthConfig) -> anyhow::Result<Self> {
         policy.validate()?;
         let (lock, connection) = open_database(dir)?;
+        let cookie_name = load_or_create_cookie_name(&connection)?;
         let stored = stored_hash(&connection)?;
         if let Some(hash) = &stored {
             let parsed = PasswordHash::new(hash)
@@ -293,6 +326,7 @@ impl AuthService {
         Ok(Self(Arc::new(Inner {
             database: Mutex::new(Database {
                 connection,
+                cookie_name,
                 failures: HashMap::new(),
                 known_iroh_peers: HashSet::new(),
                 cached_password_digest: None,
@@ -500,7 +534,9 @@ impl Database {
             }
             return Ok(Identity::default());
         }
-        let token = context.cookie().ok_or(AuthError::Unauthorized)?;
+        let token = context
+            .cookie(&self.cookie_name)
+            .ok_or(AuthError::Unauthorized)?;
         let token_digest = digest(token);
         type SessionRow = (String, String, i64, i64, i64, i64, bool);
         let row: Option<SessionRow> = self.connection.query_row("SELECT csrf, fingerprint, created, last_seen, expires, idle_expires, secure FROM sessions WHERE token_digest=?", [&token_digest], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
@@ -569,7 +605,7 @@ impl Database {
         )?;
         Ok(Reply {
             body: json!({"password_enabled":true,"authenticated":true,"csrf_token":csrf,"expires_at":expires,"idle_expires_at":idle_expires}),
-            cookie: Some(session_cookie(policy, &token, false)),
+            cookie: Some(session_cookie(&self.cookie_name, policy, &token, false)),
         })
     }
     fn perform(
@@ -680,7 +716,7 @@ impl Database {
                 self.known_iroh_peers.clear();
                 Ok(Reply {
                     body: json!({"password_enabled":false,"authenticated":false}),
-                    cookie: Some(session_cookie(policy, "", true)),
+                    cookie: Some(session_cookie(&self.cookie_name, policy, "", true)),
                 })
             }
             Action::Logout => {
@@ -689,13 +725,13 @@ impl Database {
                 } else if !context.same_origin() {
                     return Err(AuthError::Forbidden);
                 }
-                if let Some(token) = context.cookie() {
+                if let Some(token) = context.cookie(&self.cookie_name) {
                     self.connection
                         .execute("DELETE FROM sessions WHERE token_digest=?", [digest(token)])?;
                 }
                 Ok(Reply {
                     body: json!({"logged_out":true}),
-                    cookie: Some(session_cookie(policy, "", true)),
+                    cookie: Some(session_cookie(&self.cookie_name, policy, "", true)),
                 })
             }
         }

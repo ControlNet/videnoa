@@ -1347,3 +1347,141 @@ async fn non_ascii_foreign_cookies_do_not_break_session_auth() {
         Err(AuthError::Unauthorized)
     ));
 }
+
+#[tokio::test]
+async fn session_cookie_name_is_scoped_per_instance_and_survives_restart() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let service_a = AuthService::open(dir_a.path(), AuthConfig::default()).unwrap();
+    let service_b = AuthService::open(dir_b.path(), AuthConfig::default()).unwrap();
+    let password_a = uuid::Uuid::new_v4().to_string();
+    let password_b = uuid::Uuid::new_v4().to_string();
+
+    let reply_a = service_a
+        .execute(context(None), setup(&password_a))
+        .await
+        .unwrap();
+    let reply_b = service_b
+        .execute(context(None), setup(&password_b))
+        .await
+        .unwrap();
+
+    let pair_a = reply_a
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let pair_b = reply_b
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let name_a = pair_a.split('=').next().unwrap();
+    let name_b = pair_b.split('=').next().unwrap();
+
+    assert!(name_a.starts_with("videnoa_service_session_"), "{name_a}");
+    assert!(name_b.starts_with("videnoa_service_session_"), "{name_b}");
+    assert_ne!(name_a, name_b);
+
+    // A browser on the same host sends cookies for both ports on every request.
+    let combined = format!("{pair_a}; {pair_b}");
+    let mut request_a = context(Some(&reply_a));
+    request_a
+        .headers
+        .insert(header::COOKIE, combined.parse().unwrap());
+    service_a
+        .execute(request_a.clone(), Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    let mut request_b = context(Some(&reply_b));
+    request_b
+        .headers
+        .insert(header::COOKIE, combined.parse().unwrap());
+    service_b
+        .execute(request_b.clone(), Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Another worker's cookie alone does not authenticate this worker.
+    assert!(matches!(
+        service_a
+            .execute(context(Some(&reply_b)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Logging out of worker A clears only worker A's scoped cookie.
+    let logout_a = service_a.execute(request_a, Action::Logout).await.unwrap();
+    let cleared_a = logout_a.cookie.as_deref().unwrap();
+    assert!(
+        cleared_a.starts_with(&format!("{name_a}=;")) && cleared_a.contains("Max-Age=0"),
+        "{cleared_a}"
+    );
+    service_b
+        .execute(request_b, Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Disabling auth also clears only that worker's scoped cookie.
+    let login_a = service_a
+        .execute(
+            context(None),
+            Action::Login {
+                password: password_a,
+            },
+        )
+        .await
+        .unwrap();
+    let disable_a = service_a
+        .execute(context(Some(&login_a)), Action::Disable)
+        .await
+        .unwrap();
+    let disabled_cookie = disable_a.cookie.as_deref().unwrap();
+    assert!(
+        disabled_cookie.starts_with(&format!("{name_a}=;"))
+            && disabled_cookie.contains("Max-Age=0"),
+        "{disabled_cookie}"
+    );
+
+    // Reopening worker B preserves its cookie name and keeps existing sessions valid.
+    drop(service_b);
+    let service_b = AuthService::open(dir_b.path(), AuthConfig::default()).unwrap();
+    service_b
+        .execute(context(Some(&reply_b)), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let login_b = service_b
+        .execute(
+            context(None),
+            Action::Login {
+                password: password_b,
+            },
+        )
+        .await
+        .unwrap();
+    let relogin_name_b = login_b
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split('=')
+        .next()
+        .unwrap();
+    assert_eq!(relogin_name_b, name_b);
+
+    // A corrupt stored cookie scope fails closed on open.
+    drop(service_b);
+    let connection = Connection::open(dir_b.path().join("auth.sqlite3")).unwrap();
+    connection
+        .execute(
+            "UPDATE instance SET cookie_scope='bad;scope' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert!(AuthService::open(dir_b.path(), AuthConfig::default()).is_err());
+}
