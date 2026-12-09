@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { createApiClient } from "./client"
+import { ApiClientError, type ApiErrorCode, createApiClient } from "./client"
 import { apiErrorSchema, sessionSchema } from "./schemas"
 
 const session = {
@@ -93,13 +93,13 @@ describe("same-origin API client", () => {
       "malformed success",
       new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
       "malformed_response",
-      "malformed_response",
+      "Controller returned an invalid response.",
     ],
     [
       "flat auth",
       new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } }),
       "forbidden",
-      "forbidden",
+      "Controller rejected the request.",
     ],
     [
       "nested operation",
@@ -114,7 +114,7 @@ describe("same-origin API client", () => {
       "malformed operation",
       new Response(JSON.stringify({ error: { code: "unavailable" } }), { status: 503, headers: { "content-type": "application/json" } }),
       "malformed_response",
-      "malformed_response",
+      "Controller returned an invalid response.",
     ],
   ])("returns a recoverable %s error", async (_name, response, code, message) => {
     // Given: an invalid API response.
@@ -124,15 +124,44 @@ describe("same-origin API client", () => {
     await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({ code, message })
   })
 
-  it("classifies network failure without leaking the low-level message", async () => {
+  it("classifies network failure without leaking the low-level message or raw code", async () => {
     // Given: a failed network request.
     const client = createApiClient({
       fetcher: vi.fn<typeof fetch>().mockRejectedValue(new TypeError("secret upstream detail")),
       onUnauthorized: vi.fn(),
     })
 
-    // When/Then: the UI receives the stable network classification.
-    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toEqual(expect.objectContaining({ code: "network_failure" }))
+    // When/Then: the UI receives the stable network classification with a readable message.
+    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({
+      code: "network_failure",
+      message: "Controller could not be reached.",
+    })
+  })
+
+  it("maps every ApiErrorCode to a human-readable default message", () => {
+    const codes: readonly ApiErrorCode[] = [
+      "network_failure",
+      "malformed_response",
+      "http_error",
+      "unauthorized",
+      "forbidden",
+      "invalid_request",
+      "not_found",
+      "conflict",
+      "rate_limited",
+      "remote_state_ambiguous",
+      "publication_ambiguous",
+      "unavailable",
+      "internal",
+      "internal_error",
+    ]
+
+    for (const code of codes) {
+      const error = new ApiClientError(code)
+      expect(error.message).not.toBe(code)
+      expect(error.message).not.toContain("_")
+      expect(error.message.endsWith(".")).toBe(true)
+    }
   })
 
   it("classifies a stalled request that hits the client timeout as a network failure", async () => {

@@ -5,6 +5,23 @@ import { apiErrorSchema, type FieldErrorCode, type ServerApiErrorCode } from "./
 
 export type ApiErrorCode = ServerApiErrorCode | "http_error" | "malformed_response" | "network_failure"
 
+const defaultErrorMessages: Readonly<Record<ApiErrorCode, string>> = {
+  network_failure: "Controller could not be reached.",
+  malformed_response: "Controller returned an invalid response.",
+  http_error: "Controller returned an unexpected error.",
+  unauthorized: "The Controller session expired. Sign in again.",
+  forbidden: "Controller rejected the request.",
+  invalid_request: "Controller rejected the request values.",
+  not_found: "The requested item could not be found.",
+  conflict: "The state changed on the Controller. Refresh and try again.",
+  rate_limited: "Too many requests. Try again shortly.",
+  remote_state_ambiguous: "Remote state is ambiguous. Verify the worker manually before retrying.",
+  publication_ambiguous: "Publication state is ambiguous. Inspect the output paths before retrying.",
+  unavailable: "Controller is temporarily unavailable. Try again shortly.",
+  internal: "Controller encountered an internal error.",
+  internal_error: "Controller encountered an internal error.",
+}
+
 export class ApiClientError extends Error {
   readonly name = "ApiClientError"
   readonly code: ApiErrorCode
@@ -12,7 +29,13 @@ export class ApiClientError extends Error {
   readonly retryable: boolean
   readonly fieldErrors: readonly ApiFieldError[]
 
-  constructor(code: ApiErrorCode, status: number | null = null, message: string = code, retryable = false, fieldErrors: readonly ApiFieldError[] = []) {
+  constructor(
+    code: ApiErrorCode,
+    status: number | null = null,
+    message: string = defaultErrorMessages[code],
+    retryable = false,
+    fieldErrors: readonly ApiFieldError[] = [],
+  ) {
     super(message)
     this.code = code
     this.status = status
