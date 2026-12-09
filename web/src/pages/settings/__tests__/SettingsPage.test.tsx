@@ -316,4 +316,141 @@ describe("SettingsPage loading", () => {
 		expect(getConfig).toHaveBeenCalledTimes(1);
 		expect(document.getElementById("performance-profiling-enabled")).toBeChecked();
 	});
+
+	it("keeps unsaved edits when videnoa-password-changed fires without config changes", async () => {
+		vi.mocked(getConfig).mockResolvedValue({ config: makeConfig(), etag: '"v1"' });
+		vi.mocked(updateConfig).mockImplementation(async (config) => ({ config, etag: '"v2"' }));
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const models = await screen.findByLabelText(/^Models/);
+		const profiling = screen.getByLabelText("Profiling telemetry");
+		fireEvent.change(models, { target: { value: "custom-models" } });
+		fireEvent.click(profiling);
+
+		await act(async () => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(2);
+		});
+
+		expect(models).toHaveValue("custom-models");
+		expect(profiling).toBeChecked();
+		expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(updateConfig).toHaveBeenCalledWith(
+			expect.objectContaining({
+				paths: expect.objectContaining({ models_dir: "custom-models" }),
+				performance: { profiling_enabled: true },
+			}),
+			'"v1"',
+		);
+	});
+
+	it("keeps unsaved edits while syncing iroh.enabled=false after password removal", async () => {
+		const irohOn = { enabled: true, relay_urls: ["https://relay.example.test"] };
+		const irohOff = { enabled: false, relay_urls: ["https://relay.example.test"] };
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({ config: makeConfig({ iroh: irohOn }), etag: '"v1"' })
+			.mockResolvedValueOnce({ config: makeConfig({ iroh: irohOff }), etag: '"v2"' });
+		vi.mocked(updateConfig).mockImplementation(async (config) => ({ config, etag: '"v3"' }));
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const models = await screen.findByLabelText(/^Models/);
+		fireEvent.change(models, { target: { value: "custom-models" } });
+		expect(screen.getByLabelText("Enable iroh")).toBeChecked();
+
+		await act(async () => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(2);
+		});
+
+		expect(models).toHaveValue("custom-models");
+		expect(screen.getByLabelText("Enable iroh")).not.toBeChecked();
+
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(updateConfig).toHaveBeenCalledWith(
+			expect.objectContaining({
+				paths: expect.objectContaining({ models_dir: "custom-models" }),
+				iroh: irohOff,
+			}),
+			'"v2"',
+		);
+	});
+
+	it("reloads a clean form when videnoa-password-changed turns iroh off", async () => {
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({ config: makeConfig({ iroh: { enabled: true } }), etag: '"v1"' })
+			.mockResolvedValueOnce({ config: makeConfig({ iroh: { enabled: false } }), etag: '"v2"' });
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		expect(await screen.findByLabelText("Enable iroh")).toBeChecked();
+
+		await act(async () => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(screen.getByLabelText("Enable iroh")).not.toBeChecked();
+		});
+		expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+	});
+
+	it("keeps unsaved edits and original ETag when unrelated settings changed before videnoa-password-changed", async () => {
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({ config: makeConfig({ locale: "en" }), etag: '"v1"' })
+			.mockResolvedValueOnce({ config: makeConfig({ locale: "zh-CN" }), etag: '"v2"' });
+		vi.mocked(updateConfig).mockImplementation(async (config) => ({ config, etag: '"v3"' }));
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const models = await screen.findByLabelText(/^Models/);
+		fireEvent.change(models, { target: { value: "custom-models" } });
+
+		await act(async () => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(2);
+		});
+
+		expect(models).toHaveValue("custom-models");
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(updateConfig).toHaveBeenCalledWith(
+			expect.objectContaining({
+				paths: expect.objectContaining({ models_dir: "custom-models" }),
+			}),
+			'"v1"',
+		);
+	});
 });
