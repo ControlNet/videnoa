@@ -89,6 +89,10 @@ struct AppStateInner {
     jobs_persistence: std::result::Result<JobsPersistence, String>,
     gpu_semaphore: Arc<Semaphore>,
     node_registry: NodeRegistry,
+    /// Models loaded at startup. Nothing serves them any more: `/api/models`
+    /// discovers from `models_dir` live. Kept so `AppState::new` keeps its
+    /// signature; drop both together.
+    #[allow(dead_code)]
     model_registry: ModelRegistry,
     progress_senders: DashMap<String, broadcast::Sender<JobWsEvent>>,
     /// Latest debug value per node, per job, replayed to WebSocket subscribers
@@ -3018,9 +3022,15 @@ async fn list_nodes() -> Json<Vec<NodeDescriptor>> {
     Json(all_node_descriptors())
 }
 
+/// Models are discovered from the configured `models_dir` on every request so
+/// newly added files and `models_dir` changes take effect without a restart.
 async fn list_models(State(state): State<AppState>) -> Json<Vec<ModelEntry>> {
-    let models = state.inner.model_registry.list().to_vec();
-    Json(models)
+    let models_dir = state.inner.config.read().await.paths.resolved_models_dir();
+    let mut registry = ModelRegistry::with_builtin_models(models_dir);
+    if let Err(err) = registry.discover() {
+        warn!(error = %err, "Failed to discover models on disk");
+    }
+    Json(registry.list().to_vec())
 }
 
 async fn inspect_model(
@@ -4579,10 +4589,7 @@ pub fn app_state_with_config(
 ) -> AppState {
     let mut node_registry = NodeRegistry::new();
     register_all_nodes(&mut node_registry);
-    let mut model_registry = ModelRegistry::with_builtin_models(config.paths.resolved_models_dir());
-    if let Err(e) = model_registry.discover() {
-        tracing::warn!(error = %e, "Failed to discover models on disk");
-    }
+    let model_registry = ModelRegistry::with_builtin_models(config.paths.resolved_models_dir());
     let presets = load_builtin_presets(&config.paths.resolved_presets_dir());
     AppState::new(
         node_registry,
@@ -8825,7 +8832,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_models() {
-        let mut app = test_router();
+        let dir = unique_temp_dir("videnoa-list-models-empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state();
+        state.inner.config.write().await.paths.models_dir = dir.clone();
+        let mut app = app_router(state);
         let req = Request::builder()
             .uri("/api/models")
             .body(Body::empty())
@@ -8839,6 +8850,69 @@ mod tests {
             .unwrap();
         let json: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(json.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_list_models_discovers_per_request_and_follows_models_dir() {
+        let dir_a = unique_temp_dir("videnoa-list-models-a");
+        let dir_b = unique_temp_dir("videnoa-list-models-b");
+        let data_dir = unique_temp_dir("videnoa-list-models-data");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let mut config = AppConfig::default();
+        config.paths.models_dir = dir_a.clone();
+        let state = app_state_with_config(config, data_dir.join("config.toml"), data_dir.clone());
+        let mut app = app_router(state.clone());
+
+        async fn fetch_models(app: &mut Router) -> Vec<serde_json::Value> {
+            let req = Request::builder()
+                .uri("/api/models")
+                .body(Body::empty())
+                .unwrap();
+            let resp = send_request(app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+        }
+
+        assert_eq!(fetch_models(&mut app).await.len(), 3);
+
+        // Add models after startup; listing must see them without a restart.
+        std::fs::write(dir_a.join("custom_sr.onnx"), b"fake").unwrap();
+        std::fs::write(dir_a.join("custom_rife_v4.25.onnx"), b"fake").unwrap();
+        let models = fetch_models(&mut app).await;
+        assert_eq!(models.len(), 5);
+        let sr = models
+            .iter()
+            .find(|m| m["name"] == "custom_sr")
+            .expect("custom_sr should be discovered");
+        assert_eq!(sr["model_type"], "SuperResolution");
+        let rife = models
+            .iter()
+            .find(|m| m["name"] == "custom_rife_v4.25")
+            .expect("custom_rife_v4.25 should be discovered");
+        assert_eq!(rife["model_type"], "FrameInterpolation");
+
+        // Switch models_dir at runtime; listing must reflect the new directory.
+        std::fs::write(dir_b.join("switched_model.onnx"), b"fake").unwrap();
+        state.inner.config.write().await.paths.models_dir = dir_b.clone();
+        let models = fetch_models(&mut app).await;
+        assert_eq!(models.len(), 4);
+        assert!(models.iter().any(|m| m["name"] == "switched_model"));
+        assert!(!models.iter().any(|m| m["name"] == "custom_sr"));
+
+        // Removing a model file drops it from subsequent listings.
+        std::fs::remove_file(dir_b.join("switched_model.onnx")).unwrap();
+        assert_eq!(fetch_models(&mut app).await.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
