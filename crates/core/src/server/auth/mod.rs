@@ -1,5 +1,5 @@
 //! Optional service authentication. WebSockets and health checks remain public.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -38,7 +38,10 @@ struct Inner {
 }
 struct Database {
     connection: Connection,
-    failures: HashMap<AuthPeer, VecDeque<i64>>,
+    failures: HashMap<RateLimitKey, VecDeque<i64>>,
+    // Iroh endpoint ids that have authenticated with the current password keep
+    // their own rate-limit bucket; all other iroh dialers share one bucket.
+    known_iroh_peers: HashSet<videnoa_transport::EndpointId>,
     // Ephemeral bearer verifier, guarded by the credential transaction mutex. Never serialized.
     cached_password_digest: Option<[u8; 32]>,
     // Lock-free copy of "a credential is stored" for the Host check. It is set after a credential
@@ -88,6 +91,12 @@ impl IntoResponse for AuthError {
 enum AuthPeer {
     Http(IpAddr),
     Iroh(videnoa_transport::EndpointId),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum RateLimitKey {
+    Http(IpAddr),
+    IrohKnown(videnoa_transport::EndpointId),
+    IrohUnknown,
 }
 impl std::str::FromStr for AuthPeer {
     type Err = std::net::AddrParseError;
@@ -280,6 +289,7 @@ impl AuthService {
             database: Mutex::new(Database {
                 connection,
                 failures: HashMap::new(),
+                known_iroh_peers: HashSet::new(),
                 cached_password_digest: None,
                 password_set: password_set.clone(),
                 #[cfg(test)]
@@ -385,16 +395,26 @@ struct Identity {
     idle_expires: Option<i64>,
 }
 impl Database {
+    fn rate_limit_key(&self, peer: AuthPeer) -> RateLimitKey {
+        match peer {
+            AuthPeer::Http(ip) => RateLimitKey::Http(ip),
+            AuthPeer::Iroh(id) if self.known_iroh_peers.contains(&id) => {
+                RateLimitKey::IrohKnown(id)
+            }
+            AuthPeer::Iroh(_) => RateLimitKey::IrohUnknown,
+        }
+    }
     /// Drops failures older than the 300 s window and refuses a peer that
     /// already has five.
     fn check_rate_limit(&mut self, peer: AuthPeer, now: i64) -> Result<(), AuthError> {
+        let key = self.rate_limit_key(peer);
         self.failures.retain(|_, times| {
             times.retain(|time| *time > now - 300);
             !times.is_empty()
         });
         if self
             .failures
-            .get(&peer)
+            .get(&key)
             .is_some_and(|times| times.len() >= 5)
         {
             return Err(AuthError::RateLimited);
@@ -420,10 +440,22 @@ impl Database {
                 .verify_password(password.as_bytes(), &parsed)
                 .is_ok()
         {
-            self.failures.remove(&peer);
+            match peer {
+                AuthPeer::Http(ip) => {
+                    self.failures.remove(&RateLimitKey::Http(ip));
+                }
+                AuthPeer::Iroh(id) => {
+                    // Move a newly recognized iroh peer to its own bucket without
+                    // clearing failures accumulated by other unknown peers.
+                    if !self.known_iroh_peers.insert(id) {
+                        self.failures.remove(&RateLimitKey::IrohKnown(id));
+                    }
+                }
+            }
             Ok(())
         } else {
-            self.failures.entry(peer).or_default().push_back(now);
+            let key = self.rate_limit_key(peer);
+            self.failures.entry(key).or_default().push_back(now);
             Err(AuthError::Unauthorized)
         }
     }
@@ -453,7 +485,11 @@ impl Database {
             // peer address (such as behind a reverse proxy) would otherwise
             // reset an attacker's failure window. Only full Argon2 verification
             // clears failures, matching the Controller.
-            if !cached_match {
+            if cached_match {
+                if let Some(AuthPeer::Iroh(id)) = context.peer {
+                    self.known_iroh_peers.insert(id);
+                }
+            } else {
                 self.verify(context, password, hash)?;
                 self.cached_password_digest = Some(incoming);
             }
@@ -605,6 +641,10 @@ impl Database {
                         self.cached_password_digest =
                             Some(Sha256::digest(password.as_bytes()).into());
                         self.failures.clear();
+                        self.known_iroh_peers.clear();
+                        if let Some(AuthPeer::Iroh(id)) = context.peer {
+                            self.known_iroh_peers.insert(id);
+                        }
                         Ok(reply)
                     }
                     Err(error) => {
@@ -632,6 +672,7 @@ impl Database {
                 }
                 self.cached_password_digest = None;
                 self.failures.clear();
+                self.known_iroh_peers.clear();
                 Ok(Reply {
                     body: json!({"password_enabled":false,"authenticated":false}),
                     cookie: Some(session_cookie(policy, "", true)),

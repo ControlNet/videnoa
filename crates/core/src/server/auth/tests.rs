@@ -1109,3 +1109,152 @@ async fn bearer_cache_hit_does_not_clear_failures_until_full_verification() {
         Err(AuthError::RateLimited)
     ));
 }
+
+fn fresh_iroh_peer() -> videnoa_transport::EndpointId {
+    let dir = tempfile::tempdir().unwrap();
+    videnoa_transport::Identity::open(dir.path()).unwrap().id()
+}
+
+#[tokio::test]
+async fn unknown_iroh_peers_share_rate_limit_bucket_while_known_peers_keep_their_own() {
+    use videnoa_transport::TunnelError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    drop(service);
+
+    // Reopen with a cold Bearer cache so we exercise both cold Argon2 and warm
+    // cache-hit recognition of legitimate iroh peers.
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let known_cold = fresh_iroh_peer();
+    let known_warm = fresh_iroh_peer();
+    service
+        .verify_tunnel(known_cold, password.clone())
+        .await
+        .unwrap();
+    let after_cold = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        after_cold
+    );
+
+    // Five failures from five distinct unknown endpoint ids exhaust the shared
+    // bucket; further unknown endpoint ids are rate-limited without Argon2.
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    let before_limited = service.0.database.lock().unwrap().slow_verifications;
+    for guess in [&incorrect, &password] {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), guess.clone())
+                .await,
+            Err(TunnelError::RateLimited)
+        );
+    }
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_limited
+    );
+
+    // Both previously authenticated peers keep their own buckets and remain usable.
+    service
+        .verify_tunnel(known_cold, password.clone())
+        .await
+        .unwrap();
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+
+    // Exhausting one known peer's bucket limits only that peer.
+    for _ in 0..5 {
+        assert_eq!(
+            service.verify_tunnel(known_cold, incorrect.clone()).await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service.verify_tunnel(known_cold, password.clone()).await,
+        Err(TunnelError::RateLimited)
+    );
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+
+    // A new unknown peer authenticating via cold Argon2 moves to its own bucket
+    // without wiping prior unknown-bucket failures.
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    let promoted = fresh_iroh_peer();
+    service
+        .verify_tunnel(promoted, password.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+            .await,
+        Err(TunnelError::Unauthorized)
+    );
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), password.clone())
+            .await,
+        Err(TunnelError::RateLimited)
+    );
+    service
+        .verify_tunnel(promoted, password.clone())
+        .await
+        .unwrap();
+
+    // Rotating the password revokes previously known peers so old-password
+    // holders cannot retain separate buckets against the new password.
+    let next_password = uuid::Uuid::new_v4().to_string();
+    service
+        .execute(bearer_context(&password), setup(&next_password))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.verify_tunnel(promoted, incorrect.clone()).await,
+        Err(TunnelError::Unauthorized)
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), next_password)
+            .await,
+        Err(TunnelError::RateLimited)
+    );
+}
