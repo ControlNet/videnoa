@@ -266,11 +266,15 @@ impl VideoCompileContext {
         inputs: &HashMap<String, PortData>,
         outputs: &HashMap<String, PortData>,
     ) -> Result<EncoderConfig> {
-        let source_path = self
-            .source_path
-            .borrow()
-            .clone()
-            .ok_or_else(|| anyhow!("source path is unavailable in compile context"))?;
+        let source_path = match inputs.get("source_path") {
+            Some(PortData::Path(path)) => path.clone(),
+            Some(_) => bail!("VideoOutput input 'source_path' must be Path"),
+            None => self
+                .source_path
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow!("source path is unavailable in compile context"))?,
+        };
 
         let output_path = match outputs.get("output_path") {
             Some(PortData::Path(path)) => path.clone(),
@@ -1948,6 +1952,39 @@ mod tests {
         assert_eq!(config.bit_depth, 16);
         assert_eq!(pipe_bit_depth_for_source(10), 16);
         assert_eq!(pipe_bit_depth_for_source(8), 8);
+    }
+
+    #[test]
+    fn encoder_config_uses_wired_source_path_and_falls_back_to_decoder_path() {
+        // Given: a compile context whose decoder opened `input.mkv`, while VideoOutput
+        // is wired to copy non-video streams from a different `source_path`.
+        let context = context_with_output(1920, 1080);
+        let wired_source = PathBuf::from("alternate-tracks.mkv");
+        let inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Path(wired_source.clone()),
+        )]);
+
+        let config = context
+            .encoder_config(&inputs, &output_path_outputs())
+            .expect("wired source_path should configure stream copy");
+        assert_eq!(config.source_path, wired_source);
+
+        // When `source_path` is omitted from VideoOutput inputs, fall back to the decoder path.
+        let fallback = context
+            .encoder_config(&HashMap::new(), &output_path_outputs())
+            .expect("missing input source_path should fall back to decoder path");
+        assert_eq!(fallback.source_path, PathBuf::from("input.mkv"));
+
+        // Non-Path `source_path` inputs are rejected explicitly.
+        let bad_inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Str("alternate-tracks.mkv".to_string()),
+        )]);
+        let error = context
+            .encoder_config(&bad_inputs, &output_path_outputs())
+            .unwrap_err();
+        assert!(error.to_string().contains("source_path"), "{error}");
     }
 
     #[test]
