@@ -472,6 +472,28 @@ describe('refreshDerivedParams', () => {
 });
 
 describe('updateNodeParams StringTemplate and Workflow port pruning', () => {
+  it('keeps StringTemplate edges while the num_input field is cleared', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'hello' }),
+      makeNode('tpl', 'StringTemplate', { num_input: 3, template: '{str0}-{str1}-{str2}', strict: true }),
+    ];
+    const edges = [
+      makeEdge('e-str0', 'src', 'tpl', 'value', 'str0'),
+      makeEdge('e-str1', 'src', 'tpl', 'value', 'str1'),
+      makeEdge('e-str2', 'src', 'tpl', 'value', 'str2'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: undefined });
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: 5 });
+
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-str0',
+      'e-str1',
+      'e-str2',
+    ]);
+  });
+
   it('prunes StringTemplate edges on removed dynamic inputs when num_input shrinks and restores on undo', () => {
     const nodes = [
       makeNode('src', 'Constant', { type: 'Str', value: 'hello' }),
@@ -500,12 +522,6 @@ describe('updateNodeParams StringTemplate and Workflow port pruning', () => {
       'e-str0',
       'e-str1',
       'e-str2',
-      'e-out',
-    ]);
-
-    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: undefined });
-    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
-      'e-template',
       'e-out',
     ]);
   });

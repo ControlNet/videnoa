@@ -429,7 +429,8 @@ function pruneDynamicPortEdges(
   const nodeType = node.data.nodeType;
   let nextEdges = edges;
 
-  if (nodeType === 'StringTemplate' && 'num_input' in updatedParams) {
+  // A cleared num_input field is a half-typed value, not zero inputs.
+  if (nodeType === 'StringTemplate' && updatedParams.num_input !== undefined) {
     const desc = useNodeDefinitions
       .getState()
       .descriptors.find((d) => d.node_type === 'StringTemplate');
