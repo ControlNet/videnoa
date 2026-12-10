@@ -2729,13 +2729,16 @@ fn validate_run_workflow_name(raw_name: Option<&str>) -> Result<String, AppError
         ));
     }
 
-    if workflow_name.contains('/') || workflow_name.contains('\\') {
+    if workflow_name.contains('/')
+        || workflow_name.contains('\\')
+        || files::path::has_windows_drive_prefix(workflow_name)
+    {
         return Err(AppError::BadRequest(
             "workflow_name must not contain path separators".to_string(),
         ));
     }
 
-    if workflow_name.contains(':') {
+    if has_ntfs_stream_colon(workflow_name) {
         return Err(AppError::BadRequest(
             "workflow_name must not contain ':'".to_string(),
         ));
@@ -3228,20 +3231,28 @@ async fn list_presets(State(state): State<AppState>) -> Json<Vec<PresetResponse>
 // Workflow CRUD (user-saved workflows on disk)
 // ---------------------------------------------------------------------------
 
-/// Sanitize a workflow filename: reject path separators, `:`, `..`, and empty names.
-/// Colons are rejected across all platforms so names cannot form Windows drive
-/// prefixes (`C:x.json`) or NTFS alternate data streams (`name:stream.json`).
+/// On Windows a `:` in a file name addresses an NTFS alternate data stream
+/// (`anime: 2x.json` writes stream ` 2x.json` of file `anime`).
+fn has_ntfs_stream_colon(name: &str) -> bool {
+    cfg!(windows) && name.contains(':')
+}
+
+/// Sanitize a workflow filename: reject path separators, drive prefixes,
+/// `..`, empty names, and on Windows any `:`.
 fn sanitize_workflow_filename(filename: &str) -> Result<(), AppError> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("filename must not be empty".into()));
     }
-    if trimmed.contains('/') || trimmed.contains('\\') {
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || files::path::has_windows_drive_prefix(trimmed)
+    {
         return Err(AppError::BadRequest(
             "filename must not contain path separators".into(),
         ));
     }
-    if trimmed.contains(':') {
+    if has_ntfs_stream_colon(trimmed) {
         return Err(AppError::BadRequest("filename must not contain ':'".into()));
     }
     if trimmed.contains("..") {
@@ -3387,7 +3398,7 @@ async fn save_workflow(
             "workflow name must not contain path separators".into(),
         ));
     }
-    if trimmed.contains(':') {
+    if has_ntfs_stream_colon(&trimmed) {
         return Err(AppError::BadRequest(
             "workflow name must not contain ':'".into(),
         ));
@@ -9304,32 +9315,45 @@ mod tests {
     }
 
     /// On Windows `dir.join("C:x.json")` escapes `dir` and any `:` (`anime: 2x.json`)
-    /// targets an NTFS alternate data stream instead of a `.json` file.
+    /// targets an NTFS alternate data stream instead of a `.json` file. Other
+    /// platforms keep accepting colons so existing workflows stay usable.
     #[test]
-    fn workflow_names_reject_colons() {
+    fn workflow_names_reject_drive_prefixes_and_windows_colons() {
         assert!(sanitize_workflow_filename("C:evil.json").is_err());
         assert!(sanitize_workflow_filename(" c:evil.json").is_err());
-        assert!(sanitize_workflow_filename("anime: 2x.json").is_err());
-        assert!(sanitize_workflow_filename("foo.json:stream").is_err());
         assert!(validate_run_workflow_name(Some("C:evil")).is_err());
-        assert!(validate_run_workflow_name(Some("anime: 2x")).is_err());
+        assert_eq!(
+            sanitize_workflow_filename("anime: 2x.json").is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            sanitize_workflow_filename("foo.json:stream").is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            validate_run_workflow_name(Some("anime: 2x")).is_err(),
+            cfg!(windows)
+        );
         assert!(sanitize_workflow_filename("anime - 2x.json").is_ok());
         assert!(validate_run_workflow_name(Some("anime - 2x")).is_ok());
     }
 
     #[tokio::test]
-    async fn test_save_workflow_rejects_colons() {
+    async fn test_save_workflow_rejects_drive_prefix_and_windows_colons() {
         let dir = unique_temp_dir("videnoa-wf-colon");
         let mut app = app_router(workflow_test_state(dir.clone()));
+
+        let drive_prefix = serde_json::json!({
+            "name": "C:evil",
+            "description": "",
+            "workflow": {"nodes": [], "connections": []}
+        });
+        let (status, _) = post_workflow(&mut app, drive_prefix).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         for body in [
             serde_json::json!({
                 "name": "anime: 2x",
-                "description": "",
-                "workflow": {"nodes": [], "connections": []}
-            }),
-            serde_json::json!({
-                "name": "C:evil",
                 "description": "",
                 "workflow": {"nodes": [], "connections": []}
             }),
@@ -9341,13 +9365,16 @@ mod tests {
             }),
         ] {
             let (status, _) = post_workflow(&mut app, body.clone()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(status == StatusCode::BAD_REQUEST, cfg!(windows), "{body}");
         }
 
-        assert!(
-            !dir.exists(),
-            "rejected saves must not create workflow files or streams"
-        );
+        if cfg!(windows) {
+            assert!(
+                !dir.exists(),
+                "rejected saves must not create workflow files or streams"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
