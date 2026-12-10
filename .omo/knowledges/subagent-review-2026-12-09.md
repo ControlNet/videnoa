@@ -162,3 +162,53 @@ Worker job machinery, the file API, publication, or crash recovery.
 Controller login limiter not counting concurrent attempts
 (`release-v0.1.10-final-notes-2026-10-24.md`), Docker image as root, icons,
 preview Resize cap.
+
+## Fix status (2026-12-10)
+
+All 46 findings were fixed by an agy `/swarm` run (Gemini, nine authors on
+separate working copies, three read-only verifiers) driven from Herdr, as 50
+commits after `44b509b`. A second read-only review by four subagents found
+regressions in that work, fixed in follow-up commits:
+
+- StringTemplate: clearing the `num_input` field mid-typing pruned every
+  `str*` edge. Pruning now skips an empty value.
+- Workflow names: `:` was rejected on every platform, so an existing Linux
+  workflow such as `anime: 2x.json` became unrunnable and undeletable (and the
+  Controller listed it as invalid). Now Windows-only; the drive-prefix check
+  (`C:x`) stays on all platforms.
+- Post-publication cancel: the swarm ran nodes after `VideoOutput` with no
+  cancellation at all, so a stalled Downloader there ignored Cancel. Now a
+  cancel stops the remaining nodes and the run still returns Ok;
+  `finish_job` marks an Ok run as Completed even when cancel was requested.
+- Downloader: moving to async reqwest turned `.timeout(30 min)` into a cap
+  on the whole transfer (blocking reqwest applies it per read). Use
+  `.read_timeout`. HttpRequest's `timeout_ms` is now a total deadline, which
+  is fine for a size-capped body.
+- Constant Bool: strict parsing rejected `"0"`, the palette default for every
+  Constant type. `0`/`1` and any-case `true`/`false` are accepted.
+- Controller startup: the cache-root emptiness/marker check ran on every
+  start, so an upgraded install whose separate cache root still held a task
+  workspace (no marker yet) refused to start. Destination checks now live in
+  the Settings change only; startup prepares the active cache root as before
+  and writes the marker.
+
+Known and left as is:
+
+- Untested on Windows: `CREATE_NO_WINDOW`, the `:` rejection, verbatim paths
+  for `MoveFileExW`, desktop single-instance focus.
+- Dockerfile licence copy is unbuilt while the ONNX Runtime download 404s.
+- Unknown iroh peers share one failure bucket, kept in memory: after a
+  Worker restart, five bad attempts from anyone who knows the endpoint id
+  also block the real Controller for the window.
+- Docker images are built with `provenance: false` and pushed with
+  `docker push` after both build, so build attestations are gone.
+- `refreshDerivedParams` drops edges on removed Workflow interface ports
+  without an undo step.
+- Interlaced H.264 TS ("29.97 fps, 59.94 tbr") decodes at 59.94 with
+  duplicated frames; FFmpeg's `av_guess_frame_rate` has an extra rule for it.
+- A real task/attempt status split (not the two-SELECT race) now retries
+  every second forever, logged at debug.
+- Settings update caps durations at seven days while startup accepts any
+  positive value: such a config loads but cannot be saved.
+- The Worker session cookie name changed, so existing browser sessions log
+  out once after upgrade.
