@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -398,7 +398,10 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
         } else if metadata.is_file() {
             fs::copy(&source_path, &destination_path)
                 .map_err(|error| io_error(destination_path.clone(), error))?;
-            File::open(&destination_path)
+            // Windows `FlushFileBuffers` needs a handle opened for writing.
+            OpenOptions::new()
+                .write(true)
+                .open(&destination_path)
                 .and_then(|file| file.sync_all())
                 .map_err(|error| io_error(destination_path, error))?;
         } else {
