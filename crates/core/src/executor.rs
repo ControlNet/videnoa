@@ -1581,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_after_publication_runs_downstream_nodes_and_succeeds() {
+    fn cancel_after_publication_skips_downstream_nodes_and_succeeds() {
         let dir = tempfile::TempDir::new().unwrap();
         let output = dir.path().join("out.mkv");
         let observations = Observations::default();
@@ -1597,15 +1597,14 @@ mod tests {
             .expect("a cancel after publication must not cancel the job");
 
         assert!(output.exists(), "published output must remain in place");
-        assert_eq!(
-            *observations.lock().unwrap(),
-            vec![true, true],
-            "downstream nodes must run once the output is published"
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "a cancel after publication stops the remaining nodes"
         );
     }
 
     #[test]
-    fn cancel_during_after_stream_nodes_does_not_cancel_published_run() {
+    fn cancel_during_after_stream_nodes_stops_them_without_cancelling_published_run() {
         let dir = tempfile::TempDir::new().unwrap();
         let output = dir.path().join("out.mkv");
         let observations = Observations::default();
@@ -1622,7 +1621,7 @@ mod tests {
         .expect("a cancel arriving while post-stream nodes run must not cancel the published job");
 
         assert!(output.exists());
-        assert_eq!(*observations.lock().unwrap(), vec![true, true]);
+        assert_eq!(*observations.lock().unwrap(), vec![true]);
     }
 
     #[test]

@@ -55,8 +55,8 @@ impl AfterStreamNodes {
     /// Runs the nodes in execution order. Call it only after the stream has
     /// finished successfully; a node's error is the run's error.
     ///
-    /// Once the sink has published its output, a late cancel can no longer undo
-    /// the job, so these nodes run with cancellation cleared.
+    /// The sink has already published its output, so a cancel here stops the
+    /// remaining nodes but leaves the run successful.
     pub fn run(
         mut self,
         graph: &PipelineGraph,
@@ -64,24 +64,25 @@ impl AfterStreamNodes {
         exec_ctx: &ExecutionContext,
         mut node_debug_callback: Option<&mut NodeDebugEventCallback<'_>>,
     ) -> Result<()> {
-        let post_publish_ctx = ExecutionContext {
-            total_frames: exec_ctx.total_frames,
-            current_frame: exec_ctx.current_frame,
-            executing_workflows: exec_ctx.executing_workflows.clone(),
-            nesting_depth: exec_ctx.nesting_depth,
-            cancellation: None,
-            scratch: exec_ctx.scratch.clone(),
-            staged_output_hook: exec_ctx.staged_output_hook.clone(),
-        };
         for node_idx in self.order {
-            execute_scalar_node(
+            if exec_ctx.check_cancelled().is_err() {
+                tracing::info!("cancelled after publication; skipping remaining nodes");
+                return Ok(());
+            }
+            if let Err(error) = execute_scalar_node(
                 graph,
                 registry,
                 node_idx,
                 &mut self.outputs_by_node,
-                &post_publish_ctx,
+                exec_ctx,
                 &mut node_debug_callback,
-            )?;
+            ) {
+                if exec_ctx.check_cancelled().is_err() {
+                    tracing::info!("cancelled after publication; skipping remaining nodes");
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -1951,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn after_stream_nodes_ignore_late_cancellation_and_preserve_execution_context() {
+    fn after_stream_nodes_stop_on_late_cancellation_without_failing() {
         use std::sync::{Arc, Mutex};
 
         struct ContextRecorderNode {
@@ -2070,8 +2071,8 @@ mod tests {
         compiled
             .after_stream
             .run(&graph, &registry, &exec_ctx, None)
-            .expect("after-stream nodes must run even when cancelled after publication");
+            .expect("a cancel after publication must not fail the run");
 
-        assert_eq!(*seen.lock().unwrap(), vec![(2, true, true)]);
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
