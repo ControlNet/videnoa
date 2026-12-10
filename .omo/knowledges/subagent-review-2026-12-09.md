@@ -212,18 +212,28 @@ Known and left as is:
   for `MoveFileExW`, desktop single-instance focus.
 - The ONNX Runtime download works again; CI's Docker smoke built the image
   with the licence copies.
-- Unknown iroh peers share one failure bucket, kept in memory: after a
-  Worker restart, five bad attempts from anyone who knows the endpoint id
-  also block the real Controller for the window.
 - Docker images are built with `provenance: false` and pushed with
-  `docker push` after both build, so build attestations are gone.
+  `docker push` after both build, so build attestations are gone. Kept: a
+  `load: true` image cannot carry attestations, and getting them back means
+  pushing before both images exist or building again after the cache prune.
 - `refreshDerivedParams` drops edges on removed Workflow interface ports
   without an undo step.
-- Interlaced H.264 TS ("29.97 fps, 59.94 tbr") decodes at 59.94 with
-  duplicated frames; FFmpeg's `av_guess_frame_rate` has an extra rule for it.
 - A real task/attempt status split (not the two-SELECT race) now retries
   every second forever, logged at debug.
-- Settings update caps durations at seven days while startup accepts any
-  positive value: such a config loads but cannot be saved.
 - The Worker session cookie name changed, so existing browser sessions log
-  out once after upgrade.
+  out once after upgrade. Kept: the per-instance name stops two Workers on
+  one host from overwriting each other's login, and reading the old name
+  would be a compatibility shim.
+
+Follow-ups (2026-12-10):
+
+- Known iroh peers are stored in `auth.sqlite3` (`iroh_peers`) and cleared
+  with the credential, so a Worker restart no longer drops the real
+  Controller into the shared unknown-peer bucket.
+- Startup and Settings share one duration bound, `MAX_DURATION_SECONDS`
+  (one hundred years, what chrono can hold); retry attempts only need to be
+  nonzero. Before, Settings capped at seven days and 100 attempts.
+- Interlaced sources cannot hit the "29.97 fps, 59.94 tbr" duplicate-frame
+  case: `extract_metadata` rejects `field_order` tt/bb/tb/bt before choosing
+  a rate, and previews decode with variable frame rate. A local x264 MBAFF
+  TS probes as `r_frame_rate=avg_frame_rate=30000/1001` with FFmpeg 8.1 anyway.
