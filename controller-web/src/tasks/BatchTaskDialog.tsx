@@ -51,8 +51,10 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
 
   function toggleRow(inputPath: string) {
     if (busyRef.current || rows === null) return
+    // Once creation starts the list stays fixed; only a failed task can be skipped.
+    const toggleable = (row: BatchRow) => started ? row.status === "failed" : row.status !== "created"
     const next = rows.map((row) => (
-      row.request.input_path === inputPath && row.status !== "created"
+      row.request.input_path === inputPath && toggleable(row)
         ? { ...row, excluded: !row.excluded }
         : row
     ))
@@ -185,7 +187,7 @@ export function BatchTaskDialog({ apiClient, onClose, onCreated }: Props) {
           <table><thead><tr><th scope="col">Input Path</th><th scope="col">Output Path</th><th scope="col">Status</th><th scope="col" className="batch-row-actions">Actions</th></tr></thead>
             <tbody>{rows.map((row) => <tr key={row.request.input_path} className={row.excluded ? "batch-row--excluded" : undefined}>
               <td className="batch-row-path">{row.request.input_path}</td><td className="batch-row-path">{row.request.output_path}</td><td>{row.excluded ? "Removed" : rowErrors.get(row.request.input_path) ?? row.submissionError ?? ({ ready: "Ready", creating: "Creating…", created: "Created", failed: "Failed" }[row.status])}</td>
-              <td className="batch-row-actions"><Button variant="outline" size="sm" icon disabled={busy || row.status === "created"}
+              <td className="batch-row-actions"><Button variant="outline" size="sm" icon disabled={busy || (started ? row.status !== "failed" : row.status === "created")}
                 aria-label={`${row.excluded ? "Restore" : "Remove"} task ${row.request.input_path}`}
                 title={row.excluded ? "Restore task" : "Remove task"}
                 onClick={() => toggleRow(row.request.input_path)}>
