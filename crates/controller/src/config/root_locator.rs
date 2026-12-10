@@ -37,12 +37,6 @@ pub(super) enum MigrationDestination {
     Active,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CacheRootKind {
-    SharedWithOwnedRoot,
-    Dedicated,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationMarker {
@@ -125,10 +119,10 @@ pub(super) fn validate_cache_root_destination(
     cache_root: &Path,
     data_root: &Path,
     owned_roots: &[PathBuf],
-) -> Result<CacheRootKind, ConfigError> {
+) -> Result<(), ConfigError> {
     if paths_equal(cache_root, data_root) {
         private::validate_root_location(cache_root, "paths.cache_root")?;
-        return Ok(CacheRootKind::SharedWithOwnedRoot);
+        return Ok(());
     }
     if path_contains(cache_root, data_root) {
         return Err(ConfigError::InvalidRoot {
@@ -138,26 +132,28 @@ pub(super) fn validate_cache_root_destination(
         });
     }
     match private::validate_root_location(cache_root, "paths.cache_root")? {
-        RootExistence::Missing => Ok(CacheRootKind::Dedicated),
+        RootExistence::Missing => Ok(()),
         RootExistence::Existing => {
             if owned_roots.iter().any(|root| paths_equal(cache_root, root)) {
-                return Ok(CacheRootKind::SharedWithOwnedRoot);
+                return Ok(());
             }
-            inspect_cache_directory(cache_root)?;
-            Ok(CacheRootKind::Dedicated)
+            inspect_cache_directory(cache_root)
         }
     }
 }
 
+/// Prepares the active cache root at startup. Destination checks belong to
+/// the settings change that picks a new root: here an existing cache root may
+/// predate markers and still hold task workspaces.
 pub(super) fn prepare_cache_root(
     cache_root: &Path,
     data_root: &Path,
     owned_roots: &[PathBuf],
 ) -> Result<(), ConfigError> {
-    // Check location and emptiness/marker before preparing or chmodding.
-    let kind = validate_cache_root_destination(cache_root, data_root, owned_roots)?;
     let prepared = private::prepare_root(cache_root, "paths.cache_root")?;
-    if kind == CacheRootKind::Dedicated {
+    let shared = paths_equal(cache_root, data_root)
+        || owned_roots.iter().any(|root| paths_equal(cache_root, root));
+    if !shared {
         persist_cache_marker(&prepared)?;
     }
     Ok(())

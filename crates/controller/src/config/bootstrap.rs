@@ -91,17 +91,6 @@ impl ConfigBootstrap {
                     source,
                 });
             }
-            root_locator::validate_migration_destination(&prepared_active_root, &data_root)?;
-            let mut owned_roots = root_locator::retained_sources(&prepared_active_root)?;
-            owned_roots.push(prepared_active_root.clone());
-            if !owned_roots.contains(&bootstrap_root) {
-                owned_roots.push(bootstrap_root.clone());
-            }
-            root_locator::validate_cache_root_destination(
-                &config.paths.temp_root,
-                &data_root,
-                &owned_roots,
-            )?;
             root_locator::migrate_data_root(&prepared_active_root, &data_root)?;
             root_locator::persist(&bootstrap_root, &data_root)?;
             active_data_root = data_root;

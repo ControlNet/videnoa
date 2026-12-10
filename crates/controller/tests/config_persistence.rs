@@ -273,41 +273,30 @@ fn restart_rejects_nonempty_data_root_without_changing_permissions() -> TestResu
     Ok(())
 }
 
+/// An install from before cache root markers keeps task workspaces in its own
+/// cache root; restarting, with or without a data root move, must still work.
 #[test]
-fn restart_rejects_nonempty_cache_root_without_changing_permissions() -> TestResult {
-    // Given: an existing non-empty directory configured as cache_root.
+fn restart_keeps_existing_nonempty_cache_root_without_marker() -> TestResult {
+    // Given: a separate cache root that already holds a task workspace.
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;
-    let cache_root = bootstrap.workspace().join("existing-media");
-    fs::create_dir(&cache_root)?;
-    fs::write(cache_root.join("movie.mkv"), "user media")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o755))?;
-    }
+    let cache_root = bootstrap.workspace().join("cache");
+    fs::create_dir_all(cache_root.join("task-1"))?;
+    fs::write(cache_root.join("task-1/part.mkv"), "partial")?;
     let mut changed = bootstrap.config().clone();
     changed.paths.temp_root.clone_from(&cache_root);
     bootstrap.persist(&changed.to_toml()?)?;
 
-    // When: startup checks the configured cache_root.
-    let result = ConfigBootstrap::open(workspace.path());
+    // When/Then: a plain restart accepts it.
+    let restarted = ConfigBootstrap::open(workspace.path())?;
+    assert_eq!(restarted.config().paths.temp_root, cache_root);
 
-    // Then: startup rejects the non-empty directory without chmodding it to 0700.
-    assert!(matches!(
-        result,
-        Err(videnoa_controller::config::ConfigError::InvalidRoot {
-            field: "paths.cache_root",
-            ..
-        })
-    ));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&cache_root)?.permissions().mode() & 0o777,
-            0o755
-        );
-    }
+    // When/Then: a restart that moves only the data root accepts it too.
+    let mut moved = restarted.config().clone();
+    moved.paths.data_root = restarted.workspace().join("data-next");
+    restarted.persist(&moved.to_toml()?)?;
+    let migrated = ConfigBootstrap::open(workspace.path())?;
+    assert_eq!(migrated.config().paths.temp_root, cache_root);
+    assert!(cache_root.join("task-1/part.mkv").exists());
     Ok(())
 }
