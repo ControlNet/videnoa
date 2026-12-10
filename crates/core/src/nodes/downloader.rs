@@ -18,7 +18,9 @@ use crate::types::{PortData, PortType};
 pub struct DownloaderNode;
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+// A stall limit per read; the async client's `timeout` would cap the whole
+// transfer and cut off large files.
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
 const DOWNLOAD_RETRY_BACKOFF_MS: u64 = 250;
 
@@ -111,7 +113,7 @@ fn download_to_file(
     block_on_http(async move {
         let client = reqwest::Client::builder()
             .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-            .timeout(DOWNLOAD_REQUEST_TIMEOUT)
+            .read_timeout(DOWNLOAD_READ_TIMEOUT)
             .build()
             .context("failed to build HTTP client for downloader")?;
 
