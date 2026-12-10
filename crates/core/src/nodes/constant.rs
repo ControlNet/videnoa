@@ -106,9 +106,10 @@ impl Node for ConstantNode {
                 PortData::Float(v)
             }
             PortType::Str => PortData::Str(value_str),
-            PortType::Bool => match value_str.as_str() {
-                "true" => PortData::Bool(true),
-                "false" => PortData::Bool(false),
+            // "0" is the palette default for every Constant type.
+            PortType::Bool => match value_str.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => PortData::Bool(true),
+                "false" | "0" => PortData::Bool(false),
                 _ => bail!(
                     "failed to parse '{}' as Bool: expected 'true' or 'false'",
                     value_str
@@ -262,7 +263,14 @@ mod tests {
         let mut node = ConstantNode::new();
         let ctx = ExecutionContext::default();
 
-        for (raw, expected) in [("true", true), ("false", false)] {
+        for (raw, expected) in [
+            ("true", true),
+            ("false", false),
+            ("True", true),
+            ("FALSE", false),
+            ("1", true),
+            ("0", false),
+        ] {
             let mut inputs = HashMap::new();
             inputs.insert("type".to_string(), PortData::Str("Bool".to_string()));
             inputs.insert("value".to_string(), PortData::Str(raw.to_string()));
@@ -280,7 +288,7 @@ mod tests {
         let mut node = ConstantNode::new();
         let ctx = ExecutionContext::default();
 
-        for invalid in ["0", "1", "True", "TRUE", "False", "yes", "flase", ""] {
+        for invalid in ["yes", "flase", "2", ""] {
             let inputs = HashMap::from([
                 ("type".to_string(), PortData::Str("Bool".to_string())),
                 ("value".to_string(), PortData::Str(invalid.to_string())),
