@@ -191,12 +191,27 @@ regressions in that work, fixed in follow-up commits:
   workspace (no marker yet) refused to start. Destination checks now live in
   the Settings change only; startup prepares the active cache root as before
   and writes the marker.
+- Add Batch: the swarm let every row be removed or restored after creation
+  started; the Controller E2E suite (not in the local gates) expects the list
+  to stay fixed. Now only a failed row can be skipped or restored.
+
+CI on Windows then exposed a bug from September: data root migration copied
+each file and called `sync_all` on a read-only handle, which Windows refuses
+(`FlushFileBuffers` needs write access, "Access is denied"), so moving the
+Controller data root never worked on Windows. The copy is now reopened for
+writing. Closing the test database before the restart does not help: SQLite
+deletes `-shm` after `pool.close()` returns, racing the copy on Linux.
+
+Local gates miss two CI legs: the Controller Playwright E2E suite
+(`cd controller-web && npx playwright install chromium && npx playwright test`)
+and the Windows Controller library tests.
 
 Known and left as is:
 
 - Untested on Windows: `CREATE_NO_WINDOW`, the `:` rejection, verbatim paths
   for `MoveFileExW`, desktop single-instance focus.
-- Dockerfile licence copy is unbuilt while the ONNX Runtime download 404s.
+- The ONNX Runtime download works again; CI's Docker smoke built the image
+  with the licence copies.
 - Unknown iroh peers share one failure bucket, kept in memory: after a
   Worker restart, five bad attempts from anyone who knows the endpoint id
   also block the real Controller for the window.
