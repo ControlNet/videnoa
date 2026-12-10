@@ -77,9 +77,10 @@ pub struct ServerOverride {
 const DEFAULT_MAX_ATTEMPTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(4);
 const SESSION_ABSOLUTE_SECONDS: u64 = 30 * 24 * 60 * 60;
 const SESSION_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
-/// Longest session lifetime, one hundred years. It is no policy limit; it
-/// keeps every session deadline inside the dates chrono can represent.
-pub const MAX_SESSION_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
+/// Longest configured duration (sessions, timeouts, retry delays), one
+/// hundred years. It is no policy limit; it keeps every deadline inside the
+/// dates chrono can represent.
+pub const MAX_DURATION_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 const TRANSFER_TIMEOUT_SECONDS: u64 = 5 * 60;
 const RETRY_MAXIMUM_SECONDS: u64 = 60;
 

@@ -155,7 +155,7 @@ async fn invalid_settings_and_cancelled_retry_return_typed_conflicts() -> TestRe
                 settings["timeouts"]["health_seconds"]
                     .as_u64()
                     .ok_or("health timeout missing")?,
-                604_801,
+                3_153_600_001,
             )),
         )?)
         .await?;

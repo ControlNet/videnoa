@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { CheckField, Field, TextAreaField } from "../ui/Field"
 
 import type { ApiClientError } from "../api/client"
-import { MAX_SESSION_SECONDS, type SettingsResponse, type SettingsUpdateRequest, settingsUpdateRequestSchema } from "../api/settingsSchemas"
+import { MAX_DURATION_SECONDS, type SettingsResponse, type SettingsUpdateRequest, settingsUpdateRequestSchema } from "../api/settingsSchemas"
 
 type SettingsEditorProps = {
   readonly settings: SettingsResponse
@@ -180,8 +180,8 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           <NumberField label="Server port" name="port" value={fields.serverPort} min={1} max={65_535} error={fieldErrors.serverPort ?? serverErrors.serverPort} onChange={(serverPort) => setFields({ ...fields, serverPort })} />
         </SettingsSection>
         <SettingsSection id="settings-auth" title="Authentication policy">
-          <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_SESSION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
-          <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_SESSION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
+          <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
+          <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
           <div className="settings-span-2">
             <CheckField
               id="settings-secure_cookie"
@@ -209,14 +209,14 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           <NumberField label="Concurrent downloads" name="max_concurrent_downloads" value={fields.downloads} min={1} max={65_535} error={fieldErrors.downloads ?? serverErrors.downloads} onChange={(downloads) => setFields({ ...fields, downloads })} />
         </SettingsSection>
         <SettingsSection id="settings-timeouts" title="Timeouts">
-          <NumberField label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={604_800} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
-          <NumberField label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={604_800} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
-          <NumberField label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={604_800} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
+          <NumberField label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
+          <NumberField label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
+          <NumberField label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
         </SettingsSection>
         <SettingsSection id="settings-retry" title="Retry policy">
-          <NumberField label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={604_800} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
-          <NumberField label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={604_800} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
-          <NumberField label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={100} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
+          <NumberField label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
+          <NumberField label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
+          <NumberField label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={4_294_967_295} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
         </SettingsSection>
         <SettingsSection id="settings-iroh" title="iroh relays" layout="stack">
           {!settings.iroh.restart_required ? null : (

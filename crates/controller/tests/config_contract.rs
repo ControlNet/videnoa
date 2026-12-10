@@ -124,6 +124,30 @@ fn session_lifetimes_beyond_one_hundred_years_are_rejected() {
 }
 
 #[test]
+fn timeouts_and_retry_delays_share_the_one_hundred_year_bound() -> TestResult {
+    // Given: a month-long transfer timeout, and one a second past the bound.
+    let month = complete_config().replace("transfer_seconds = 300", "transfer_seconds = 2592000");
+    let beyond = complete_config().replace("maximum_seconds = 60", "maximum_seconds = 3153600001");
+
+    // When / Then: the month loads and the excess fails at the typed boundary.
+    assert_eq!(
+        ControllerConfig::from_toml(&month)?
+            .timeouts
+            .transfer
+            .as_secs(),
+        2_592_000
+    );
+    assert!(matches!(
+        ControllerConfig::from_toml(&beyond),
+        Err(ConfigError::NumericOverflow {
+            field: "retry.maximum_seconds",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn serialization_roundtrip_preserves_every_public_field() -> TestResult {
     // Given: a non-default valid configuration.
     let source = complete_config()

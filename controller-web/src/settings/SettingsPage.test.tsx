@@ -83,7 +83,7 @@ describe("Settings page", () => {
     expect(screen.getByLabelText("Absolute session seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.getByLabelText("Idle session seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.getByLabelText("Concurrent uploads")).toHaveAttribute("min", "1")
-    expect(screen.getByLabelText("Transfer timeout seconds")).toHaveAttribute("max", "604800")
+    expect(screen.getByLabelText("Transfer timeout seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.queryByText("/synthetic/workspace")).not.toBeInTheDocument()
     expect(screen.queryByText("/synthetic/controller.toml")).not.toBeInTheDocument()
     expect(screen.queryByText(/migrations|root_handles/i)).not.toBeInTheDocument()

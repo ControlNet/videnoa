@@ -4,11 +4,9 @@ const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE
 const positiveIntegerSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
 const positiveU16Schema = z.number().int().min(1).max(65_535)
 const positiveU32Schema = z.number().int().min(1).max(4_294_967_295)
-// One hundred years, the Controller's MAX_SESSION_SECONDS.
-export const MAX_SESSION_SECONDS = 3_153_600_000
-const sessionDurationSchema = z.number().int().min(1).max(MAX_SESSION_SECONDS)
-// Update requests are capped by operations/settings/validate.rs (seven days, 100 attempts).
-const updateDurationSchema = z.number().int().min(1).max(604_800)
+// One hundred years, the Controller's MAX_DURATION_SECONDS.
+export const MAX_DURATION_SECONDS = 3_153_600_000
+const durationSchema = z.number().int().min(1).max(MAX_DURATION_SECONDS)
 
 // Settings groups are read loosely from responses (a newer Controller may add
 // a field) and sent strictly: settingsUpdateRequestSchema uses `.strict()`.
@@ -20,8 +18,8 @@ export const serverSettingsSchema = z.object({
 export const authSettingsSchema = z
   .object({
     secure_cookie: z.boolean(),
-    session_absolute_seconds: sessionDurationSchema,
-    session_idle_seconds: sessionDurationSchema,
+    session_absolute_seconds: durationSchema,
+    session_idle_seconds: durationSchema,
   })
   .strict()
   .refine((auth) => auth.session_idle_seconds <= auth.session_absolute_seconds, {
@@ -47,9 +45,9 @@ export const timeoutSettingsSchema = z.object({
 
 const timeoutSettingsUpdateSchema = z
   .object({
-    health_seconds: updateDurationSchema,
-    poll_seconds: updateDurationSchema,
-    transfer_seconds: updateDurationSchema,
+    health_seconds: durationSchema,
+    poll_seconds: durationSchema,
+    transfer_seconds: durationSchema,
   })
   .strict()
 
@@ -60,9 +58,9 @@ const retrySettingsObject = z.object({
 })
 const retrySettingsUpdateObject = z
   .object({
-    initial_seconds: updateDurationSchema,
-    maximum_seconds: updateDurationSchema,
-    max_attempts: z.number().int().min(1).max(100),
+    initial_seconds: durationSchema,
+    maximum_seconds: durationSchema,
+    max_attempts: positiveU32Schema,
   })
   .strict()
 const retryInOrder = (retry: { readonly initial_seconds: number; readonly maximum_seconds: number }) =>
@@ -103,8 +101,8 @@ export const settingsResponseSchema = z
     restart_required: z.boolean(),
     server: serverSettingsSchema,
     secure_cookie: z.boolean(),
-    session_absolute_seconds: sessionDurationSchema,
-    session_idle_seconds: sessionDurationSchema,
+    session_absolute_seconds: durationSchema,
+    session_idle_seconds: durationSchema,
     scheduler: schedulerStatusSchema,
     timeouts: timeoutSettingsSchema,
     retry: retrySettingsSchema,

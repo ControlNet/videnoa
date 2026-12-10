@@ -530,6 +530,37 @@ async fn session_lifetime_beyond_bound_is_rejected_before_commit() -> TestResult
     Ok(())
 }
 
+#[tokio::test]
+async fn startup_valid_long_timeouts_and_many_attempts_can_be_saved() -> TestResult {
+    // Given: an idle Controller.
+    let (_workspace, _bootstrap, state) = idle_settings_fixture().await?;
+    let current = state.store.config_manager().settings()?;
+    let mut request = SettingsUpdateRequest {
+        version: current.version,
+        paths: unchanged_paths(&state),
+        server: current.server,
+        auth: current.auth,
+        scheduler: current.scheduler,
+        timeouts: current.timeouts,
+        retry: current.retry,
+        iroh: None,
+    };
+    // Values a hand-edited controller.toml may hold and startup accepts.
+    request.timeouts.transfer_seconds = 30 * 24 * 60 * 60;
+    request.retry.maximum_seconds = 30 * 24 * 60 * 60;
+    request.retry.max_attempts = 1_000;
+
+    // When: the Settings page saves them unchanged.
+    let result = super::update(State(state.clone()), Ok(Json(request))).await;
+
+    // Then: the update is accepted.
+    assert!(result.is_ok(), "{:?}", result.err());
+    let saved = state.store.config_manager().settings()?;
+    assert_eq!(saved.timeouts.transfer_seconds, 30 * 24 * 60 * 60);
+    assert_eq!(saved.retry.max_attempts, 1_000);
+    Ok(())
+}
+
 async fn idle_settings_fixture() -> TestResult<(TempDir, ConfigBootstrap, OperationsState)> {
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;

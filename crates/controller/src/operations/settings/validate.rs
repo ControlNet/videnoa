@@ -3,14 +3,12 @@ use std::time::Duration;
 
 use crate::config::{
     AuthConfig, ControllerConfig, IrohConfig, PathConfig, RetryConfig, SchedulerConfig,
-    ServerConfig, TimeoutConfig, MAX_SESSION_SECONDS,
+    ServerConfig, TimeoutConfig, MAX_DURATION_SECONDS,
 };
 use crate::domain::SettingsUpdateRequest;
 
 use super::OperationsError;
 
-const MAX_DURATION_SECONDS: u64 = 7 * 24 * 60 * 60;
-const MAX_RETRY_ATTEMPTS: u32 = 100;
 
 /// Applies a settings request to `current`. Settings outside the API, such as
 /// workspace roots and history retention, and iroh relays the request omits
@@ -82,11 +80,11 @@ pub(super) fn validate(request: &SettingsUpdateRequest) -> Result<(), Operations
             "value must be greater than zero",
         ));
     }
-    validate_session_duration(
+    validate_duration(
         "session_absolute_seconds",
         request.auth.session_absolute_seconds,
     )?;
-    validate_session_duration("session_idle_seconds", request.auth.session_idle_seconds)?;
+    validate_duration("session_idle_seconds", request.auth.session_idle_seconds)?;
     if request.auth.session_idle_seconds > request.auth.session_absolute_seconds {
         return Err(OperationsError::InvalidField(
             "auth",
@@ -104,10 +102,10 @@ pub(super) fn validate(request: &SettingsUpdateRequest) -> Result<(), Operations
             "initial delay must not exceed maximum delay",
         ));
     }
-    if request.retry.max_attempts == 0 || request.retry.max_attempts > MAX_RETRY_ATTEMPTS {
+    if request.retry.max_attempts == 0 {
         return Err(OperationsError::InvalidField(
             "max_attempts",
-            "value must be between 1 and 100",
+            "value must be greater than zero",
         ));
     }
     Ok(())
@@ -144,16 +142,6 @@ fn nonzero_u16(value: u16) -> Result<std::num::NonZeroU16, OperationsError> {
 
 fn validate_duration(field: &'static str, value: u64) -> Result<(), OperationsError> {
     if value == 0 || value > MAX_DURATION_SECONDS {
-        return Err(OperationsError::InvalidField(
-            field,
-            "value must be between one second and seven days",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_session_duration(field: &'static str, value: u64) -> Result<(), OperationsError> {
-    if value == 0 || value > MAX_SESSION_SECONDS {
         return Err(OperationsError::InvalidField(
             field,
             "value must be between one second and one hundred years",

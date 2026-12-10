@@ -8,19 +8,19 @@ use super::raw::{RawControllerConfig, RawIrohConfig};
 const MAX_RETENTION_DAYS: u64 = 36_500;
 use super::{
     AuthConfig, ConfigError, ControllerConfig, HistoryConfig, IrohConfig, PathConfig, RetryConfig,
-    SchedulerConfig, ServerConfig, TimeoutConfig, MAX_SESSION_SECONDS,
+    SchedulerConfig, ServerConfig, TimeoutConfig, MAX_DURATION_SECONDS,
 };
 
 pub(super) fn build_config(
     raw: &RawControllerConfig,
     workspace: &Path,
 ) -> Result<ControllerConfig, ConfigError> {
-    let session_absolute = session_duration(
+    let session_absolute = positive_duration(
         "auth.session_absolute_seconds",
         raw.auth.session_absolute_seconds,
     )?;
     let session_idle =
-        session_duration("auth.session_idle_seconds", raw.auth.session_idle_seconds)?;
+        positive_duration("auth.session_idle_seconds", raw.auth.session_idle_seconds)?;
     if session_idle > session_absolute {
         return Err(ConfigError::InvalidSessionBounds);
     }
@@ -134,18 +134,14 @@ fn positive_duration(field: &'static str, value: u64) -> Result<Duration, Config
     if value == 0 {
         return Err(ConfigError::ZeroValue { field });
     }
-    Ok(Duration::from_secs(value))
-}
-
-fn session_duration(field: &'static str, value: u64) -> Result<Duration, ConfigError> {
-    if value > MAX_SESSION_SECONDS {
+    if value > MAX_DURATION_SECONDS {
         return Err(ConfigError::NumericOverflow {
             field,
             value,
-            maximum: MAX_SESSION_SECONDS,
+            maximum: MAX_DURATION_SECONDS,
         });
     }
-    positive_duration(field, value)
+    Ok(Duration::from_secs(value))
 }
 
 fn retention_days(field: &'static str, value: u64) -> Result<NonZeroU32, ConfigError> {

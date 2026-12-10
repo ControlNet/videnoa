@@ -48,7 +48,7 @@ describe("settings API schemas", () => {
     expect(parsed.success).toBe(true)
   })
 
-  it("accepts startup-valid timeout and retry values above the update caps in responses", () => {
+  it("accepts startup-valid timeout and retry values in responses", () => {
     // Given: settings loaded from controller.toml within startup validation bounds.
     const startupValid = {
       ...testOnlySettings,
@@ -126,8 +126,8 @@ describe("settings API schemas", () => {
         max_concurrent_uploads: 65_535,
         max_concurrent_downloads: 65_535,
       },
-      timeouts: { health_seconds: 604_800, poll_seconds: 604_800, transfer_seconds: 604_800 },
-      retry: { initial_seconds: 604_800, maximum_seconds: 604_800, max_attempts: 100 },
+      timeouts: { health_seconds: 3_153_600_000, poll_seconds: 3_153_600_000, transfer_seconds: 3_153_600_000 },
+      retry: { initial_seconds: 3_153_600_000, maximum_seconds: 3_153_600_000, max_attempts: 4_294_967_295 },
       server: { host: "::", port: 65_535 },
       auth: { secure_cookie: false, session_absolute_seconds: 3_153_600_000, session_idle_seconds: 3_153_600_000 },
     }
@@ -165,9 +165,9 @@ describe("settings API schemas", () => {
     ["zero upload limit", { scheduler: { ...testOnlySettings.scheduler, max_concurrent_uploads: 0 } }],
     ["excess prefetch", { scheduler: { ...testOnlySettings.scheduler, prefetch_per_worker: 65_536 } }],
     ["zero timeout", { timeouts: { ...testOnlySettings.timeouts, health_seconds: 0 } }],
-    ["excess timeout", { timeouts: { ...testOnlySettings.timeouts, transfer_seconds: 604_801 } }],
+    ["excess timeout", { timeouts: { ...testOnlySettings.timeouts, transfer_seconds: 3_153_600_001 } }],
     ["zero attempts", { retry: { ...testOnlySettings.retry, max_attempts: 0 } }],
-    ["excess attempts", { retry: { ...testOnlySettings.retry, max_attempts: 101 } }],
+    ["excess attempts", { retry: { ...testOnlySettings.retry, max_attempts: 4_294_967_296 } }],
     ["inverted delay", { retry: { ...testOnlySettings.retry, initial_seconds: 31 } }],
     ["zero server port", { server: { ...testOnlySettings.server, port: 0 } }],
     ["excess server port", { server: { ...testOnlySettings.server, port: 65_536 } }],
