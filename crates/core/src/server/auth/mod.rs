@@ -44,6 +44,7 @@ struct Database {
     failures: HashMap<RateLimitKey, VecDeque<i64>>,
     // Iroh endpoint ids that have authenticated with the current password keep
     // their own rate-limit bucket; all other iroh dialers share one bucket.
+    // Mirrored in the `iroh_peers` table so a restart keeps them.
     known_iroh_peers: HashSet<videnoa_transport::EndpointId>,
     // Ephemeral bearer verifier, guarded by the credential transaction mutex. Never serialized.
     cached_password_digest: Option<[u8; 32]>,
@@ -251,7 +252,8 @@ fn open_database(dir: &Path) -> anyhow::Result<(File, Connection)> {
         CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (token_digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, fingerprint TEXT NOT NULL,
             created INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires INTEGER NOT NULL, idle_expires INTEGER NOT NULL, secure INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY CHECK(id=1), cookie_scope TEXT NOT NULL);")?;
+        CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY CHECK(id=1), cookie_scope TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS iroh_peers (endpoint_id BLOB PRIMARY KEY);")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -278,8 +280,26 @@ pub fn reset(dir: &Path) -> anyhow::Result<()> {
     let transaction = connection.transaction()?;
     transaction.execute("DELETE FROM credential", [])?;
     transaction.execute("DELETE FROM sessions", [])?;
+    transaction.execute("DELETE FROM iroh_peers", [])?;
     transaction.commit()?;
     Ok(())
+}
+fn load_known_iroh_peers(
+    conn: &Connection,
+) -> anyhow::Result<HashSet<videnoa_transport::EndpointId>> {
+    let mut statement = conn.prepare("SELECT endpoint_id FROM iroh_peers")?;
+    let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut peers = HashSet::new();
+    for row in rows {
+        let bytes = row?;
+        if let Some(id) = <[u8; 32]>::try_from(bytes.as_slice())
+            .ok()
+            .and_then(|bytes| videnoa_transport::EndpointId::from_bytes(&bytes).ok())
+        {
+            peers.insert(id);
+        }
+    }
+    Ok(peers)
 }
 fn load_or_create_cookie_name(conn: &Connection) -> anyhow::Result<String> {
     let scope = match conn
@@ -311,6 +331,7 @@ impl AuthService {
         policy.validate()?;
         let (lock, connection) = open_database(dir)?;
         let cookie_name = load_or_create_cookie_name(&connection)?;
+        let known_iroh_peers = load_known_iroh_peers(&connection)?;
         let stored = stored_hash(&connection)?;
         if let Some(hash) = &stored {
             let parsed = PasswordHash::new(hash)
@@ -328,7 +349,7 @@ impl AuthService {
                 connection,
                 cookie_name,
                 failures: HashMap::new(),
-                known_iroh_peers: HashSet::new(),
+                known_iroh_peers,
                 cached_password_digest: None,
                 password_set: password_set.clone(),
                 #[cfg(test)]
@@ -443,6 +464,20 @@ impl Database {
             AuthPeer::Iroh(_) => RateLimitKey::IrohUnknown,
         }
     }
+    /// Gives `id` its own rate-limit bucket from now on, across restarts.
+    /// Returns false when it already had one.
+    fn remember_iroh_peer(&mut self, id: videnoa_transport::EndpointId) -> bool {
+        if !self.known_iroh_peers.insert(id) {
+            return false;
+        }
+        if let Err(error) = self.connection.execute(
+            "INSERT OR IGNORE INTO iroh_peers (endpoint_id) VALUES (?)",
+            [id.as_bytes().as_slice()],
+        ) {
+            tracing::warn!(%error, "could not store a known iroh peer");
+        }
+        true
+    }
     /// Drops failures older than the 300 s window and refuses a peer that
     /// already has five.
     fn check_rate_limit(&mut self, peer: AuthPeer, now: i64) -> Result<(), AuthError> {
@@ -486,7 +521,7 @@ impl Database {
                 AuthPeer::Iroh(id) => {
                     // Move a newly recognized iroh peer to its own bucket without
                     // clearing failures accumulated by other unknown peers.
-                    if !self.known_iroh_peers.insert(id) {
+                    if !self.remember_iroh_peer(id) {
                         self.failures.remove(&RateLimitKey::IrohKnown(id));
                     }
                 }
@@ -526,7 +561,7 @@ impl Database {
             // clears failures, matching the Controller.
             if cached_match {
                 if let Some(AuthPeer::Iroh(id)) = context.peer {
-                    self.known_iroh_peers.insert(id);
+                    self.remember_iroh_peer(id);
                 }
             } else {
                 self.verify(context, password, hash)?;
@@ -668,6 +703,13 @@ impl Database {
                 let result = (|| {
                     self.connection.execute("INSERT INTO credential VALUES (1,?) ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash", [&hash])?;
                     self.connection.execute("DELETE FROM sessions", [])?;
+                    self.connection.execute("DELETE FROM iroh_peers", [])?;
+                    if let Some(AuthPeer::Iroh(id)) = context.peer {
+                        self.connection.execute(
+                            "INSERT INTO iroh_peers (endpoint_id) VALUES (?)",
+                            [id.as_bytes().as_slice()],
+                        )?;
+                    }
                     self.issue(&hash, policy)
                 })();
                 match result {
@@ -705,6 +747,7 @@ impl Database {
                     let transaction = self.connection.transaction()?;
                     transaction.execute("DELETE FROM credential", [])?;
                     transaction.execute("DELETE FROM sessions", [])?;
+                    transaction.execute("DELETE FROM iroh_peers", [])?;
                     transaction.commit()
                 })();
                 if let Err(error) = result {

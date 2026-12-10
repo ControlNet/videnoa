@@ -1260,6 +1260,65 @@ async fn unknown_iroh_peers_share_rate_limit_bucket_while_known_peers_keep_their
 }
 
 #[tokio::test]
+async fn known_iroh_peers_survive_a_restart_until_the_password_changes() {
+    use videnoa_transport::TunnelError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    // Given: the Controller authenticated over iroh before the Worker restarted.
+    let controller = fresh_iroh_peer();
+    service
+        .verify_tunnel(controller, password.clone())
+        .await
+        .unwrap();
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+
+    // When: unknown peers exhaust the shared bucket.
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+
+    // Then: the Controller keeps its own bucket.
+    service
+        .verify_tunnel(controller, password.clone())
+        .await
+        .unwrap();
+
+    // A password change forgets it, also across a restart.
+    let next_password = uuid::Uuid::new_v4().to_string();
+    service
+        .execute(bearer_context(&password), setup(&next_password))
+        .await
+        .unwrap();
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service.verify_tunnel(controller, next_password).await,
+        Err(TunnelError::RateLimited)
+    );
+}
+
+#[tokio::test]
 async fn non_ascii_foreign_cookies_do_not_break_session_auth() {
     let dir = tempfile::tempdir().unwrap();
     let password = uuid::Uuid::new_v4().to_string();
