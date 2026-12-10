@@ -9,7 +9,6 @@ use crate::domain::SettingsUpdateRequest;
 
 use super::OperationsError;
 
-
 /// Applies a settings request to `current`. Settings outside the API, such as
 /// workspace roots and history retention, and iroh relays the request omits
 /// are kept.
