@@ -200,7 +200,7 @@ async fn path_change_is_staged_for_restart_after_scheduler_is_drained() -> TestR
     let current = store.config_manager().settings()?;
     let root = crate::paths::normalize_resolved(bootstrap.workspace().to_path_buf());
     let moved_data = root.join("moved-data");
-    let moved_cache = root.join("media/.videnoa-cache");
+    let moved_cache = root.join("media").join(".videnoa-cache");
     let request = SettingsUpdateRequest {
         version: current.version,
         paths: SettingsPaths {
@@ -558,6 +558,12 @@ async fn idle_settings_fixture() -> TestResult<(TempDir, ConfigBootstrap, Operat
     Ok((workspace, bootstrap, state))
 }
 
+/// A real restart closes the database first; Windows refuses to copy a data
+/// root while SQLite still holds its files open.
+async fn shut_down(state: OperationsState) {
+    state.store.database().pool().close().await;
+}
+
 fn paused_path_request(
     state: &OperationsState,
     paths: SettingsPaths,
@@ -705,6 +711,7 @@ async fn path_change_accepts_empty_destinations_and_restarts_cleanly() -> TestRe
     let _ = apply(&state, request)
         .await
         .map_err(|error| std::io::Error::other(format!("settings update failed: {error:?}")))?;
+    shut_down(state).await;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -764,6 +771,8 @@ async fn data_root_only_change_keeps_prior_data_root_as_cache_root() -> TestResu
     let _ = apply(&state, request)
         .await
         .map_err(|error| std::io::Error::other(format!("settings update failed: {error:?}")))?;
+    let prior_cache_root = state.config.paths.temp_root.clone();
+    shut_down(state).await;
     let restarted = ConfigBootstrap::open(workspace.path())?;
 
     // Then: migration succeeds and the prior data_root remains usable as cache_root.
@@ -773,7 +782,7 @@ async fn data_root_only_change_keeps_prior_data_root_as_cache_root() -> TestResu
     );
     assert_eq!(
         crate::paths::normalize_resolved(restarted.config().paths.temp_root.clone()),
-        crate::paths::normalize_resolved(state.config.paths.temp_root.clone())
+        crate::paths::normalize_resolved(prior_cache_root)
     );
     Ok(())
 }
