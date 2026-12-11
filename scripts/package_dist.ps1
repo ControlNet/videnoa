@@ -464,13 +464,72 @@ function Join-BinaryFiles {
 function Copy-DirectoryContents {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDir,
-        [Parameter(Mandatory = $true)][string]$DestinationDir
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [string[]]$ExcludeTopLevelDirs = @(),
+        [string[]]$ExcludeAnyDepthDirs = @()
     )
 
     New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
     $children = Get-ChildItem -LiteralPath $SourceDir -Force
     foreach ($child in $children) {
-        Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Recurse -Force
+        if ($child.PSIsContainer) {
+            if (($ExcludeTopLevelDirs -contains $child.Name) -or ($ExcludeAnyDepthDirs -contains $child.Name)) {
+                continue
+            }
+            $childDest = Join-Path -Path $DestinationDir -ChildPath $child.Name
+            if ($ExcludeAnyDepthDirs.Count -gt 0) {
+                Copy-DirectoryContents -SourceDir $child.FullName -DestinationDir $childDest -ExcludeAnyDepthDirs $ExcludeAnyDepthDirs
+            }
+            else {
+                Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Recurse -Force
+            }
+        }
+        else {
+            Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Force
+        }
+    }
+}
+
+function Assert-WorkDirOutsideSourceDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkDir,
+        [Parameter(Mandatory = $true)][string]$ResolvedSourceDir
+    )
+
+    $sourceInput = if ([System.IO.Path]::IsPathRooted($ResolvedSourceDir)) {
+        $ResolvedSourceDir
+    }
+    else {
+        Join-Path -Path (Get-Location).Path -ChildPath $ResolvedSourceDir
+    }
+    $workInput = if ([System.IO.Path]::IsPathRooted($WorkDir)) {
+        $WorkDir
+    }
+    else {
+        Join-Path -Path (Get-Location).Path -ChildPath $WorkDir
+    }
+
+    $normSource = [System.IO.Path]::GetFullPath($sourceInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $normWork = [System.IO.Path]::GetFullPath($workInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if ([string]::IsNullOrEmpty($normSource)) { $normSource = [System.IO.Path]::GetFullPath($sourceInput) }
+    if ([string]::IsNullOrEmpty($normWork)) { $normWork = [System.IO.Path]::GetFullPath($workInput) }
+
+    $comparison = if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    }
+    else {
+        [System.StringComparison]::Ordinal
+    }
+
+    $prefix = if ($normSource.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $normSource
+    }
+    else {
+        $normSource + [System.IO.Path]::DirectorySeparatorChar
+    }
+
+    if ([string]::Equals($normWork, $normSource, $comparison) -or $normWork.StartsWith($prefix, $comparison)) {
+        Fail ("-WorkDir must not resolve inside -SourceDir: {0} (resolved: {1}, source: {2})" -f $WorkDir, $normWork, $normSource)
     }
 }
 
@@ -633,6 +692,22 @@ switch ($resolvedPlatform) {
     }
 }
 
+$resolvedSourceDir = $null
+if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
+    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
+        Fail "-SourceDir is not a directory: $SourceDir"
+    }
+
+    $resolvedSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedSourceDir 'Cargo.toml') -PathType Leaf)) {
+        Fail "-SourceDir does not look like videnoa repository root: $SourceDir"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($WorkDir)) {
+        Assert-WorkDirOutsideSourceDir -WorkDir $WorkDir -ResolvedSourceDir $resolvedSourceDir
+    }
+}
+
 if (-not (Test-Path -LiteralPath $OutputDir -PathType Container)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 }
@@ -672,19 +747,14 @@ try {
         Remove-Item -LiteralPath $cloneDir -Recurse -Force
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
-        if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
-            Fail "-SourceDir is not a directory: $SourceDir"
-        }
-
-        $resolvedSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
-        if (-not (Test-Path -LiteralPath (Join-Path $resolvedSourceDir 'Cargo.toml') -PathType Leaf)) {
-            Fail "-SourceDir does not look like videnoa repository root: $SourceDir"
-        }
-
+    if ($null -ne $resolvedSourceDir) {
         Write-Log "copying source tree from local checkout: $resolvedSourceDir"
         New-Item -ItemType Directory -Path $cloneDir -Force | Out-Null
-        Copy-DirectoryContents -SourceDir $resolvedSourceDir -DestinationDir $cloneDir
+        Copy-DirectoryContents `
+            -SourceDir $resolvedSourceDir `
+            -DestinationDir $cloneDir `
+            -ExcludeTopLevelDirs @('target', 'data', 'lib', 'models', 'trt_cache', 'ort-dist', 'bin') `
+            -ExcludeAnyDepthDirs @('node_modules', 'dist')
     }
     else {
         Write-Log "cloning repository: https://github.com/$Repo.git"

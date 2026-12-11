@@ -313,6 +313,67 @@ validate_linux_runtime_libs() {
   fi
 }
 
+resolve_path_for_containment() {
+  local input="$1"
+  local abs_path
+  if [[ "$input" == /* ]]; then
+    abs_path="$input"
+  else
+    abs_path="$PWD/$input"
+  fi
+
+  while [[ "$abs_path" != "/" && "$abs_path" == */ ]]; do
+    abs_path="${abs_path%/}"
+  done
+
+  local probe="$abs_path"
+  local -a suffix_parts=()
+  while [[ ! -d "$probe" && "$probe" != "/" ]]; do
+    local base="${probe##*/}"
+    local parent="${probe%/*}"
+    [[ -n "$parent" ]] || parent="/"
+    suffix_parts=("$base" "${suffix_parts[@]}")
+    probe="$parent"
+  done
+
+  local resolved
+  resolved="$(cd "$probe" && pwd -P)"
+
+  local part
+  for part in "${suffix_parts[@]+"${suffix_parts[@]}"}"; do
+    case "$part" in
+      ""|".")
+        ;;
+      "..")
+        if [[ "$resolved" != "/" ]]; then
+          resolved="${resolved%/*}"
+          [[ -n "$resolved" ]] || resolved="/"
+        fi
+        ;;
+      *)
+        if [[ "$resolved" == "/" ]]; then
+          resolved="/$part"
+        else
+          resolved="$resolved/$part"
+        fi
+        ;;
+    esac
+  done
+
+  printf '%s\n' "$resolved"
+}
+
+assert_work_dir_outside_source_dir() {
+  local work_dir="$1"
+  local resolved_source="$2"
+  local resolved_work
+  resolved_work="$(resolve_path_for_containment "$work_dir")"
+
+  if [[ "$resolved_source" == "/" || "$resolved_work" == "$resolved_source" || "$resolved_work" == "$resolved_source/"* ]]; then
+    die "--work-dir must not resolve inside --source-dir: $work_dir (resolved: $resolved_work, source: $resolved_source)"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
@@ -373,6 +434,7 @@ require_cmd wget
 require_cmd unzip
 require_cmd mktemp
 require_cmd sha256sum
+require_cmd tar
 
 readonly MISC_DIGESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/misc_assets.sha256"
 [[ -f "$MISC_DIGESTS" ]] || die "missing pinned asset digests: $MISC_DIGESTS"
@@ -405,6 +467,18 @@ case "$PLATFORM" in
     ;;
 esac
 
+local_source=""
+if [[ -n "$SOURCE_DIR" ]]; then
+  [[ -d "$SOURCE_DIR" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
+  local_source="$(cd "$SOURCE_DIR" && pwd -P)"
+  [[ -d "$local_source" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
+  [[ -f "$local_source/Cargo.toml" ]] || die "--source-dir does not look like videnoa repository root: $SOURCE_DIR"
+
+  if [[ -n "$WORK_DIR" ]]; then
+    assert_work_dir_outside_source_dir "$WORK_DIR" "$local_source"
+  fi
+fi
+
 mkdir -p "$OUTPUT_DIR"
 
 if [[ -z "$WORK_DIR" ]]; then
@@ -430,15 +504,22 @@ fi
 mkdir -p "$DOWNLOAD_DIR"
 rm -rf "$CLONE_DIR"
 
-if [[ -n "$SOURCE_DIR" ]]; then
-  [[ -d "$SOURCE_DIR" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
-  local_source="$(cd "$SOURCE_DIR" && pwd -P)"
-  [[ -d "$local_source" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
-  [[ -f "$local_source/Cargo.toml" ]] || die "--source-dir does not look like videnoa repository root: $SOURCE_DIR"
-
+if [[ -n "$local_source" ]]; then
   log "copying source tree from local checkout: $local_source"
   mkdir -p "$CLONE_DIR"
-  cp -a "$local_source"/. "$CLONE_DIR"/
+  tar -C "$local_source" \
+    --exclude='./target' \
+    --exclude='./data' \
+    --exclude='./lib' \
+    --exclude='./models' \
+    --exclude='./trt_cache' \
+    --exclude='./ort-dist' \
+    --exclude='./bin' \
+    --exclude='*/node_modules' \
+    --exclude='./node_modules' \
+    --exclude='*/dist' \
+    --exclude='./dist' \
+    -cf - . | tar -C "$CLONE_DIR" -xf -
 else
   log "cloning repository: https://github.com/${REPO}.git"
   git clone --depth 1 "https://github.com/${REPO}.git" "$CLONE_DIR"
