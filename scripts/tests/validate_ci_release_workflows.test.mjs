@@ -377,6 +377,82 @@ for (const name of ["package-linux64", "package-win64"]) {
 	archive.run = archive.run.replaceAll("$LASTEXITCODE", "$null");
 	expectContractFailure("release Windows archive ignores 7z failures", () => validateReleaseWorkflow(workflow), /package-win64.*7z/);
 }
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const verifyStep = workflow.jobs["package-win64"].steps.find(
+		(step) => step.name === "Validate archive root layout",
+	);
+	assert.ok(verifyStep, "package-win64: missing Validate archive root layout step");
+	verifyStep.run = verifyStep.run.replace(/7z t \$firstVolume[\s\S]*?(?=\$listing)/, "");
+	expectContractFailure(
+		"release Windows archive skips 7z t integrity check",
+		() => validateReleaseWorkflow(workflow),
+		/package-win64: Validate archive root layout must run 7z t \$firstVolume/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const steps = workflow.jobs["dockerhub-publish"].steps;
+	const loginIndex = steps.findIndex((step) => step.uses?.startsWith("docker/login-action@"));
+	assert.ok(loginIndex >= 0, "dockerhub-publish: missing login step");
+	const [loginStep] = steps.splice(loginIndex, 1);
+	const pushIndex = steps.findIndex((step) => /\bdocker push\b/.test(step.run ?? ""));
+	steps.splice(pushIndex, 0, loginStep);
+	expectContractFailure(
+		"DockerHub login placed after image builds",
+		() => validateReleaseWorkflow(workflow),
+		/must log in to DockerHub after credential preflight and before building images/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const deps = workflow.jobs["package-win64"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	assert.ok(deps, "package-win64: missing Install dependencies step");
+	deps.run = deps.run.replace("$global:LASTEXITCODE = 0", "");
+	expectContractFailure(
+		"release package-win64 aria2 fallback leaks LASTEXITCODE",
+		() => validateReleaseWorkflow(workflow),
+		/\$global:LASTEXITCODE = 0/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const deps = workflow.jobs["package-win64-smoke"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	assert.ok(deps, "package-win64-smoke: missing Install dependencies step");
+	deps.run = deps.run.replace("$global:LASTEXITCODE = 0", "");
+	expectContractFailure(
+		"package-win64-smoke aria2 fallback leaks LASTEXITCODE",
+		() => validateUnitWorkflow(workflow),
+		/\$global:LASTEXITCODE = 0/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const wq = workflow.jobs["workspace-quality"];
+	wq.steps = wq.steps.filter((step) => !step.run?.includes("cargo test --locked -p videnoa-desktop"));
+	expectContractFailure(
+		"videnoa-desktop tests omitted from workspace-quality",
+		() => validateUnitWorkflow(workflow),
+		/cargo test --locked -p videnoa-desktop/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const desktopStep = workflow.jobs["workspace-quality"].steps.find((step) =>
+		step.run?.includes("cargo test --locked -p videnoa-desktop"),
+	);
+	assert.ok(desktopStep, "workspace-quality: missing videnoa-desktop test step");
+	delete desktopStep.env;
+	expectContractFailure(
+		"videnoa-desktop tests omit VIDENOA_WEB_PREBUILT",
+		() => validateUnitWorkflow(workflow),
+		/VIDENOA_WEB_PREBUILT=1/,
+	);
+}
 
 {
 	const workflow = structuredClone(loadWorkflow(releasePath));

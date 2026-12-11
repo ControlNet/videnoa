@@ -85,6 +85,12 @@ export function validateReleaseWorkflow(workflow) {
 	const dockerPublish = requireJob(jobs, "dockerhub-publish");
 	requireNeeds(dockerPublish, "dockerhub-publish", packagingJobs);
 	const dockerSteps = dockerPublish.steps ?? [];
+	const preflightIndex = dockerSteps.findIndex(
+		(step) => step.name === "Preflight DockerHub credentials",
+	);
+	const loginIndex = dockerSteps.findIndex((step) =>
+		step.uses?.startsWith("docker/login-action@"),
+	);
 	const controllerBuildIndex = dockerSteps.findIndex(
 		(step) =>
 			step.uses?.startsWith("docker/build-push-action@") &&
@@ -98,6 +104,13 @@ export function validateReleaseWorkflow(workflow) {
 	requireValue(
 		controllerBuildIndex >= 0 && workerBuildIndex >= 0,
 		"dockerhub-publish must build both Worker and Controller Docker images",
+	);
+	const firstBuildIndex = Math.min(controllerBuildIndex, workerBuildIndex);
+	requireValue(
+		preflightIndex >= 0 &&
+			loginIndex > preflightIndex &&
+			loginIndex < firstBuildIndex,
+		"dockerhub-publish must log in to DockerHub after credential preflight and before building images",
 	);
 	for (const [label, index] of [
 		["Controller", controllerBuildIndex],
@@ -147,6 +160,24 @@ export function validateReleaseWorkflow(workflow) {
 	}
 	const archive = jobs["package-win64"].steps.find((step) => step.run?.includes("7z a"));
 	requireValue(archive?.run.includes("$LASTEXITCODE"), "package-win64: the 7z archive step must check $LASTEXITCODE");
+	const winArchiveVerify = jobs["package-win64"].steps.find(
+		(step) => step.name === "Validate archive root layout",
+	);
+	const testPos = winArchiveVerify?.run?.indexOf("7z t $firstVolume") ?? -1;
+	const listPos = winArchiveVerify?.run?.indexOf("7z l $firstVolume") ?? -1;
+	requireValue(
+		testPos >= 0 &&
+			listPos > testPos &&
+			winArchiveVerify.run.slice(testPos, listPos).includes("$LASTEXITCODE"),
+		"package-win64: Validate archive root layout must run 7z t $firstVolume and check $LASTEXITCODE before listing",
+	);
+	const winDeps = jobs["package-win64"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	requireValue(
+		winDeps?.run?.includes("$global:LASTEXITCODE = 0"),
+		"package-win64: Install dependencies must reset $global:LASTEXITCODE = 0 on aria2 fallback",
+	);
 	const linux = requireJob(jobs, "package-controller-linux");
 	requireNeeds(linux, "package-controller-linux", [
 		"version-gate",

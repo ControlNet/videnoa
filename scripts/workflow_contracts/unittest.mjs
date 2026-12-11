@@ -42,6 +42,7 @@ export function validateUnitWorkflow(workflow) {
 			"videnoa-win64-smoke.7z",
 			"-mx=0",
 			"7z t $firstVolume",
+			"$global:LASTEXITCODE = 0",
 			"Swatinem/rust-cache@",
 			"CARGO_TARGET_DIR",
 		],
@@ -89,14 +90,31 @@ export function validateUnitWorkflow(workflow) {
 	}
 	requireText(jobs["web-build-check"], "web-build-check", ["actions/upload-artifact@", "worker-web-windows", "if-no-files-found"]);
 	requireText(jobs["package-win64-smoke"], "package-win64-smoke", ["actions/download-artifact@", "worker-web-windows", "-FrontendDist"]);
-	// The whole workspace is held to fmt, strict Clippy, advisory and license
-	// checks.
-	requireText(requireJob(jobs, "workspace-quality"), "workspace-quality", [
+	// The whole workspace is held to fmt, strict Clippy, desktop tests,
+	// advisory and license checks.
+	const workspaceQuality = requireJob(jobs, "workspace-quality");
+	requireText(workspaceQuality, "workspace-quality", [
 		"cargo fmt --all -- --check",
 		"cargo clippy --locked --workspace --all-targets -- -D warnings",
+		"cargo test --locked -p videnoa-desktop",
 		"EmbarkStudios/cargo-deny-action@",
 		"check advisories licenses",
 	]);
+	const webBuildStepIndex = workspaceQuality.steps.findIndex((step) =>
+		step.run?.includes("npm run build"),
+	);
+	const desktopTestStep = workspaceQuality.steps.find((step) =>
+		step.run?.includes("cargo test --locked -p videnoa-desktop"),
+	);
+	const desktopTestIndex = workspaceQuality.steps.indexOf(desktopTestStep);
+	requireValue(
+		webBuildStepIndex >= 0 && desktopTestIndex > webBuildStepIndex,
+		"workspace-quality: desktop tests must run after building web assets",
+	);
+	requireValue(
+		desktopTestStep?.env?.VIDENOA_WEB_PREBUILT === "1",
+		"workspace-quality: desktop tests must set VIDENOA_WEB_PREBUILT=1",
+	);
 	requireText(requireJob(jobs, "workflow-contracts"), "workflow-contracts", [
 		"npm ci --no-fund",
 		"scripts/tests/package_dist_download_test.sh",
