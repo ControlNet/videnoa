@@ -656,7 +656,9 @@ Settings page. Path changes require a paused scheduler and no nonterminal tasks.
 They are persisted immediately and reported with `restart_required=true`, then
 activated during the next Controller start. Startup copies durable state into a
 new empty DATA ROOT before opening SQLite and keeps the original root as rollback
-evidence. The configuration file is always `<DATA ROOT>/controller.toml`.
+evidence. The configuration file is always `<DATA ROOT>/controller.toml`. A
+Controller data root cannot be moved between Windows and Linux because database
+migrations are verified against the checkout's line endings.
 
 Saved iroh relays are likewise persisted immediately and applied at the next
 start; `iroh.restart_required` reports the pending change separately from the
