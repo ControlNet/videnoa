@@ -36,6 +36,8 @@ jobs:
         run: npm ci --no-fund
       - name: Test Linux release asset download retries
         run: bash scripts/tests/package_dist_download_test.sh
+      - name: Test package_dist source copy and work-dir containment
+        run: bash scripts/tests/package_dist_source_copy_test.sh
       - name: Test development media tools setup
         run: bash scripts/tests/setup_dev_media_tools_test.sh
       - name: Validate CI and release matrices
