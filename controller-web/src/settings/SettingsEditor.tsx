@@ -106,29 +106,29 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
       },
       server: {
         host: fields.serverHost.trim(),
-        port: Number(fields.serverPort),
+        port: parseStrictInt(fields.serverPort),
       },
       auth: {
         secure_cookie: fields.secureCookie,
-        session_absolute_seconds: Number(fields.sessionAbsolute),
-        session_idle_seconds: Number(fields.sessionIdle),
+        session_absolute_seconds: parseStrictInt(fields.sessionAbsolute),
+        session_idle_seconds: parseStrictInt(fields.sessionIdle),
       },
       scheduler: {
         paused: settings.scheduler.paused,
-        default_compute_slots: Number(fields.defaultSlots),
-        prefetch_per_worker: Number(fields.prefetch),
-        max_concurrent_uploads: Number(fields.uploads),
-        max_concurrent_downloads: Number(fields.downloads),
+        default_compute_slots: parseStrictInt(fields.defaultSlots),
+        prefetch_per_worker: parseStrictInt(fields.prefetch),
+        max_concurrent_uploads: parseStrictInt(fields.uploads),
+        max_concurrent_downloads: parseStrictInt(fields.downloads),
       },
       timeouts: {
-        health_seconds: Number(fields.health),
-        poll_seconds: Number(fields.poll),
-        transfer_seconds: Number(fields.transfer),
+        health_seconds: parseStrictInt(fields.health),
+        poll_seconds: parseStrictInt(fields.poll),
+        transfer_seconds: parseStrictInt(fields.transfer),
       },
       retry: {
-        initial_seconds: Number(fields.retryInitial),
-        maximum_seconds: Number(fields.retryMaximum),
-        max_attempts: Number(fields.retryAttempts),
+        initial_seconds: parseStrictInt(fields.retryInitial),
+        maximum_seconds: parseStrictInt(fields.retryMaximum),
+        max_attempts: parseStrictInt(fields.retryAttempts),
       },
       iroh: {
         relay_urls: relayLines(fields.relayUrls),
@@ -329,6 +329,11 @@ function fieldsFrom(settings: SettingsResponse): SettingsFields {
     retryInitial: String(settings.retry.initial_seconds), retryMaximum: String(settings.retry.maximum_seconds), retryAttempts: String(settings.retry.max_attempts),
     relayUrls: settings.iroh.relay_urls.join("\n"), usePublicRelays: settings.iroh.use_public_relays,
   }
+}
+
+function parseStrictInt(raw: string): number {
+  const trimmed = raw.trim()
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN
 }
 
 function relayLines(text: string): string[] {

@@ -325,6 +325,46 @@ describe("Settings page", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it("rejects a blank prefetch_per_worker field instead of saving 0, while allowing explicit 0", async () => {
+    // Given: loaded settings with prefetch_per_worker = 1.
+    const updates: unknown[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") {
+          const update = settingsUpdateRequestSchema.parse(await request.json())
+          updates.push(update)
+          return Response.json({ ...testOnlySettings, version: update.version + 1, scheduler: update.scheduler })
+        }
+        return Response.json(testOnlySettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const prefetch = await screen.findByLabelText("Prefetch per worker")
+    expect(prefetch).toHaveValue(1)
+
+    // When: the field is cleared and the form is submitted.
+    fireEvent.change(prefetch, { target: { value: "" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: PUT is not sent and a validation error is attached to the field.
+    await waitFor(() => expect(prefetch).toHaveFocus())
+    expect(prefetch).toHaveAttribute("aria-invalid", "true")
+    expect(prefetch).toHaveAttribute("aria-describedby", "settings-prefetch_per_worker-error")
+    expect(document.getElementById("settings-prefetch_per_worker-error")).toHaveAttribute("role", "alert")
+    expect(updates).toHaveLength(0)
+
+    // When: an explicit "0" is entered and submitted.
+    fireEvent.change(prefetch, { target: { value: "0" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: 0 is saved.
+    await waitFor(() => expect(updates).toHaveLength(1))
+    expect(updates[0]).toMatchObject({ scheduler: { prefetch_per_worker: 0 } })
+  })
 })
 
 // Synthetic settings and HTTP responses exercise the real page and event store.
