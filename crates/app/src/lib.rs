@@ -572,12 +572,75 @@ fn unwrap_workflow(value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+fn lookup_workflow_input_port_type<'a>(
+    node_params: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    node_params
+        .get("ports")
+        .and_then(|v| v.as_array())
+        .and_then(|ports| {
+            ports.iter().find_map(|port| {
+                let name = port.get("name")?.as_str()?;
+                if name == key {
+                    port.get("port_type")?.as_str()
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn parse_workflow_param_value(
+    key: &str,
+    value: &str,
+    port_type: Option<&str>,
+) -> Result<serde_json::Value> {
+    match port_type {
+        Some("Int") => {
+            let parsed: i64 = value
+                .parse()
+                .with_context(|| format!("invalid Int value '{value}' for parameter '{key}'"))?;
+            Ok(serde_json::Value::Number(parsed.into()))
+        }
+        Some("Float") => {
+            let parsed: f64 = value
+                .parse()
+                .with_context(|| format!("invalid Float value '{value}' for parameter '{key}'"))?;
+            anyhow::ensure!(
+                parsed.is_finite(),
+                "invalid Float value '{value}' for parameter '{key}': must be finite"
+            );
+            let number = serde_json::Number::from_f64(parsed)
+                .with_context(|| format!("invalid Float value '{value}' for parameter '{key}'"))?;
+            Ok(serde_json::Value::Number(number))
+        }
+        Some("Bool") => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(serde_json::Value::Bool(true)),
+            "false" | "0" => Ok(serde_json::Value::Bool(false)),
+            _ => bail!(
+                "invalid Bool value '{value}' for parameter '{key}': expected 'true', 'false', '1', or '0'"
+            ),
+        },
+        _ => Ok(serde_json::Value::String(value.to_string())),
+    }
+}
+
 fn inject_params_into_workflow_input(
     workflow: &serde_json::Value,
     params: &HashMap<String, String>,
 ) -> Result<serde_json::Value> {
     if params.is_empty() {
         return Ok(workflow.clone());
+    }
+
+    for key in params.keys() {
+        if key.is_empty() {
+            bail!("--param key cannot be empty");
+        }
+        if key == "ports" {
+            bail!("--param cannot override reserved 'ports' key");
+        }
     }
 
     let mut wf = workflow.clone();
@@ -599,8 +662,14 @@ fn inject_params_into_workflow_input(
                 .and_then(|p| p.as_object_mut())
                 .context("WorkflowInput node missing 'params' object")?;
 
+            let mut updates = Vec::with_capacity(params.len());
             for (key, value) in params {
-                node_params.insert(key.clone(), serde_json::Value::String(value.clone()));
+                let port_type = lookup_workflow_input_port_type(node_params, key);
+                let parsed = parse_workflow_param_value(key, value, port_type)?;
+                updates.push((key.clone(), parsed));
+            }
+            for (key, parsed) in updates {
+                node_params.insert(key, parsed);
             }
             found = true;
         }
@@ -847,6 +916,109 @@ mod param_injection_tests {
         let wi_params = &result["nodes"][0]["params"];
         assert!(wi_params["ports"].is_array());
         assert_eq!(wi_params["input"], "/new/path.mkv");
+    }
+
+    #[test]
+    fn injects_typed_int_float_and_bool_params() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [
+                        {"name": "scale", "port_type": "Int"},
+                        {"name": "alpha", "port_type": "Float"},
+                        {"name": "enabled", "port_type": "Bool"},
+                        {"name": "skip", "port_type": "Bool"},
+                        {"name": "flag_one", "port_type": "Bool"},
+                        {"name": "flag_false", "port_type": "Bool"},
+                        {"name": "label", "port_type": "Str"}
+                    ]
+                }
+            }],
+            "connections": []
+        });
+
+        let params = HashMap::from([
+            ("scale".to_string(), "4".to_string()),
+            ("alpha".to_string(), "0.5".to_string()),
+            ("enabled".to_string(), "true".to_string()),
+            ("skip".to_string(), "0".to_string()),
+            ("flag_one".to_string(), " 1 ".to_string()),
+            ("flag_false".to_string(), "FALSE".to_string()),
+            ("label".to_string(), "42".to_string()),
+        ]);
+
+        let result = inject_params_into_workflow_input(&workflow, &params).unwrap();
+        let wi_params = &result["nodes"][0]["params"];
+        assert_eq!(wi_params["scale"], serde_json::json!(4));
+        assert_eq!(wi_params["alpha"], serde_json::json!(0.5));
+        assert_eq!(wi_params["enabled"], serde_json::json!(true));
+        assert_eq!(wi_params["skip"], serde_json::json!(false));
+        assert_eq!(wi_params["flag_one"], serde_json::json!(true));
+        assert_eq!(wi_params["flag_false"], serde_json::json!(false));
+        assert_eq!(wi_params["label"], serde_json::json!("42"));
+    }
+
+    #[test]
+    fn rejects_invalid_typed_params() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [
+                        {"name": "scale", "port_type": "Int"},
+                        {"name": "alpha", "port_type": "Float"},
+                        {"name": "enabled", "port_type": "Bool"}
+                    ]
+                }
+            }],
+            "connections": []
+        });
+
+        for (key, value) in [
+            ("scale", "abc"),
+            ("scale", "1.5"),
+            ("alpha", "abc"),
+            ("alpha", "NaN"),
+            ("alpha", "inf"),
+            ("enabled", "yes"),
+            ("enabled", "2"),
+            ("enabled", ""),
+        ] {
+            let params = HashMap::from([(key.to_string(), value.to_string())]);
+            let err = inject_params_into_workflow_input(&workflow, &params)
+                .expect_err(&format!("expected error for {key}={value}"));
+            assert!(
+                err.to_string().contains(key),
+                "error should mention parameter '{key}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_ports_key_and_empty_key() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [{"name": "input", "port_type": "Path"}]
+                }
+            }],
+            "connections": []
+        });
+
+        let reserved = HashMap::from([("ports".to_string(), "x".to_string())]);
+        let err = inject_params_into_workflow_input(&workflow, &reserved)
+            .expect_err("reserved key 'ports' must be rejected");
+        assert!(err.to_string().contains("ports"));
+
+        let empty = HashMap::from([(String::new(), "x".to_string())]);
+        let err = inject_params_into_workflow_input(&workflow, &empty)
+            .expect_err("empty key must be rejected");
+        assert!(err.to_string().contains("empty"));
     }
 }
 
