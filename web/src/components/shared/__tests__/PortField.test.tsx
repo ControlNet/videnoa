@@ -3,7 +3,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkflowPort } from "@/types";
 import { PortField } from "../PortField";
-import { convertParam, type ParamValue } from "../port-field-utils";
+import { convertParam, InvalidParamError, type ParamValue } from "../port-field-utils";
 
 function ControlledPortField({
 	port,
@@ -139,6 +139,19 @@ describe("convertParam", () => {
 		expect(() => convertParam(floatPort, "Infinity")).toThrow();
 		expect(() => convertParam(floatPort, Number.POSITIVE_INFINITY)).toThrow();
 		expect(() => convertParam(floatPort, Number.NaN)).toThrow();
+	});
+
+	it("uses the port default for a blank Int or Float field", () => {
+		expect(convertParam({ name: "scale", port_type: "Int", default_value: 2 }, "")).toBe(2);
+		expect(convertParam({ name: "scale", port_type: "Int", default_value: 2 }, "  ")).toBe(2);
+		expect(convertParam({ name: "alpha", port_type: "Float", default_value: 0.5 }, "")).toBe(0.5);
+	});
+
+	it("names the port and type when a value is invalid", () => {
+		expect(() => convertParam(intPort, "")).toThrow(
+			expect.objectContaining({ portName: "scale", portType: "Int" }),
+		);
+		expect(() => convertParam(floatPort, "x")).toThrow(InvalidParamError);
 	});
 
 	it("converts Bool and Str/Path values", () => {

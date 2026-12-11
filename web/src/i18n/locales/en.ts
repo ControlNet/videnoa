@@ -190,6 +190,8 @@ export const enResources = {
 		"jobs.dialog.success.submitted": "Job submitted successfully",
 		"jobs.dialog.errors.loadWorkflows": "Failed to load workflows",
 		"jobs.dialog.errors.submitPrefix": "Failed to submit job",
+		"jobs.dialog.errors.invalidInt": "Enter a whole number for \u201c{{name}}\u201d",
+		"jobs.dialog.errors.invalidFloat": "Enter a number for \u201c{{name}}\u201d",
 
 		"jobs.status.queued": "Queued",
 		"jobs.status.running": "Running",
@@ -432,6 +434,8 @@ export const enResources = {
 		"runDialog.actions.submitting": "Submitting…",
 		"runDialog.actions.run": "Run",
 		"runDialog.errors.submitPrefix": "Failed to submit job",
+		"runDialog.errors.invalidInt": "Enter a whole number for \u201c{{name}}\u201d",
+		"runDialog.errors.invalidFloat": "Enter a number for \u201c{{name}}\u201d",
 		"runDialog.success.submitted": "Job submitted",
 		"gallery.title": "Load Workflow",
 		"gallery.description": "Load a preset pipeline or a saved workflow.",

@@ -223,6 +223,55 @@ describe("RunWorkflowDialog", () => {
 		expect(onSubmitted).toHaveBeenCalled();
 	});
 
+	it("submits the port default when a numeric field is left blank", async () => {
+		vi.mocked(listWorkflows).mockResolvedValue([multiParamEntry]);
+		vi.mocked(submitJob).mockResolvedValue({
+			id: "job-1",
+			status: "queued",
+			created_at: new Date().toISOString(),
+		});
+		render(<RunWorkflowDialog open={true} onOpenChange={vi.fn()} onSubmitted={vi.fn()} />);
+
+		fireEvent.click(await screen.findByText("Multi-Param"));
+		fireEvent.change(await screen.findByRole("spinbutton"), { target: { value: "" } });
+		fireEvent.click(screen.getByRole("button", { name: /Run/i }));
+
+		await waitFor(() => {
+			expect(submitJob).toHaveBeenCalledTimes(1);
+		});
+		const wiNode = vi
+			.mocked(submitJob)
+			.mock.calls[0][0].nodes.find((n) => n.node_type === "WorkflowInput");
+		expect(wiNode?.params).toEqual(expect.objectContaining({ count: 5 }));
+	});
+
+	it.each([
+		["en", "Enter a whole number for \u201cframes\u201d"],
+		["zh-CN", "\u8bf7\u4e3a\u201cframes\u201d\u8f93\u5165\u6574\u6570"],
+	])("explains a blank numeric field without a default in %s", async (locale, message) => {
+		await i18n.changeLanguage(locale);
+		vi.mocked(listWorkflows).mockResolvedValue([
+			makeEntry({
+				name: "Frames",
+				workflow: {
+					nodes: [{ id: "wi", node_type: "WorkflowInput", params: {} }],
+					connections: [],
+					interface: { inputs: [{ name: "frames", port_type: "Int" }], outputs: [] },
+				},
+			}),
+		]);
+		render(<RunWorkflowDialog open={true} onOpenChange={vi.fn()} onSubmitted={vi.fn()} />);
+
+		fireEvent.click(await screen.findByText("Frames"));
+		fireEvent.change(await screen.findByRole("spinbutton"), { target: { value: "" } });
+		fireEvent.click(screen.getByRole("button", { name: /Run|\u8fd0\u884c/ }));
+
+		await waitFor(() => {
+			expect(toast.error).toHaveBeenCalledWith(message);
+		});
+		expect(submitJob).not.toHaveBeenCalled();
+	});
+
 	it("shows loading spinner while fetching", async () => {
 		vi.mocked(listWorkflows).mockReturnValue(new Promise(() => {}));
 

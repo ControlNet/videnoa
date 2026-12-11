@@ -9,6 +9,7 @@ import {
 	buildDefaults,
 	convertParam,
 	getDefaultValue,
+	InvalidParamError,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { presetToEntry } from "@/components/shared/workflow-list-utils";
@@ -147,7 +148,14 @@ export function RunWorkflowDialog({
 			onSubmitted();
 		} catch (err: unknown) {
 			toast.error(
-				formatErrorWithPrefix(t("jobs.dialog.errors.submitPrefix"), err),
+				err instanceof InvalidParamError
+					? t(
+							err.portType === "Int"
+								? "jobs.dialog.errors.invalidInt"
+								: "jobs.dialog.errors.invalidFloat",
+							{ name: err.portName },
+						)
+					: formatErrorWithPrefix(t("jobs.dialog.errors.submitPrefix"), err),
 			);
 		} finally {
 			setSubmitting(false);

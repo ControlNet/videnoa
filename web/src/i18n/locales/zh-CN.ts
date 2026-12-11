@@ -191,6 +191,8 @@ export const zhCNResources: MatchingResources = {
 		"jobs.dialog.success.submitted": "任务提交成功",
 		"jobs.dialog.errors.loadWorkflows": "加载工作流失败",
 		"jobs.dialog.errors.submitPrefix": "提交任务失败",
+		"jobs.dialog.errors.invalidInt": "请为“{{name}}”输入整数",
+		"jobs.dialog.errors.invalidFloat": "请为“{{name}}”输入数字",
 
 		"jobs.status.queued": "排队中",
 		"jobs.status.running": "运行中",
@@ -421,6 +423,8 @@ export const zhCNResources: MatchingResources = {
 		"runDialog.actions.submitting": "提交中…",
 		"runDialog.actions.run": "运行",
 		"runDialog.errors.submitPrefix": "提交任务失败",
+		"runDialog.errors.invalidInt": "请为“{{name}}”输入整数",
+		"runDialog.errors.invalidFloat": "请为“{{name}}”输入数字",
 		"runDialog.success.submitted": "任务已提交",
 		"gallery.title": "加载工作流",
 		"gallery.description": "加载一个预设管线或已保存的工作流。",

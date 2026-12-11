@@ -8,6 +8,7 @@ import {
 	buildDefaults,
 	convertParam,
 	getDefaultValue,
+	InvalidParamError,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { Button } from "@/components/ui/button";
@@ -90,7 +91,14 @@ export function RunFromEditorDialog({
 			void navigate("/jobs");
 		} catch (err: unknown) {
 			toast.error(
-				formatErrorWithPrefix(t("runDialog.errors.submitPrefix"), err),
+				err instanceof InvalidParamError
+					? t(
+							err.portType === "Int"
+								? "runDialog.errors.invalidInt"
+								: "runDialog.errors.invalidFloat",
+							{ name: err.portName },
+						)
+					: formatErrorWithPrefix(t("runDialog.errors.submitPrefix"), err),
 			);
 		} finally {
 			setSubmitting(false);
