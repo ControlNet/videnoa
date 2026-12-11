@@ -3190,18 +3190,28 @@ async fn inspect_model(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> Result<Json<ModelInspection>, AppError> {
+    inspect_model_with(state, filename, model_inspect::inspect_onnx).await
+}
+
+async fn inspect_model_with<F>(
+    state: AppState,
+    filename: String,
+    inspect: F,
+) -> Result<Json<ModelInspection>, AppError>
+where
+    F: FnOnce(&StdPath) -> Result<ModelInspection> + Send + 'static,
+{
     model_inspect::sanitize_model_filename(&filename)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let config = state.inner.config.read().await;
-    let models_dir = config.paths.resolved_models_dir();
+    let models_dir = state.inner.config.read().await.paths.resolved_models_dir();
     let path = models_dir.join(&filename);
 
-    if !path.exists() {
+    if !path.is_file() {
         return Err(AppError::NotFound(format!("model not found: {filename}")));
     }
 
-    let inspection = tokio::task::spawn_blocking(move || model_inspect::inspect_onnx(&path))
+    let inspection = tokio::task::spawn_blocking(move || inspect(&path))
         .await
         .map_err(|e| AppError::Internal(format!("task join error: {e}")))?
         .map_err(|e| AppError::Internal(format!("failed to inspect model: {e}")))?;
@@ -9704,6 +9714,51 @@ mod tests {
             .unwrap();
         let resp = send_request(&mut app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_inspect_model_does_not_hold_config_read_lock_during_onnx_inspection() {
+        let dir = unique_temp_dir("videnoa-inspect-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test_model.onnx"), b"stub").unwrap();
+        let state = fs_test_state(dir.clone());
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let inspect_state = state.clone();
+        let task = tokio::spawn(async move {
+            inspect_model_with(inspect_state, "test_model.onnx".to_string(), move |_path| {
+                let _ = started_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Ok(ModelInspection {
+                    ir_version: 8,
+                    opset_version: 17,
+                    producer_name: "test".to_string(),
+                    producer_version: "1.0".to_string(),
+                    domain: String::new(),
+                    model_version: 1,
+                    doc_string: String::new(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    nodes: Vec::new(),
+                    param_count: 0,
+                    op_count: 0,
+                })
+            })
+            .await
+        });
+
+        started_rx.await.expect("inspection task should start");
+        let write_guard = state.inner.config.try_write();
+        let _ = release_tx.send(());
+        assert!(
+            write_guard.is_ok(),
+            "inspect_model must not hold config.read() across blocking ONNX inspection"
+        );
+        drop(write_guard);
+        assert!(task.await.unwrap().is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
