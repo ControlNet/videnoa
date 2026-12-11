@@ -1503,6 +1503,15 @@ where
 
     let padded_h = img0.shape()[2];
     let padded_w = img0.shape()[3];
+    anyhow::ensure!(
+        padded_h >= orig_h && padded_w >= orig_w,
+        "FrameInterpolation: padded size {padded_h}x{padded_w} is smaller than {orig_h}x{orig_w}"
+    );
+    anyhow::ensure!(
+        output_4d.shape() == [1, 3, padded_h, padded_w],
+        "FrameInterpolation: unexpected output shape {:?}",
+        output_4d.shape()
+    );
     let pad_h = padded_h - orig_h;
     let pad_w = padded_w - orig_w;
 
@@ -3227,5 +3236,25 @@ mod tests {
             }
             _ => panic!("Expected CpuRgb"),
         }
+    }
+
+    #[test]
+    fn crop_output_rejects_unexpected_output_shape_without_panicking() {
+        let img0 = ndarray::Array4::<f32>::zeros((1, 3, 8, 8));
+
+        let too_small_padded = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 4, 4]);
+        let err = crop_output(too_small_padded, &img0, 6, 6).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let too_small_unpadded = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 4, 4]);
+        let err = crop_output(too_small_unpadded, &img0, 8, 8).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let wrong_channels = ndarray::ArrayD::<f32>::zeros(vec![1, 4, 8, 8]);
+        let err = crop_output(wrong_channels, &img0, 8, 8).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let larger_orig = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 8, 8]);
+        assert!(crop_output(larger_orig, &img0, 10, 8).is_err());
     }
 }
