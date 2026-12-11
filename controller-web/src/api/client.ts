@@ -163,7 +163,8 @@ export function createApiClient(options: ClientOptions): ApiClient {
 
       if (!response.ok) {
         const error = await failure(response)
-        if (!isStaleProofRejection(sentProof, response, error) || (await refreshProof()) === null) throw error
+        if (!isStaleProofRejection(sentProof, response, error)) throw error
+        if ((csrfProof === null || csrfProof === sentProof) && (await refreshProof()) === null) throw error
         response = await send(path, method, requestOptions)
         if (!response.ok) throw await failure(response)
       }

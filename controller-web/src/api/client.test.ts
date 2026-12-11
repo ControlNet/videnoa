@@ -348,6 +348,30 @@ describe("same-origin API client", () => {
       expect(sent.filter((entry) => entry.proof === "fresh").map((entry) => entry.method).sort()).toEqual(["DELETE", "PUT"])
     })
 
+    it("reuses an already refreshed proof when a second staggered 403 arrives after refresh finishes", async () => {
+      // Given: two mutations start with proof "stale"; the second 403 arrives after the first finished refreshing to "fresh".
+      let releaseSecondRejection: (response: Response) => void = () => {}
+      const pendingSecondRejection = new Promise<Response>((resolve) => {
+        releaseSecondRejection = resolve
+      })
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") return sessionWithProof("fresh")
+        if (entry.method === "DELETE" && entry.proof === "stale") return pendingSecondRejection
+        return entry.proof === "fresh" ? ok() : proofRejected()
+      })
+
+      // When: the first mutation hits 403, refreshes to "fresh", and retries before the second mutation's 403 settles.
+      const first = client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })
+      const second = client.request("api/workers/1", { method: "DELETE", schema: sessionSchema })
+      await expect(first).resolves.toEqual(session)
+      releaseSecondRejection(proofRejected())
+
+      // Then: the second mutation retries directly with "fresh" without a second session refresh.
+      await expect(second).resolves.toEqual(session)
+      expect(sent.filter((entry) => entry.path === "/api/auth/session")).toHaveLength(1)
+      expect(sent.filter((entry) => entry.proof === "fresh").map((entry) => entry.method)).toEqual(["PUT", "DELETE"])
+    })
+
     it("treats an expired session discovered during the refresh as unauthorized", async () => {
       // Given: the session itself expired between the rejection and the refresh.
       const onUnauthorized = vi.fn()
