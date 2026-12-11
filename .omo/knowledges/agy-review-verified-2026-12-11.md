@@ -1219,3 +1219,48 @@ latest applied (or skip a tick while one is in flight).
   F67.1, F68.2, F69.2, F69.5.
 - None looks understated. F49 is the only one an unauthenticated client can
   trigger (it needs a job id), and its cost is bounded per connection.
+
+## Fix status (2026-12-11)
+
+All confirmed findings were fixed by an agy `/teamwork` run (Gemini 4 Neon,
+driven from Herdr with a written brief) as 50 commits after `5a1d50a`
+(`a39dca7..047034a`). Skipped on purpose: F5 (only a sentence in
+`docs/controller.md`: a data root cannot move between Windows and Linux),
+F56, F63.3, every PLAUSIBLE and every REJECTED item.
+
+`/teamwork` is agy's heavier multi-agent mode: an interviewer (answer "skip
+the interview" when the brief is complete), a coordinator, an orchestrator,
+a spec miner, implementers, a test writer, reviewers and a final verifier.
+It runs its own build/test gate. Like `/swarm`, the agy pane goes idle while
+its agents work, so wait for a marker file named in the brief.
+
+A read-only review by four subagents found no regressions in normal use,
+but eleven gaps, fixed in follow-up commits:
+
+- Frame rate: above 210 fps with no usable average, the run defaulted to
+  23.976 (dropping ~90% of a real 240 fps source). It now fails with a
+  clear error; 0/0 with 0/0 still defaults to 23.976.
+- File download: opening before the stat made a FIFO in the workspace hang
+  the request. Stat first, then take length and type from the open handle.
+- `MigrationDestination` lost its derive when a new enum was inserted above
+  it; restored.
+- The Controller got a copy of the Worker's Cookie parser; both now use
+  `videnoa_protocol::cookie_value`.
+- PerformancePage dropped every response once a newer poll had started, so
+  polls of 5 s or more never updated the page. It now drops only responses
+  older than the last one applied.
+- Worker Edit dialog: after a 409 from another operator's change, every
+  later Save in the same dialog got 409 again. The form now reloads from the
+  live row when a shown field changed; a version-only conflict keeps the
+  typed values (the Controller E2E suite expects that).
+- Clear messages for an uppercase Worker URL scheme and for blank or decimal
+  integer settings; Run dialogs use the port default for a blank number and
+  translate the error.
+- `package_dist.sh`: the work-dir containment check resolved `..` textually,
+  so a symlink followed by `..` slipped through; it now resolves physically.
+  Its regression test now runs in the `workflow-contracts` CI job.
+
+Known and left: the PowerShell work-dir check does not follow junctions
+(CI never passes `-WorkDir`). Untested on Windows: the root migration
+read-only handling and directory attributes, the PowerShell aria2 fallback,
+`package_dist.ps1` exclusions, the release `7z t`.
