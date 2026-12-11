@@ -215,7 +215,7 @@ function validateWorkflowRows(
 			const row = rowMatrix[rowIndex];
 			for (const port of inputs) {
 				const value = row[port.name] ?? "";
-				if (port.default_value === undefined && value.trim().length === 0) {
+				if (port.default_value == null && value.trim().length === 0) {
 					requiredCount += 1;
 					issues.push({
 						portName: port.name,
@@ -262,7 +262,7 @@ function buildParamsForRow(
 			const trimmedRowValue = rawRowValue.trim();
 
 			const resolvedValue =
-				trimmedRowValue.length === 0 && port.default_value !== undefined
+				trimmedRowValue.length === 0 && port.default_value != null
 					? String(port.default_value)
 					: rawRowValue;
 

@@ -424,4 +424,29 @@ describe("BatchPanel", () => {
 			gain: 0.01,
 		});
 	});
+
+	it("treats null default_value as missing so blank cells are rejected instead of submitting 'null'", async () => {
+		renderBatchPanel([
+			{ name: "source", port_type: "Path", default_value: null },
+			{ name: "label", port_type: "Str", default_value: null },
+		]);
+
+		fireEvent.change(screen.getByLabelText("source values (one per line)"), {
+			target: { value: "/tmp/input.mkv" },
+		});
+		fireEvent.change(screen.getByLabelText("label values (one per line)"), {
+			target: { value: " " },
+		});
+
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+
+		await waitFor(() => {
+			expect(screen.getByText(/1 required value is missing\./)).toBeInTheDocument();
+		});
+		expect(
+			screen.getByText(/label row 1: required value is blank/),
+		).toBeInTheDocument();
+		expect(submitJob).not.toHaveBeenCalled();
+		expect(submitJobWithParams).not.toHaveBeenCalled();
+	});
 });
