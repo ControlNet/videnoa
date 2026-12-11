@@ -11,6 +11,7 @@ type PendingRequest = {
   readonly url: URL
   readonly signal: AbortSignal
   readonly respond: (body: unknown) => void
+  readonly respondError: (status: number, code: string, message: string) => void
 }
 
 const taskAId = "00000000-0000-4000-8000-000000000021"
@@ -244,6 +245,68 @@ describe("task detail refresh window", () => {
     await waitFor(() => expect(result.current.detail?.task.version).toBe(2))
     expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
   })
+
+  it("allows loadMore while a same-task refresh is in flight", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 200
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    // Start a same-task SSE refresh and leave it in flight.
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+
+    // Operator clicks Load more while the refresh is still pending.
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+
+    await act(async () => {
+      findRequest(requests, taskAId, 100).respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(200))
+
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respond(detail(updatedTask, history.slice(0, 100), total))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(2))
+    expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
+  })
+
+  it("keeps loadMore working after a failed same-task refresh", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 200
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    // A same-task SSE refresh fails.
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respondError(503, "unavailable", "temporary outage")
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.error).toBe("temporary outage"))
+
+    // Operator can still click Load more without waiting for another full refresh to succeed.
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+    await act(async () => {
+      findRequest(requests, taskAId, 100).respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(200))
+    expect(result.current.error).toBeNull()
+  })
 })
 
 function controlledApiClient() {
@@ -255,6 +318,8 @@ function controlledApiClient() {
         url: new URL(request.url),
         signal: request.signal,
         respond: (body) => resolve(Response.json(body)),
+        respondError: (status, code, message) =>
+          resolve(Response.json({ error: { code, message, retryable: true, field_errors: [] } }, { status })),
       })
     })
   }

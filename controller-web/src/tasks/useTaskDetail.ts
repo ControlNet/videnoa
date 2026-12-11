@@ -13,6 +13,7 @@ const attemptPageMaximum = 500
 type DetailOwner = {
   readonly taskId: string
   readonly generation: number
+  readonly selectionGeneration: number
 }
 
 type HistoryRequest = {
@@ -62,6 +63,7 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const [loadingMore, setLoadingMore] = useState(false)
   const selectedTaskId = useRef(taskId)
   const generationRef = useRef(generation)
+  const selectionGenerationRef = useRef(0)
   const detailRef = useRef<TaskDetail | null>(null)
   const detailOwnerRef = useRef<DetailOwner | null>(null)
   const historyRequestRef = useRef<HistoryRequest | null>(null)
@@ -69,6 +71,10 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const pendingSameTaskRefresh = useRef(false)
 
   useLayoutEffect(() => {
+    if (selectedTaskId.current !== taskId) {
+      selectionGenerationRef.current += 1
+      detailOwnerRef.current = null
+    }
     selectedTaskId.current = taskId
   }, [taskId])
 
@@ -87,6 +93,7 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   }, [])
   const reload = useCallback(() => {
     cancelHistoryRequest()
+    selectionGenerationRef.current += 1
     generationRef.current += 1
     setGeneration(generationRef.current)
   }, [cancelHistoryRequest])
@@ -107,7 +114,12 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const loadMore = useCallback(() => {
     const current = detailRef.current
     const owner = detailOwnerRef.current
-    if (current === null || owner === null || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
+    if (
+      current === null
+      || owner === null
+      || selectedTaskId.current !== owner.taskId
+      || selectionGenerationRef.current !== owner.selectionGeneration
+    ) return
     const offset = current.attempts.length
     if (historyRequestRef.current !== null || offset >= current.total) return
     const headAttemptId = current.attempts[0]?.id ?? null
@@ -166,7 +178,7 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   }, [abortHistoryRequest, taskId])
 
   useEffect(() => {
-    const owner = { taskId, generation } satisfies DetailOwner
+    const owner = { taskId, generation, selectionGeneration: selectionGenerationRef.current } satisfies DetailOwner
     const controller = new AbortController()
     /*
      * Selecting a different task invalidates what is on screen; refreshing the
