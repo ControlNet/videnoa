@@ -205,7 +205,11 @@ where
             .enable_all()
             .build()
             .context("failed to build async HTTP runtime")?;
-        rt.block_on(future)
+        let result = rt.block_on(future);
+        // Detached blocking tasks (such as OS `getaddrinfo` lookups) cannot be
+        // cancelled; dropping `rt` synchronously would wait for them to finish.
+        rt.shutdown_background();
+        result
     };
 
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -444,5 +448,22 @@ mod tests {
 
         drop(first_clone);
         assert!(!root_a.exists());
+    }
+
+    #[test]
+    fn block_on_http_does_not_wait_for_detached_blocking_tasks() {
+        let started = std::time::Instant::now();
+        let result = block_on_http(async {
+            tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            });
+            Ok(())
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "block_on_http waited on blocking pool during drop: {:?}",
+            started.elapsed()
+        );
     }
 }
