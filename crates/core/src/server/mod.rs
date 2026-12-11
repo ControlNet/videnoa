@@ -3354,16 +3354,11 @@ fn replace_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let parent = path.parent().unwrap_or_else(|| StdPath::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let prefix = format!(".{file_name}.");
     let mut builder = tempfile::Builder::new();
     // No `.json` suffix, so the workflow list never shows the staging file.
     // Default `tempfile` permissions keep the staging file private (0600 on Unix)
     // while contents are written.
-    builder.prefix(&prefix).suffix(".videnoa-save");
+    builder.prefix(".videnoa-save.").suffix(".videnoa-save");
     let mut staged = builder.tempfile_in(parent)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
@@ -10486,6 +10481,35 @@ mod tests {
             .filter(|name| name.ends_with(".videnoa-save"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_save_workflow_overwrite_supports_245_byte_cjk_filename() {
+        let dir = unique_temp_dir("videnoa-wf-long-cjk");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+        let name = "测".repeat(80);
+        let filename = format!("{name}.json");
+        assert_eq!(filename.len(), 245);
+
+        let create_body = serde_json::json!({
+            "name": name,
+            "description": "first",
+            "workflow": {"nodes": [], "connections": []}
+        });
+        let (status, _) = post_workflow(&mut app, create_body).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let overwrite_body = serde_json::json!({
+            "name": name,
+            "description": "second",
+            "workflow": {"nodes": [], "connections": []},
+            "overwrite": true
+        });
+        let (status, _) = post_workflow(&mut app, overwrite_body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(saved_description(&dir.join(&filename)), "second");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

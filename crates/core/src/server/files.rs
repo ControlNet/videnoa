@@ -63,14 +63,8 @@ pub(super) async fn upload_file(
     // Stream into a hidden file beside the target and move it into place only
     // once the whole body has arrived, so a broken upload leaves any earlier
     // file intact. The staging file is removed if anything fails.
-    let file_name = resolved
-        .absolute
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let prefix = format!(".{file_name}.");
     let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix).suffix(".videnoa-upload");
+    builder.prefix(".videnoa-upload.").suffix(".videnoa-upload");
     // Give the upload the umask-based mode of any new file rather than a temp
     // file's owner-only one.
     #[cfg(unix)]
