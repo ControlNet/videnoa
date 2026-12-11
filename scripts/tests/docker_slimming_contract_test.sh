@@ -99,8 +99,20 @@ require_exact_line \
   'Worker runtime must use the release ONNX Runtime version'
 require_exact_line \
   "$WORKER_DOCKERFILE" \
+  'ARG ORT_SHA256=2083e361072a79ce16a90dcd5f5cb3ab92574a82a3ce0ac01e5cfa3158176f53' \
+  'Worker runtime must pin the ONNX Runtime archive SHA256'
+grep -Fq -- 'wget -q --tries=4 --timeout=120 "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz"' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must download ONNX Runtime with retry and timeout flags'
+grep -Fq -- 'echo "${ORT_SHA256}  onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" | sha256sum -c -' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must verify the ONNX Runtime archive SHA256 before extracting'
+require_exact_line \
+  "$WORKER_DOCKERFILE" \
   'ARG TRT_VERSION=10.9.0.34' \
   'Worker runtime must use the RIFE-compatible TensorRT release'
+grep -Fq -- 'pip install --no-cache-dir --no-deps "tensorrt-cu12-libs==${TRT_VERSION}"' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must install TensorRT runtime libs with --no-deps'
+grep -Fq -- 'CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime HEALTHCHECK must honor ${PORT:-3000}'
 
 for release_version_pin in \
   'ARG CUDA_NVRTC_VERSION=12.8.61-1' \

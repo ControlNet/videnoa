@@ -55,6 +55,10 @@ If workflows need access to existing host media, additionally mount the media
 directory by adding `-v "$HOME/Videos:/media"` before the image name, then use
 `/media/...` paths in the Worker. This media mount is separate from `/app/data`.
 
+Setting the `PORT` environment variable updates both the Worker server and the
+built-in container healthcheck, whereas changing `server.port` only in
+`config.toml` leaves the healthcheck probing port 3000.
+
 To build locally instead, run the following and replace `controlnet/videnoa:latest` above with `videnoa`:
 
 ```bash
