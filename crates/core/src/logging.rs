@@ -539,18 +539,13 @@ fn redact_sensitive_assignments(input: &str) -> String {
 
                         let (prefix_end, value_end) =
                             if bytes[redact_start] == b'\'' || bytes[redact_start] == b'"' {
-                                let quote = bytes[redact_start];
+                                let quote = bytes[redact_start] as char;
                                 let value_content_start = redact_start + 1;
-                                let quote_end = input[value_content_start..]
-                                    .find(quote as char)
-                                    .map(|offset| value_content_start + offset)
-                                    .unwrap_or(input.len());
+                                let quote_end =
+                                    find_quoted_value_end(input, value_content_start, quote);
                                 (value_content_start, quote_end)
                             } else {
-                                (
-                                    redact_start,
-                                    find_unquoted_value_end(input, bytes, redact_start),
-                                )
+                                (redact_start, find_unquoted_value_end(bytes, redact_start))
                             };
 
                         if value_end > prefix_end {
@@ -596,7 +591,25 @@ fn sgr_end_after(bytes: &[u8], start: usize) -> Option<usize> {
     (bytes.get(index) == Some(&b'm')).then_some(index + 1)
 }
 
-fn find_unquoted_value_end(input: &str, bytes: &[u8], start: usize) -> usize {
+fn find_quoted_value_end(input: &str, start: usize, quote: char) -> usize {
+    let mut escaped = false;
+    for (offset, ch) in input[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return start + offset;
+        }
+    }
+    input.len()
+}
+
+fn find_unquoted_value_end(bytes: &[u8], start: usize) -> usize {
     let mut index = start;
     while index < bytes.len() {
         let current = bytes[index];
@@ -611,11 +624,7 @@ fn find_unquoted_value_end(input: &str, bytes: &[u8], start: usize) -> usize {
         index += 1;
     }
 
-    if index == start {
-        input.len()
-    } else {
-        index
-    }
+    index
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -892,6 +901,29 @@ mod tests {
             redacted.contains(&format!(r#""password": "{REDACTION_PLACEHOLDER}""#)),
             "{redacted}"
         );
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_quoted_values_containing_escaped_quotes() {
+        let source = r#"{"password":"foo\"bar_secret"}"#;
+        let redacted = redact_sensitive_text(source);
+        assert_eq!(
+            redacted,
+            format!(r#"{{"password":"{REDACTION_PLACEHOLDER}"}}"#)
+        );
+
+        let escaped_backslash = r#"{"password":"foo\\","user":"alice"}"#;
+        let redacted_backslash = redact_sensitive_text(escaped_backslash);
+        assert_eq!(
+            redacted_backslash,
+            format!(r#"{{"password":"{REDACTION_PLACEHOLDER}","user":"alice"}}"#)
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_leaves_empty_unquoted_values_untouched() {
+        let source = "token=&path=/video.mkv error=timeout";
+        assert_eq!(redact_sensitive_text(source), source);
     }
 
     #[test]
