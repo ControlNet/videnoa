@@ -181,6 +181,7 @@ async function readJson(response: Response): Promise<unknown> {
     return await response.json()
   } catch (error) {
     if (error instanceof SyntaxError) throw new ApiClientError("malformed_response", response.status)
+    if (error instanceof TypeError || error instanceof DOMException) throw new ApiClientError("network_failure", null)
     throw error
   }
 }

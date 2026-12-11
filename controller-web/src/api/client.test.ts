@@ -138,6 +138,26 @@ describe("same-origin API client", () => {
     })
   })
 
+  it.each([
+    ["TypeError", new TypeError("body stream truncated")],
+    ["DOMException", new DOMException("The operation was aborted.", "AbortError")],
+  ])("classifies a %s from response.json() as a network failure", async (_name, bodyError) => {
+    // Given: a response whose headers arrived but whose JSON body read fails.
+    const response = new Response(null, { status: 200, headers: { "content-type": "application/json" } })
+    vi.spyOn(response, "json").mockRejectedValue(bodyError)
+    const client = createApiClient({
+      fetcher: vi.fn<typeof fetch>().mockResolvedValue(response),
+      onUnauthorized: vi.fn(),
+    })
+
+    // When/Then: the body read failure maps to ApiClientError("network_failure", null).
+    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({
+      name: "ApiClientError",
+      code: "network_failure",
+      status: null,
+    })
+  })
+
   it("maps every ApiErrorCode to a human-readable default message", () => {
     const codes: readonly ApiErrorCode[] = [
       "network_failure",
