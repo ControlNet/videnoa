@@ -18,9 +18,10 @@ export function formatBytes(bytes: number): string {
 
 export function formatDuration(seconds: number | null): string {
   if (seconds === null) return "--"
-  if (seconds < 60) return `${Math.round(seconds)}s`
-  const minutes = Math.floor(seconds / 60)
-  const remaining = Math.round(seconds % 60)
+  const total = Math.round(seconds)
+  if (total < 60) return `${total}s`
+  const minutes = Math.floor(total / 60)
+  const remaining = total % 60
   return `${minutes}m ${remaining}s`
 }
 
