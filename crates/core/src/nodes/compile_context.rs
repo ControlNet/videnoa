@@ -286,6 +286,16 @@ impl VideoCompileContext {
             Some(_) => bail!("VideoOutput output 'output_path' must be Path"),
             None => bail!("VideoOutput output 'output_path' is missing"),
         };
+        if same_file::is_same_file(&source_path, &output_path).unwrap_or(false)
+            || decoder_source_path.as_ref().is_some_and(|decoder_source| {
+                same_file::is_same_file(decoder_source, &output_path).unwrap_or(false)
+            })
+        {
+            bail!(
+                "output {} is a source file; choose a different output path",
+                output_path.display()
+            );
+        }
 
         let codec = match inputs.get("codec") {
             Some(PortData::Str(value)) => value.clone(),
@@ -1963,6 +1973,39 @@ mod tests {
             .encoder_config(&bad_inputs, &output_path_outputs())
             .unwrap_err();
         assert!(error.to_string().contains("source_path"), "{error}");
+    }
+
+    #[test]
+    fn encoder_config_rejects_output_matching_decoder_source_when_source_path_is_wired() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoder_source = dir.path().join("decoder_input.mkv");
+        let wired_source = dir.path().join("alternate_tracks.mkv");
+        std::fs::write(&decoder_source, b"original video").unwrap();
+        std::fs::write(&wired_source, b"alternate audio").unwrap();
+
+        let context = VideoCompileContext::default();
+        context.source_path.replace(Some(decoder_source.clone()));
+        context.output_width.set(1920);
+        context.output_height.set(1080);
+
+        let inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Path(wired_source.clone()),
+        )]);
+        for conflicting_output in [
+            decoder_source,
+            dir.path().join(".").join("decoder_input.mkv"),
+            wired_source,
+        ] {
+            let outputs = HashMap::from([(
+                "output_path".to_string(),
+                PortData::Path(conflicting_output),
+            )]);
+            let error = context
+                .encoder_config(&inputs, &outputs)
+                .expect_err("output_path matching decoder or wired source must be rejected");
+            assert!(error.to_string().contains("source"), "{error}");
+        }
     }
 
     #[test]
