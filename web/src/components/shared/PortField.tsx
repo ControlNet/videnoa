@@ -1,8 +1,54 @@
+import { useState } from 'react'
 import type { WorkflowPort } from '@/types'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { PathAutocomplete } from './PathAutocomplete'
 import type { ParamValue } from './port-field-utils'
+
+function NumericPortInput({
+  value,
+  step,
+  onChange,
+}: {
+  value: ParamValue
+  step: number
+  onChange: (value: ParamValue) => void
+}) {
+  const [draft, setDraft] = useState(() => String(value))
+  const [syncedValue, setSyncedValue] = useState(value)
+  const [pendingSelfCommit, setPendingSelfCommit] = useState<{
+    active: boolean
+    value: string
+  }>({ active: false, value: '' })
+
+  if (value !== syncedValue) {
+    setSyncedValue(value)
+    if (pendingSelfCommit.active && value === pendingSelfCommit.value) {
+      setPendingSelfCommit({ active: false, value: '' })
+    } else {
+      setPendingSelfCommit({ active: false, value: '' })
+      setDraft(String(value))
+    }
+  }
+
+  return (
+    <Input
+      type="number"
+      step={step}
+      value={draft}
+      onChange={(e) => {
+        const raw = e.target.value
+        setDraft(raw)
+        if (raw !== value) {
+          setPendingSelfCommit({ active: true, value: raw })
+        } else {
+          setPendingSelfCommit({ active: false, value: '' })
+        }
+        onChange(raw)
+      }}
+    />
+  )
+}
 
 export function PortField({
   port,
@@ -29,15 +75,7 @@ export function PortField({
     return (
       <div className="space-y-1">
         <span className="text-sm text-foreground">{port.name}</span>
-        <Input
-          type="number"
-          step={1}
-          value={String(value)}
-          onChange={(e) => {
-            const parsed = parseInt(e.target.value, 10)
-            if (!Number.isNaN(parsed)) onChange(parsed)
-          }}
-        />
+        <NumericPortInput step={1} value={value} onChange={onChange} />
       </div>
     )
   }
@@ -46,15 +84,7 @@ export function PortField({
     return (
       <div className="space-y-1">
         <span className="text-sm text-foreground">{port.name}</span>
-        <Input
-          type="number"
-          step={0.01}
-          value={String(value)}
-          onChange={(e) => {
-            const parsed = parseFloat(e.target.value)
-            if (!Number.isNaN(parsed)) onChange(parsed)
-          }}
-        />
+        <NumericPortInput step={0.01} value={value} onChange={onChange} />
       </div>
     )
   }
