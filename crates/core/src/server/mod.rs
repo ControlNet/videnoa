@@ -3128,15 +3128,33 @@ async fn job_ws(
 }
 
 async fn handle_ws(
-    mut socket: WebSocket,
-    mut rx: broadcast::Receiver<JobWsEvent>,
+    socket: WebSocket,
+    rx: broadcast::Receiver<JobWsEvent>,
     replay: Vec<JobWsEvent>,
 ) {
+    handle_ws_with(socket, rx, replay, Duration::from_secs(15)).await;
+}
+
+async fn handle_ws_with<S>(
+    mut socket: S,
+    mut rx: broadcast::Receiver<JobWsEvent>,
+    replay: Vec<JobWsEvent>,
+    send_timeout: Duration,
+) where
+    S: futures_util::Sink<Message, Error = axum::Error>
+        + futures_util::Stream<Item = std::result::Result<Message, axum::Error>>
+        + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+
     for event in replay {
         let Ok(json) = serde_json::to_string(&event) else {
             continue;
         };
-        if socket.send(Message::Text(json.into())).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(send_timeout, socket.send(Message::Text(json.into()))).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }
@@ -3149,7 +3167,10 @@ async fn handle_ws(
                             Ok(j) => j,
                             Err(_) => break,
                         };
-                        if socket.send(Message::Text(json.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(send_timeout, socket.send(Message::Text(json.into()))).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -3161,7 +3182,7 @@ async fn handle_ws(
                     }
                 }
             }
-            msg = socket.recv() => {
+            msg = socket.next() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
@@ -9761,6 +9782,92 @@ mod tests {
         assert!(task.await.unwrap().is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct StalledWsSink;
+
+    impl futures_util::Sink<Message> for StalledWsSink {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl futures_util::Stream for StalledWsSink {
+        type Item = std::result::Result<Message, axum::Error>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_ws_times_out_stalled_replay_send() {
+        let (_tx, rx) = broadcast::channel(4);
+        let replay = vec![JobWsEvent::Progress {
+            current_frame: 1,
+            total_frames: Some(10),
+            fps: 1.0,
+            eta_seconds: None,
+        }];
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_ws_with(StalledWsSink, rx, replay, Duration::from_millis(30)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "stalled replay send must time out instead of hanging"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_ws_times_out_stalled_live_send() {
+        let (tx, rx) = broadcast::channel(4);
+        tx.send(JobWsEvent::Progress {
+            current_frame: 2,
+            total_frames: Some(10),
+            fps: 2.0,
+            eta_seconds: None,
+        })
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_ws_with(StalledWsSink, rx, Vec::new(), Duration::from_millis(30)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "stalled live send must time out instead of hanging"
+        );
     }
 
     #[tokio::test]
