@@ -954,9 +954,29 @@ impl VideoEncoder {
     /// set by the time it would be published: then the encode is discarded
     /// and the output path is left as it was.
     pub fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
+        self.finish_unless_cancelled_with(cancelled, || crate::runtime::command_for("mkvpropedit"))
+    }
+
+    fn finish_unless_cancelled_with(
+        &mut self,
+        cancelled: &AtomicBool,
+        mkvpropedit: impl Fn() -> Command,
+    ) -> Result<SinkFinish> {
         drop(self.stdin.take());
 
-        let status = self.child.wait().context("failed to wait for ffmpeg")?;
+        let is_cancelled = || cancelled.load(Ordering::SeqCst);
+        let output_path = &self.config.output_path;
+        let status = match wait_unless(&mut self.child, &is_cancelled)
+            .context("failed to wait for ffmpeg")?
+        {
+            Some(status) => status,
+            None => {
+                self.mux = MuxPlan::Done;
+                let _ = self.stderr.join();
+                info!(output = %output_path.display(), "job cancelled; ffmpeg encoder stopped");
+                return Ok(SinkFinish::Discarded);
+            }
+        };
         let stderr = self.stderr.join();
 
         if !status.success() {
@@ -968,12 +988,14 @@ impl VideoEncoder {
 
         debug!("FFmpeg encoder finished successfully");
 
-        let is_cancelled = || cancelled.load(Ordering::SeqCst);
-        let output_path = &self.config.output_path;
         match std::mem::replace(&mut self.mux, MuxPlan::Done) {
             MuxPlan::Direct { staged } => {
+                if is_cancelled() {
+                    info!(output = %output_path.display(), "job cancelled; discarding the encode");
+                    return Ok(SinkFinish::Discarded);
+                }
                 // Post-process MKV files: regenerate track statistics tags.
-                add_mkv_statistics_tags(&staged);
+                add_mkv_statistics_tags_with(&staged, mkvpropedit);
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; discarding the encode");
                     return Ok(SinkFinish::Discarded);
@@ -1372,7 +1394,12 @@ pub(crate) fn compatible_pixel_format<'a>(codec: &str, requested: &'a str) -> &'
 ///
 /// Degrades gracefully: logs a warning if mkvpropedit is not installed or
 /// the output is not an MKV file.
+#[cfg(test)]
 fn add_mkv_statistics_tags(output_path: &Path) {
+    add_mkv_statistics_tags_with(output_path, || crate::runtime::command_for("mkvpropedit"));
+}
+
+fn add_mkv_statistics_tags_with(output_path: &Path, mkvpropedit: impl Fn() -> Command) {
     let ext = output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1381,7 +1408,7 @@ fn add_mkv_statistics_tags(output_path: &Path) {
         return;
     }
 
-    match crate::runtime::command_for("mkvpropedit")
+    match mkvpropedit()
         .arg(&*positional_path(output_path))
         .arg("--add-track-statistics-tags")
         .stdout(Stdio::piped())
@@ -2941,6 +2968,73 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             std::fs::read(&config.output_path).unwrap(),
             b"earlier output"
         );
+        assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mkv_cancelled_before_finish_skips_mkvpropedit_and_discards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, mut encoder) = direct_encoder(dir.path(), "Episode - AI.mkv");
+        encoder
+            .write_frame(&vec![9_u8; config.frame_size()])
+            .unwrap();
+
+        let marker = dir.path().join("mkvpropedit-ran");
+        let mkvpropedit = fake_ffmpeg(
+            dir.path(),
+            "mkvpropedit",
+            &format!("touch '{}'", marker.display()),
+        );
+        let cancelled = AtomicBool::new(true);
+
+        let outcome = encoder
+            .finish_unless_cancelled_with(&cancelled, mkvpropedit)
+            .unwrap();
+
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(!marker.exists(), "mkvpropedit must not run when cancelled");
+        assert!(!config.output_path.exists());
+        assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_during_ffmpeg_finalize_stops_child_without_waiting_for_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode - AI.mp4");
+        config.width = 4;
+        config.height = 2;
+        let ffmpeg = fake_ffmpeg(
+            dir.path(),
+            "ffmpeg",
+            r#"for arg in "$@"; do out="$arg"; done; cat > "$out"; exec sleep 5"#,
+        );
+        let plan = MuxPlan::direct(&config).unwrap();
+        let mut encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
+        encoder
+            .write_frame(&vec![9_u8; config.frame_size()])
+            .unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancelled);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = encoder.finish_unless_cancelled(&cancelled).unwrap();
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "finish_unless_cancelled waited {elapsed:?} instead of stopping FFmpeg on cancel"
+        );
+        assert!(!config.output_path.exists());
         assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
     }
 
