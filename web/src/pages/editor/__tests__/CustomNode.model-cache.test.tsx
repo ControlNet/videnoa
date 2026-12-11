@@ -1,6 +1,6 @@
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import type React from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { listModels } from '@/api/client';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useNodeDefinitions } from '@/stores/node-definitions-store';
@@ -42,8 +42,13 @@ async function renderPrintNode(id: string): Promise<void> {
 }
 
 describe('model list cache', () => {
-  it('fetches the model list again after a failed fetch', async () => {
+  beforeEach(() => {
+    cleanup();
+    vi.clearAllMocks();
     useNodeDefinitions.setState({ descriptors: [PRINT_DESCRIPTOR], loading: false, error: null, fetch: vi.fn().mockResolvedValue(undefined) });
+  });
+
+  it('fetches the model list again after a failed fetch', async () => {
     vi.mocked(listModels).mockRejectedValueOnce(new Error('worker restarting')).mockResolvedValue([]);
 
     await renderPrintNode('first');
@@ -51,6 +56,26 @@ describe('model list cache', () => {
     cleanup();
 
     await renderPrintNode('second');
+
+    await waitFor(() => expect(listModels).toHaveBeenCalledTimes(2));
+  });
+
+  it('shares one fetch across concurrently mounted nodes and refetches after all unmount', async () => {
+    vi.mocked(listModels).mockResolvedValue([]);
+
+    await act(async () => {
+      render(
+        <TooltipProvider>
+          <CustomNode {...({ id: 'n1', data: { nodeType: 'Print', params: {} } } as unknown as React.ComponentProps<typeof CustomNode>)} />
+          <CustomNode {...({ id: 'n2', data: { nodeType: 'Print', params: {} } } as unknown as React.ComponentProps<typeof CustomNode>)} />
+        </TooltipProvider>,
+      );
+    });
+
+    await waitFor(() => expect(listModels).toHaveBeenCalledTimes(1));
+    cleanup();
+
+    await renderPrintNode('n3');
 
     await waitFor(() => expect(listModels).toHaveBeenCalledTimes(2));
   });

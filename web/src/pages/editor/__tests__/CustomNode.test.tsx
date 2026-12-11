@@ -1,7 +1,7 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWorkflowInterface } from '@/api/client';
+import { getWorkflowInterface, listModels } from '@/api/client';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { i18n } from '@/i18n';
 import { useJobStore } from '@/stores/job-store';
@@ -583,6 +583,33 @@ describe('modelSelectionParams', () => {
     expect(modelSelectionParams('FrameInterpolation', 'models/rife.onnx', model(4))).toEqual({
       model_path: 'models/rife.onnx',
     });
+  });
+
+  it('matches exact model basename across forward and backward slashes instead of endsWith suffix', async () => {
+    const SUPER_RES_DESCRIPTOR = {
+      node_type: 'SuperResolution',
+      display_name: 'Super Resolution',
+      category: 'ai',
+      accent_color: '#EC4899',
+      icon: 'scaling',
+      inputs: [
+        { name: 'model_path', port_type: 'Str', direction: 'param', required: false, default_value: '', ui_hint: null, enum_options: null, dynamic_type_param: null },
+      ],
+      outputs: [],
+    };
+    useNodeDefinitions.setState({ descriptors: [SUPER_RES_DESCRIPTOR] });
+    vi.mocked(listModels).mockResolvedValue([
+      { ...model(2), name: 'esrgan', filename: 'esrgan.onnx' },
+      { ...model(4), name: 'real_esrgan', filename: 'real_esrgan.onnx' },
+    ]);
+
+    await renderNode('SuperResolution', 'sr-1', { model_path: 'models/real_esrgan.onnx' });
+    expect(screen.getByRole('combobox')).toHaveTextContent('real_esrgan');
+    cleanup();
+
+    await renderNode('SuperResolution', 'sr-2', { model_path: 'models\\real_esrgan.onnx' });
+    expect(screen.getByRole('combobox')).toHaveTextContent('real_esrgan');
+    vi.mocked(listModels).mockResolvedValue([]);
   });
 });
 

@@ -82,18 +82,25 @@ const ICON_REGISTRY: Record<string, React.ComponentType<{ className?: string }>>
 
 let cachedModels: ModelEntry[] | null = null;
 let fetchPromise: Promise<void> | null = null;
+let activeModelCacheSubscribers = 0;
+let cacheGeneration = 0;
 
 function ensureCache(): Promise<void> {
   if (cachedModels !== null) return Promise.resolve();
   if (fetchPromise) return fetchPromise;
+  const generation = cacheGeneration;
   fetchPromise = listModels()
     .then((models) => {
-      cachedModels = models;
+      if (generation === cacheGeneration) {
+        cachedModels = models;
+      }
     })
     .catch(() => {
       // Leave the cache empty so the next node to mount asks again: a
       // failure here is usually a Worker restart, not "no models".
-      fetchPromise = null;
+      if (generation === cacheGeneration) {
+        fetchPromise = null;
+      }
     });
   return fetchPromise;
 }
@@ -107,9 +114,22 @@ function useModelCache(): { models: ModelEntry[]; defaultBackend: string } {
   const [models, setModels] = useState<ModelEntry[]>(cachedModels ?? []);
 
   useEffect(() => {
+    let cancelled = false;
+    activeModelCacheSubscribers += 1;
     ensureCache().then(() => {
-      setModels(cachedModels ?? []);
+      if (!cancelled) {
+        setModels(cachedModels ?? []);
+      }
     });
+    return () => {
+      cancelled = true;
+      activeModelCacheSubscribers -= 1;
+      if (activeModelCacheSubscribers === 0) {
+        cachedModels = null;
+        fetchPromise = null;
+        cacheGeneration += 1;
+      }
+    };
   }, []);
 
   return { models, defaultBackend: 'cuda' };
@@ -321,8 +341,8 @@ function ModelSelector({
     );
   }
 
-  const currentFilename = value.split('/').pop() ?? value;
-  const selectedModel = filtered.find((m) => m.filename === currentFilename || value.endsWith(m.filename));
+  const currentFilename = value.split(/[/\\]/).pop() ?? value;
+  const selectedModel = filtered.find((m) => m.filename === currentFilename);
 
   return (
     <Select
