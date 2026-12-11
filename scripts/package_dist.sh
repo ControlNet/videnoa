@@ -337,10 +337,17 @@ resolve_path_for_containment() {
   done
 
   local resolved
-  resolved="$(cd "$probe" && pwd -P)"
+  resolved="$(cd -P "$probe" && pwd -P)"
 
+  # Components are resolved one by one: once mkdir -p creates a missing
+  # component, a later "<symlink>/.." follows the symlink, so any existing
+  # directory must be resolved physically rather than textually.
   local part
   for part in "${suffix_parts[@]+"${suffix_parts[@]}"}"; do
+    if [[ -n "$part" && "$part" != "." && -d "$resolved/$part" ]]; then
+      resolved="$(cd -P "$resolved/$part" && pwd -P)"
+      continue
+    fi
     case "$part" in
       ""|".")
         ;;
@@ -470,7 +477,7 @@ esac
 local_source=""
 if [[ -n "$SOURCE_DIR" ]]; then
   [[ -d "$SOURCE_DIR" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
-  local_source="$(cd "$SOURCE_DIR" && pwd -P)"
+  local_source="$(cd -P "$SOURCE_DIR" && pwd -P)"
   [[ -d "$local_source" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
   [[ -f "$local_source/Cargo.toml" ]] || die "--source-dir does not look like videnoa repository root: $SOURCE_DIR"
 

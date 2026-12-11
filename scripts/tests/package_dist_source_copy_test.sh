@@ -90,6 +90,9 @@ do
 done
 
 ln -s "$SRC_DIR" "$TEST_TEMP/source-symlink"
+# outside/link/.. is $SRC_DIR physically but $TEST_TEMP/outside textually.
+mkdir -p "$TEST_TEMP/outside"
+ln -s "$SRC_DIR/nested" "$TEST_TEMP/outside/link"
 
 run_package_stubbed() {
   PATH="$STUBS_DIR:$PATH" bash "$PACKAGE_SCRIPT" "$@"
@@ -101,7 +104,9 @@ for bad_work_dir in \
   "$SRC_DIR" \
   "$SRC_DIR/nested-work" \
   "$SRC_DIR/deep/nonexistent/work" \
-  "$TEST_TEMP/source-symlink/symlink-work"
+  "$TEST_TEMP/source-symlink/symlink-work" \
+  "$TEST_TEMP/outside/link/../symlink-dotdot-work" \
+  "$TEST_TEMP/outside/missing/../link/../tail-dotdot-work"
 do
   log_file="$TEST_TEMP/bad-workdir.log"
   set +e
@@ -120,6 +125,8 @@ done
 [[ ! -e "$SRC_DIR/nested-work" ]] || fail "containment check created $SRC_DIR/nested-work before rejecting"
 [[ ! -e "$SRC_DIR/deep" ]] || fail "containment check created $SRC_DIR/deep before rejecting"
 [[ ! -e "$SRC_DIR/symlink-work" ]] || fail "containment check created symlink target dir before rejecting"
+[[ ! -e "$SRC_DIR/symlink-dotdot-work" ]] || fail "containment check created symlink/.. target dir before rejecting"
+[[ ! -e "$SRC_DIR/tail-dotdot-work" ]] || fail "containment check created missing/../symlink/.. target dir before rejecting"
 
 # 2. A sibling directory whose name starts with --source-dir as a string prefix is allowed.
 PREFIX_SIBLING_WORK="${SRC_DIR}-work"
