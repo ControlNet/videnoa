@@ -195,6 +195,92 @@ function paramText(value: NodeParamValue | undefined, fallback?: unknown): strin
   return typeof shown === 'object' ? JSON.stringify(shown) : String(shown);
 }
 
+const STRICT_INT_PATTERN = /^[+-]?\d+$/;
+const STRICT_FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseCommittedParamNumber(
+  portType: 'Int' | 'Float',
+  rawValue: string,
+): number | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed || /[eE.+-]$/.test(trimmed)) return null;
+  if (portType === 'Int') {
+    if (!STRICT_INT_PATTERN.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) return null;
+    return parsed === 0 ? 0 : parsed;
+  }
+  if (!STRICT_FLOAT_PATTERN.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return parsed === 0 ? 0 : parsed;
+}
+
+function NumericParamInput({
+  port,
+  value,
+  onCommit,
+}: {
+  port: PortDescriptor;
+  value: NodeParamValue | undefined;
+  onCommit: (nextValue: number | undefined) => void;
+}) {
+  const [draft, setDraft] = useState(() => paramText(value, port.default_value));
+  const [syncedValue, setSyncedValue] = useState(value);
+  const [pendingSelfCommit, setPendingSelfCommit] = useState<{
+    active: boolean;
+    value: number | undefined;
+  }>({ active: false, value: undefined });
+
+  if (value !== syncedValue) {
+    setSyncedValue(value);
+    if (pendingSelfCommit.active && value === pendingSelfCommit.value) {
+      setPendingSelfCommit({ active: false, value: undefined });
+    } else {
+      setPendingSelfCommit({ active: false, value: undefined });
+      setDraft(paramText(value, port.default_value));
+    }
+  }
+
+  return (
+    <Input
+      type="number"
+      value={draft}
+      step={port.port_type === 'Float' ? '0.01' : '1'}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw === '') {
+          if (port.default_value == null) {
+            if (value !== undefined) {
+              setPendingSelfCommit({ active: true, value: undefined });
+            } else {
+              setPendingSelfCommit({ active: false, value: undefined });
+            }
+            onCommit(undefined);
+          }
+          return;
+        }
+        const portType = port.port_type === 'Float' ? 'Float' : 'Int';
+        const parsed = parseCommittedParamNumber(portType, raw);
+        if (parsed !== null) {
+          if (parsed !== value) {
+            setPendingSelfCommit({ active: true, value: parsed });
+          } else {
+            setPendingSelfCommit({ active: false, value: undefined });
+          }
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        setPendingSelfCommit({ active: false, value: undefined });
+        setDraft(paramText(value, port.default_value));
+      }}
+      className="h-6 w-[80px] text-[10px] bg-background/50 border-border/50 px-1.5"
+    />
+  );
+}
+
 /** Params to set when a model is picked; SuperResolution follows the model's native scale. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function modelSelectionParams(
@@ -342,21 +428,10 @@ function ParamEditorControl({
 
   if (port.port_type === 'Int' || port.port_type === 'Float') {
     return (
-      <Input
-        type="number"
-        value={paramText(value, port.default_value)}
-        step={port.port_type === 'Float' ? '0.01' : '1'}
-        onChange={(e) => {
-          if (e.target.value === '') {
-            handleChange(undefined);
-            return;
-          }
-          const parsed = port.port_type === 'Float'
-            ? parseFloat(e.target.value)
-            : parseInt(e.target.value, 10);
-          if (!Number.isNaN(parsed)) handleChange(parsed);
-        }}
-        className="h-6 w-[80px] text-[10px] bg-background/50 border-border/50 px-1.5"
+      <NumericParamInput
+        port={port}
+        value={value}
+        onCommit={handleChange}
       />
     );
   }

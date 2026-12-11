@@ -112,6 +112,57 @@ const VIDEO_OUTPUT_DESCRIPTOR = {
   outputs: [],
 };
 
+const STRING_TEMPLATE_DESCRIPTOR = {
+  node_type: 'StringTemplate',
+  display_name: 'String Template',
+  category: 'utility',
+  accent_color: '#6366F1',
+  icon: 'braces',
+  inputs: [
+    { name: 'num_input', port_type: 'Int', direction: 'param', required: false, default_value: 0, ui_hint: null, enum_options: null, dynamic_type_param: null },
+    { name: 'template', port_type: 'Str', direction: 'param', required: false, default_value: '', ui_hint: null, enum_options: null, dynamic_type_param: null },
+    { name: 'strict', port_type: 'Bool', direction: 'param', required: false, default_value: true, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+  outputs: [
+    { name: 'value', port_type: 'Str', direction: 'stream', required: false, default_value: null, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+};
+
+const FLOAT_PARAM_DESCRIPTOR = {
+  node_type: 'ColorAdjust',
+  display_name: 'Color Adjust',
+  category: 'filter',
+  accent_color: '#F59E0B',
+  icon: 'palette',
+  inputs: [
+    { name: 'gamma', port_type: 'Float', direction: 'param', required: false, default_value: 1, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+  outputs: [],
+};
+
+function StoreBackedNode({ id }: { id: string }) {
+  const node = useWorkflowStore((s) => s.nodes.find((n) => n.id === id));
+  if (!node) return null;
+  return (
+    <CustomNode
+      {...({
+        id: node.id,
+        data: node.data,
+      } as unknown as React.ComponentProps<typeof CustomNode>)}
+    />
+  );
+}
+
+async function renderStoreNode(id: string): Promise<void> {
+  await act(async () => {
+    render(
+      <TooltipProvider>
+        <StoreBackedNode id={id} />
+      </TooltipProvider>,
+    );
+  });
+}
+
 async function renderNode(
   nodeType: string,
   id: string,
@@ -437,6 +488,64 @@ describe('CustomNode VideoOutput encoder controls', () => {
     expect(defaultPixelFormat('libx264')).toBe('yuv420p');
     expect(defaultPixelFormat('hevc_nvenc')).toBe('p010le');
     expect(defaultPixelFormat('h264_nvenc')).toBe('yuv420p');
+  });
+});
+
+describe('CustomNode numeric draft editing (F34, F38)', () => {
+  it('keeps StringTemplate num_input, handles, and edges intact while cleared and restores on blur', async () => {
+    useNodeDefinitions.setState({
+      descriptors: [CONSTANT_DESCRIPTOR, STRING_TEMPLATE_DESCRIPTOR],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [
+        { id: 'src', node_type: 'Constant', params: { type: 'Str', value: 'hello' } },
+        { id: 'tpl', node_type: 'StringTemplate', params: { num_input: 2, template: '{str0}-{str1}', strict: true } },
+      ],
+      connections: [
+        { from_node: 'src', from_port: 'value', to_node: 'tpl', to_port: 'str0', port_type: 'Str' },
+        { from_node: 'src', from_port: 'value', to_node: 'tpl', to_port: 'str1', port_type: 'Str' },
+      ],
+    });
+
+    await renderStoreNode('tpl');
+
+    const numInput = screen.getByDisplayValue('2') as HTMLInputElement;
+    fireEvent.change(numInput, { target: { value: '' } });
+
+    expect(numInput.value).toBe('');
+    expect(useWorkflowStore.getState().nodes[1].data.params.num_input).toBe(2);
+    expect(screen.getByTestId('handle-target-str0')).toBeInTheDocument();
+    expect(screen.getByTestId('handle-target-str1')).toBeInTheDocument();
+    expect(useWorkflowStore.getState().edges).toHaveLength(2);
+
+    fireEvent.blur(numInput);
+    expect(numInput.value).toBe('2');
+
+    fireEvent.change(numInput, { target: { value: '' } });
+    fireEvent.change(numInput, { target: { value: '3' } });
+    expect(useWorkflowStore.getState().nodes[1].data.params.num_input).toBe(3);
+    expect(screen.getByTestId('handle-target-str2')).toBeInTheDocument();
+  });
+
+  it('preserves Float draft "1.0" across self-commit on the way to "1.05"', async () => {
+    useNodeDefinitions.setState({
+      descriptors: [FLOAT_PARAM_DESCRIPTOR],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'adj', node_type: 'ColorAdjust', params: { gamma: 0.5 } }],
+      connections: [],
+    });
+
+    await renderStoreNode('adj');
+
+    const gammaInput = screen.getByDisplayValue('0.5') as HTMLInputElement;
+    fireEvent.change(gammaInput, { target: { value: '1.0' } });
+    expect(gammaInput.value).toBe('1.0');
+    expect(useWorkflowStore.getState().nodes[0].data.params.gamma).toBe(1);
+
+    fireEvent.change(gammaInput, { target: { value: '1.05' } });
+    expect(gammaInput.value).toBe('1.05');
+    expect(useWorkflowStore.getState().nodes[0].data.params.gamma).toBe(1.05);
   });
 });
 
