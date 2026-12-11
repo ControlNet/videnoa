@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -146,18 +146,13 @@ impl RequestContext {
             && url.origin().ascii_serialization() == format!("{}://{host}", url.scheme())
     }
     fn cookie(&self, name: &str) -> Option<&str> {
-        // Parse header bytes directly so a non-ASCII foreign cookie on the same
-        // host cannot make HeaderValue::to_str() reject the whole Cookie header.
-        let prefix = name.as_bytes();
-        self.headers
-            .get_all(header::COOKIE)
-            .iter()
-            .find_map(|header| {
-                header.as_bytes().split(|&b| b == b';').find_map(|part| {
-                    let value = part.trim_ascii().strip_prefix(prefix)?.strip_prefix(b"=")?;
-                    std::str::from_utf8(value).ok()
-                })
-            })
+        videnoa_protocol::cookie_value(
+            self.headers
+                .get_all(header::COOKIE)
+                .iter()
+                .map(HeaderValue::as_bytes),
+            name,
+        )
     }
 }
 enum Action {

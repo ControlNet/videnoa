@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use chrono::{DateTime, Utc};
 
 use crate::persistence::SessionRecord;
@@ -92,15 +92,13 @@ pub(crate) async fn authorize_mutation(
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    // Parse header bytes directly so a non-ASCII foreign cookie on the same
-    // host cannot make HeaderValue::to_str() reject the whole Cookie header.
-    let prefix = name.as_bytes();
-    headers.get_all(header::COOKIE).iter().find_map(|header| {
-        header.as_bytes().split(|&b| b == b';').find_map(|part| {
-            let value = part.trim_ascii().strip_prefix(prefix)?.strip_prefix(b"=")?;
-            std::str::from_utf8(value).ok()
-        })
-    })
+    videnoa_protocol::cookie_value(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .map(HeaderValue::as_bytes),
+        name,
+    )
 }
 
 pub(crate) fn same_origin(auth: &AuthService, headers: &HeaderMap) -> bool {
@@ -325,23 +323,10 @@ mod tests {
 
         const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+        // The parser itself is tested in `videnoa_protocol`; this checks that
+        // every Cookie header reaches it.
         #[test]
-        fn cookie_lookup_handles_non_ascii_siblings_multiple_headers_and_prefix_collisions(
-        ) -> TestResult {
-            let mut utf8_foreign = HeaderMap::new();
-            utf8_foreign.insert(
-                header::COOKIE,
-                HeaderValue::from_bytes(b"theme=\xe6\x9a\x97\xe8\x89\xb2; videnoa_session=tok1")?,
-            );
-            assert_eq!(cookie(&utf8_foreign, SESSION_COOKIE), Some("tok1"));
-
-            let mut raw_foreign = HeaderMap::new();
-            raw_foreign.insert(
-                header::COOKIE,
-                HeaderValue::from_bytes(b"foreign=\x80\xff; videnoa_session=tok2; \xfe=val\x81")?,
-            );
-            assert_eq!(cookie(&raw_foreign, SESSION_COOKIE), Some("tok2"));
-
+        fn cookie_lookup_reads_every_cookie_header() {
             let mut multi_header = HeaderMap::new();
             multi_header.append(
                 header::COOKIE,
@@ -352,14 +337,6 @@ mod tests {
                 HeaderValue::from_static("videnoa_session=tok3"),
             );
             assert_eq!(cookie(&multi_header, SESSION_COOKIE), Some("tok3"));
-
-            let mut non_utf8_session = HeaderMap::new();
-            non_utf8_session.insert(
-                header::COOKIE,
-                HeaderValue::from_bytes(b"videnoa_session=\xff\xfe")?,
-            );
-            assert_eq!(cookie(&non_utf8_session, SESSION_COOKIE), None);
-            Ok(())
         }
 
         #[tokio::test]

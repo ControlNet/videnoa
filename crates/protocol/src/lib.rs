@@ -17,12 +17,14 @@
 //! - [`PROTOCOL_VERSION`] changes only when a Controller must understand the
 //!   change to work with the Worker at all.
 
+mod cookie;
 mod error;
 mod files;
 mod health;
 mod jobs;
 mod workflows;
 
+pub use cookie::cookie_value;
 pub use error::{ErrorCode, ErrorResponse};
 pub use files::{FileStatResponse, UploadResponse};
 pub use health::{HealthResponse, HealthStatus};
