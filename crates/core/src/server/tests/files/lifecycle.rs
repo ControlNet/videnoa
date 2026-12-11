@@ -219,7 +219,13 @@ async fn test_files_download_directory_returns_bad_request() {
     create_workspace_file(temp.path(), "task-123/subdir/output.mkv", b"output");
     let app = test_app(temp.path());
 
-    let response = send(&app, Method::GET, "/api/files/task-123/subdir", Body::empty()).await;
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/files/task-123/subdir",
+        Body::empty(),
+    )
+    .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

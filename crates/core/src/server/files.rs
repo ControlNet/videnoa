@@ -127,7 +127,23 @@ pub(super) async fn get_file_or_stat(
 
     let resolved =
         resolve_workspace_path(workspace_root, &relative_path, PathRequirement::Existing).await?;
-    let metadata = tokio::fs::metadata(&resolved.absolute)
+    let file = match tokio::fs::File::open(&resolved.absolute).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            if let Ok(metadata) = tokio::fs::metadata(&resolved.absolute).await {
+                if !metadata.is_file() {
+                    return Err(AppError::BadRequest(format!(
+                        "download path is not a file: {}",
+                        resolved.relative
+                    )));
+                }
+            }
+            return Err(io_error("open download", &resolved.absolute, error));
+        }
+        Err(error) => return Err(io_error("open download", &resolved.absolute, error)),
+    };
+    let metadata = file
+        .metadata()
         .await
         .map_err(|error| io_error("read download metadata", &resolved.absolute, error))?;
     if !metadata.is_file() {
@@ -137,9 +153,6 @@ pub(super) async fn get_file_or_stat(
         )));
     }
 
-    let file = tokio::fs::File::open(&resolved.absolute)
-        .await
-        .map_err(|error| io_error("open download", &resolved.absolute, error))?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
