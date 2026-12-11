@@ -146,9 +146,9 @@ async fn active_submission_is_exclusive_and_receipt_conflict_can_recover() -> Te
         .current_attempt(task.id)
         .await?
         .expect("attempt");
-    assert_eq!(attempt.attempt.retry.retry_count, 1);
-    let retry_at = attempt.attempt.retry.next_retry_at.expect("retry deadline");
-    reconciler.reconcile_task_id(task.id, retry_at).await?;
+    assert_eq!(attempt.attempt.retry.retry_count, 0);
+    assert!(attempt.attempt.retry.next_retry_at.is_none());
+    reconciler.reconcile_task_id(task.id, Utc::now()).await?;
     assert_eq!(
         fixture.store.task(task.id).await?.expect("task").status,
         TaskStatus::Cancelled

@@ -366,21 +366,107 @@ async fn rejected_submission_with_concurrent_cancel_releases_ownership() -> Test
             .fetch_one(fixture.store.database().pool())
             .await?;
     assert_eq!(owner, None);
-    let retry_at = fixture
+    let attempt = fixture
         .store
         .current_attempt(task.id)
         .await?
-        .expect("attempt")
-        .attempt
-        .retry
-        .next_retry_at
-        .expect("retry deadline");
-    reconciler.reconcile_task_id(task.id, retry_at).await?;
+        .expect("attempt");
+    assert_eq!(attempt.attempt.retry.retry_count, 0);
+    assert!(attempt.attempt.retry.next_retry_at.is_none());
+    reconciler
+        .reconcile_task_id(task.id, chrono::Utc::now())
+        .await?;
     assert_eq!(
         fixture.store.task(task.id).await?.expect("task").status,
         TaskStatus::Cancelled
     );
     assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(worker.job_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepted_submission_with_concurrent_cancel_releases_ownership_without_backoff(
+) -> TestResult {
+    // Given: a staged task whose accepted submission races a concurrent cancel.
+    let gate = CheckpointGate::new(TransferCheckpointPoint::BeforeRemoteSubmit);
+    let observer: Arc<dyn TransferCheckpointObserver> = gate.clone();
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start_with_checkpoint_observer(Some(observer)).await?;
+    fixture
+        .register_worker(&worker, "accepted-cancellation-conflict")
+        .await?;
+    let task = fixture
+        .create_task("accepted-cancellation-conflict", b"input-video")
+        .await?;
+    gate.wait().await?;
+    fixture.crash().await?;
+    gate.release();
+    let run = worker
+        .pause(Checkpoint::AfterRunPersistedBeforeResponse)
+        .await;
+    let reconciler = fixture.reconciler()?;
+    let submission = tokio::spawn({
+        let reconciler = reconciler.clone();
+        let task_id = task.id;
+        async move {
+            reconciler
+                .reconcile_task_id(task_id, chrono::Utc::now())
+                .await
+        }
+    });
+    worker.await_checkpoint(&run).await?;
+
+    // When: the operator cancels while POST /api/run is in flight.
+    let (durable_task, durable_attempt) = coherent_task_attempt(
+        &fixture,
+        &task,
+        TaskStatus::Submitting,
+        "cancel an in-flight accepted submission",
+    )
+    .await?;
+    LifecycleService::new(fixture.store.clone())
+        .request_cancellation(&durable_task, Some(&durable_attempt), chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            lifecycle_operation_error(
+                "cancel an in-flight accepted submission",
+                &durable_task,
+                &durable_attempt,
+                error,
+            )
+        })?;
+    worker.release(run).await?;
+    let report = submission.await??;
+
+    // Then: the stage defers and releases its claim with no backoff, so cancellation runs immediately.
+    assert!(report
+        .deferred()
+        .iter()
+        .any(|deferred| deferred.task_id == task.id));
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT submission_owner FROM task_attempts WHERE task_id = ?")
+            .bind(task.id.to_string())
+            .fetch_one(fixture.store.database().pool())
+            .await?;
+    assert_eq!(owner, None);
+    let attempt = fixture
+        .store
+        .current_attempt(task.id)
+        .await?
+        .expect("attempt");
+    assert_eq!(attempt.attempt.retry.retry_count, 0);
+    assert!(attempt.attempt.retry.next_retry_at.is_none());
+    reconciler
+        .reconcile_task_id(task.id, chrono::Utc::now())
+        .await?;
+    assert_eq!(
+        fixture.store.task(task.id).await?.expect("task").status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(worker.counters().await.get(Route::JobLookup), 1);
+    assert_eq!(worker.counters().await.get(Route::JobCancel), 1);
     assert_eq!(worker.job_count().await, 0);
     Ok(())
 }

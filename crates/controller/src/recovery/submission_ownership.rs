@@ -82,4 +82,17 @@ impl Reconciler {
         }
         Ok(())
     }
+
+    pub(super) async fn release_submission_claim(
+        &self,
+        attempt: &AttemptRecord,
+        now: DateTime<Utc>,
+        stage: &StagePermit,
+    ) -> Result<(), RecoveryError> {
+        let _write = stage.begin_write();
+        self.store
+            .release_submission_claim(attempt, self.submission_owner, now)
+            .await?;
+        Ok(())
+    }
 }

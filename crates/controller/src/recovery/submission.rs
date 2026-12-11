@@ -115,7 +115,7 @@ impl Reconciler {
         drop(write);
         if let Err(error) = persisted {
             if error.code() == LifecycleErrorCode::Conflict {
-                self.retry_submission(&attempt, now, stage, &error).await?;
+                self.release_submission_claim(&attempt, now, stage).await?;
                 report.defer(task.id);
                 return Ok(());
             }

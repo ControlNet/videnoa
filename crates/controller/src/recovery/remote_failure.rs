@@ -78,7 +78,7 @@ impl Reconciler {
             // A cancel landed during the request: release the claim so the
             // cancellation can reconcile this submission.
             Err(error) if error.code() == LifecycleErrorCode::Conflict => {
-                self.retry_submission(attempt, now, stage, &error).await?;
+                self.release_submission_claim(attempt, now, stage).await?;
                 report.defer(task.id);
                 Ok(())
             }
