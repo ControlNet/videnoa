@@ -113,7 +113,7 @@ impl WorkerHealthService {
             .iter()
             .filter(|worker| match self.authentication_blocks.get(&worker.id) {
                 Some(version) => worker.enabled && *version != worker.version,
-                None => due(worker, now),
+                None => due(worker, now, cadence),
             })
             .cloned()
             .collect();
@@ -297,7 +297,7 @@ fn next_wakeup_delay(
                 .get(&worker.id)
                 .is_none_or(|version| *version != worker.version)
         })
-        .map(|worker| match worker.next_health_check_at {
+        .map(|worker| match effective_deadline(worker, cadence) {
             None => Duration::ZERO,
             Some(target) => (target - now).to_std().unwrap_or(Duration::ZERO),
         })
@@ -305,11 +305,23 @@ fn next_wakeup_delay(
         .map_or(cadence, |delay| delay.min(cadence))
 }
 
-fn due(worker: &WorkerRecord, now: DateTime<Utc>) -> bool {
-    worker.enabled
-        && worker
-            .next_health_check_at
-            .is_none_or(|deadline| deadline <= now)
+fn effective_deadline(worker: &WorkerRecord, cadence: Duration) -> Option<DateTime<Utc>> {
+    let capped = if worker.online {
+        worker.last_seen_at.and_then(|seen| {
+            chrono::Duration::from_std(cadence)
+                .ok()
+                .and_then(|delta| seen.checked_add_signed(delta))
+        })
+    } else {
+        None
+    };
+    worker
+        .next_health_check_at
+        .map(|deadline| capped.map_or(deadline, |cap| deadline.min(cap)))
+}
+
+fn due(worker: &WorkerRecord, now: DateTime<Utc>, cadence: Duration) -> bool {
+    worker.enabled && effective_deadline(worker, cadence).is_none_or(|deadline| deadline <= now)
 }
 
 fn retry(worker: &WorkerRecord, settings: &RuntimeSettings) -> (u32, Duration) {
@@ -358,7 +370,7 @@ mod tests {
     use crate::domain::{ComputeSlots, WorkerApiUrl, WorkerCapabilities, WorkerId, WorkerName};
     use crate::persistence::WorkerRecord;
 
-    use super::{deadline, next_wakeup_delay};
+    use super::{deadline, due, next_wakeup_delay};
 
     fn worker(
         enabled: bool,
@@ -447,6 +459,51 @@ mod tests {
         assert_eq!(
             deadline(fractional, Duration::from_secs(10)).expect("deadline"),
             DateTime::from_timestamp(1_700_000_010, 6_000_000).expect("timestamp")
+        );
+    }
+
+    #[test]
+    fn lowered_cadence_clamps_online_workers_without_breaking_offline_backoff() {
+        let now = DateTime::from_timestamp_millis(1_700_000_000_000).expect("timestamp");
+        let cadence = Duration::from_secs(10);
+        let blocks = HashMap::new();
+
+        // Online worker whose old 3600 s deadline has not arrived, but last_seen_at + 10 s has passed.
+        let mut stale_online = worker(true, 1, Some(now + chrono::Duration::seconds(3_585)));
+        stale_online.last_seen_at = Some(now - chrono::Duration::seconds(15));
+        assert!(due(&stale_online, now, cadence));
+        assert_eq!(
+            next_wakeup_delay(&[stale_online], &blocks, now, cadence),
+            Duration::ZERO
+        );
+
+        // Online worker whose clamped deadline is 6 s from now wakes in 6 s, not 10 s.
+        let mut upcoming_online = worker(true, 1, Some(now + chrono::Duration::seconds(3_596)));
+        upcoming_online.last_seen_at = Some(now - chrono::Duration::seconds(4));
+        assert!(!due(&upcoming_online, now, cadence));
+        assert_eq!(
+            next_wakeup_delay(&[upcoming_online], &blocks, now, cadence),
+            Duration::from_secs(6)
+        );
+
+        // Offline backed-off worker preserves its backoff deadline even when last_seen_at is old.
+        let mut offline_backoff = worker(false, 1, Some(now + chrono::Duration::seconds(45)));
+        offline_backoff.enabled = true;
+        offline_backoff.online = false;
+        offline_backoff.last_seen_at = Some(now - chrono::Duration::seconds(60));
+        assert!(!due(&offline_backoff, now, cadence));
+        assert_eq!(
+            next_wakeup_delay(&[offline_backoff], &blocks, now, cadence),
+            cadence
+        );
+
+        // Online worker with no last_seen_at falls back to next_health_check_at unchanged.
+        let mut unseen_online = worker(true, 1, Some(now + chrono::Duration::seconds(20)));
+        unseen_online.last_seen_at = None;
+        assert!(!due(&unseen_online, now, cadence));
+        assert_eq!(
+            next_wakeup_delay(&[unseen_online], &blocks, now, cadence),
+            cadence
         );
     }
 }
