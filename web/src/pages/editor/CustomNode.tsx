@@ -826,6 +826,7 @@ function CustomNodeComponent({ id, data }: NodeProps) {
   const refreshDerivedParams = useWorkflowStore((s) => s.refreshDerivedParams);
   const edges = useWorkflowStore((s) => s.edges);
 
+  const updateNodeInternals = useUpdateNodeInternals();
   const isWorkflowNode = nodeType === 'Workflow';
 
   const [interfaceInputs, setInterfaceInputs] = useState<WorkflowPort[]>(() =>
@@ -873,19 +874,9 @@ function CustomNodeComponent({ id, data }: NodeProps) {
     [edges, id],
   );
 
-  if (!desc) {
-    return <UnsupportedNode id={id} nodeType={nodeType} params={params} />;
-  }
-
-  const accent = desc.accent_color;
-  const IconComp = ICON_REGISTRY[desc.icon];
-
-  const isWorkflowIO = nodeType === 'WorkflowInput' || nodeType === 'WorkflowOutput';
-  const dynamicPorts = isWorkflowIO ? parseDynamicPorts(params) : [];
-
-  const streamInputs = desc.inputs.filter((p) => isStreamPort(p));
-  const paramInputs = desc.inputs.filter((p) => !isStreamPort(p));
-  const stringTemplateInputs = nodeType === 'StringTemplate'
+  const streamInputs = desc ? desc.inputs.filter((p) => isStreamPort(p)) : [];
+  const paramInputs = desc ? desc.inputs.filter((p) => !isStreamPort(p)) : [];
+  const stringTemplateInputs = desc && nodeType === 'StringTemplate'
     ? parseStringTemplateDynamicInputs(params).filter(
       (dynamicPort) => !paramInputs.some((port) => port.name === dynamicPort.name),
     ).map<PortDescriptor>((dynamicPort) => ({
@@ -903,6 +894,35 @@ function CustomNodeComponent({ id, data }: NodeProps) {
     ? paramInputs.filter((port) => isVisibleVideoOutputPort(port, params))
     : paramInputs;
   const effectiveParamInputs = [...visibleParamInputs, ...stringTemplateInputs];
+
+  const handleSignature = desc
+    ? JSON.stringify({
+        in: [
+          ...streamInputs.map((p) => p.name),
+          ...(isWorkflowNode ? interfaceInputs.map((wp) => wp.name) : []),
+          ...effectiveParamInputs.map((p) => p.name),
+        ],
+        out: [
+          ...desc.outputs.map((p) => p.name),
+          ...(isWorkflowNode ? interfaceOutputs.map((wp) => wp.name) : []),
+        ],
+      })
+    : '';
+
+  useEffect(() => {
+    if (!handleSignature) return;
+    updateNodeInternals(id);
+  }, [handleSignature, id, updateNodeInternals]);
+
+  if (!desc) {
+    return <UnsupportedNode id={id} nodeType={nodeType} params={params} />;
+  }
+
+  const accent = desc.accent_color;
+  const IconComp = ICON_REGISTRY[desc.icon];
+
+  const isWorkflowIO = nodeType === 'WorkflowInput' || nodeType === 'WorkflowOutput';
+  const dynamicPorts = isWorkflowIO ? parseDynamicPorts(params) : [];
   // Params this worker's node does not declare (renamed or removed since the
   // workflow was saved) are ignored at run time, so show them.
   const knownParamNames = new Set([

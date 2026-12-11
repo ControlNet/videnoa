@@ -14,6 +14,7 @@ vi.mock('@xyflow/react', () => ({
     <div data-testid={`handle-${type}-${id}`} />
   ),
   Position: { Left: 'left', Right: 'right' },
+  useUpdateNodeInternals: () => () => undefined,
 }));
 
 vi.mock('@/api/client', () => ({

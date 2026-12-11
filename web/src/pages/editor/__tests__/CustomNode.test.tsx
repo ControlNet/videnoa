@@ -9,6 +9,10 @@ import { useNodeDefinitions } from '@/stores/node-definitions-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import { CustomNode, defaultPixelFormat, modelSelectionParams } from '../CustomNode';
 
+const { updateNodeInternalsMock } = vi.hoisted(() => ({
+  updateNodeInternalsMock: vi.fn(),
+}));
+
 vi.mock('@xyflow/react', () => ({
   Handle: ({ id, type }: { id: string; type: string }) => (
     <div data-testid={`handle-${type}-${id}`} />
@@ -17,7 +21,7 @@ vi.mock('@xyflow/react', () => ({
     Left: 'left',
     Right: 'right',
   },
-  useUpdateNodeInternals: () => () => undefined,
+  useUpdateNodeInternals: () => updateNodeInternalsMock,
 }));
 
 vi.mock('@/api/client', () => ({
@@ -186,6 +190,7 @@ async function renderNode(
 }
 
 beforeEach(() => {
+  updateNodeInternalsMock.mockClear();
   useNodeDefinitions.setState({
     descriptors: [PRINT_DESCRIPTOR, VIDEO_INPUT_DESCRIPTOR, CONSTANT_DESCRIPTOR, VIDEO_OUTPUT_DESCRIPTOR],
     loading: false,
@@ -488,6 +493,24 @@ describe('CustomNode VideoOutput encoder controls', () => {
     expect(defaultPixelFormat('libx264')).toBe('yuv420p');
     expect(defaultPixelFormat('hevc_nvenc')).toBe('p010le');
     expect(defaultPixelFormat('h264_nvenc')).toBe('yuv420p');
+  });
+
+  it('notifies xyflow via updateNodeInternals when VideoOutput swaps codec handles', async () => {
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'vo-swap', node_type: 'VideoOutput', params: { codec: 'libx265' } }],
+      connections: [],
+    });
+
+    await renderStoreNode('vo-swap');
+    updateNodeInternalsMock.mockClear();
+
+    await act(async () => {
+      useWorkflowStore.getState().updateNodeParams('vo-swap', { codec: 'hevc_nvenc' });
+    });
+
+    expect(screen.getByTestId('handle-target-cq_value')).toBeInTheDocument();
+    expect(screen.getByTestId('handle-target-nvenc_preset')).toBeInTheDocument();
+    expect(updateNodeInternalsMock).toHaveBeenCalledWith('vo-swap');
   });
 });
 
