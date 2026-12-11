@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest"
 
 import { createApiClient } from "../api/client"
+import { type Worker, type WorkerUpdateRequest, workerUpdateRequestSchema } from "../api/workerSchemas"
 import { appWorkerUpdateStore } from "../events/workerUpdates"
 import { WorkersPage } from "./WorkersPage"
 
@@ -293,5 +294,124 @@ describe("Workers page", () => {
     await waitFor(() => expect(deleteUrls).toHaveLength(1))
     expect(new URL(deleteUrls[0] ?? "").searchParams.get("version")).toBe("5")
     expect(await screen.findByText("No workers registered. Add a worker to make scheduling capacity available.")).toBeInTheDocument()
+  })
+
+  it("uses the live version when a health-only delta arrives while editing a worker", async () => {
+    // Given: one worker at version 4 whose edit dialog is open.
+    const initialWorker: Worker = {
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      version: 4,
+      name: "render-east",
+      transport: "http",
+      api_url: "https://worker.example/api/",
+      has_password: false,
+      enabled: true,
+      online: true,
+      compute_slots: 4,
+      capabilities: { workflows: [], invalid_workflows: [], refreshed_at: null },
+      capacity: { used_slots: 0, available_slots: 4, assigned_tasks: 0, staged_tasks: 0, processing_tasks: 0, active_uploads: 0, active_downloads: 0, progress: null },
+      last_seen_at: "2030-01-01T00:01:00Z",
+      last_assigned_at: null,
+      created_at: "2030-01-01T00:00:00Z",
+      updated_at: "2030-01-01T00:01:00Z",
+      last_error: null,
+    }
+    let currentWorker: Worker = { ...initialWorker }
+    const putBodies: WorkerUpdateRequest[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "PUT") {
+          const body = workerUpdateRequestSchema.parse(await request.json())
+          putBodies.push(body)
+          if (body.version !== currentWorker.version) {
+            return Response.json({ error: { code: "conflict", message: "worker changed since it was read", retryable: false, field_errors: [] } }, { status: 409 })
+          }
+          currentWorker = { ...currentWorker, version: currentWorker.version + 1, name: body.name }
+          return Response.json(currentWorker)
+        }
+        return Response.json({ items: [currentWorker], total: 1 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<WorkersPage apiClient={apiClient} />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit render-east" }))
+    expect(screen.getByRole("dialog", { name: "Edit Worker" })).toBeInTheDocument()
+
+    // When: a health-only SSE delta bumps the worker to version 5 without changing policy fields.
+    currentWorker = { ...initialWorker, version: 5, online: false, last_error: "health check timed out", updated_at: "2030-01-01T00:02:00Z" }
+    act(() => {
+      appWorkerUpdateStore.publish(currentWorker)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-east-renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save Worker" }))
+
+    // Then: PUT sends live version 5 and succeeds without a spurious conflict.
+    await waitFor(() => expect(putBodies).toHaveLength(1))
+    expect(putBodies[0]?.version).toBe(5)
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Worker" })).not.toBeInTheDocument())
+  })
+
+  it("keeps the opened version when a live policy field changes during editing", async () => {
+    // Given: one worker at version 4 whose edit dialog is open.
+    const initialWorker: Worker = {
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      version: 4,
+      name: "render-east",
+      transport: "http",
+      api_url: "https://worker.example/api/",
+      has_password: false,
+      enabled: true,
+      online: true,
+      compute_slots: 4,
+      capabilities: { workflows: [], invalid_workflows: [], refreshed_at: null },
+      capacity: { used_slots: 0, available_slots: 4, assigned_tasks: 0, staged_tasks: 0, processing_tasks: 0, active_uploads: 0, active_downloads: 0, progress: null },
+      last_seen_at: "2030-01-01T00:01:00Z",
+      last_assigned_at: null,
+      created_at: "2030-01-01T00:00:00Z",
+      updated_at: "2030-01-01T00:01:00Z",
+      last_error: null,
+    }
+    let currentWorker: Worker = { ...initialWorker }
+    const putBodies: WorkerUpdateRequest[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "PUT") {
+          const body = workerUpdateRequestSchema.parse(await request.json())
+          putBodies.push(body)
+          if (body.version !== currentWorker.version) {
+            return Response.json({ error: { code: "conflict", message: "worker changed since it was read", retryable: false, field_errors: [] } }, { status: 409 })
+          }
+          currentWorker = { ...currentWorker, version: currentWorker.version + 1, name: body.name }
+          return Response.json(currentWorker)
+        }
+        return Response.json({ items: [currentWorker], total: 1 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<WorkersPage apiClient={apiClient} />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit render-east" }))
+    expect(screen.getByRole("dialog", { name: "Edit Worker" })).toBeInTheDocument()
+
+    // When: another operator updates compute_slots to 8 (version 5) while this dialog is open.
+    currentWorker = { ...initialWorker, version: 5, compute_slots: 8, updated_at: "2030-01-01T00:02:00Z" }
+    act(() => {
+      appWorkerUpdateStore.publish(currentWorker)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-east-renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save Worker" }))
+
+    // Then: PUT sends the opened version 4 so the backend detects the conflict with 409.
+    await waitFor(() => expect(putBodies).toHaveLength(1))
+    expect(putBodies[0]?.version).toBe(4)
+    expect(await screen.findByRole("alert")).toHaveTextContent(/changed on the Controller|worker changed/i)
+    expect(screen.getByRole("dialog", { name: "Edit Worker" })).toBeInTheDocument()
   })
 })

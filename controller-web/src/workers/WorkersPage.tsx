@@ -24,9 +24,14 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   const [formOpen, setFormOpen] = useState(false)
   const [editingWorker, setEditingWorker] = useState<Worker | null>(null)
   const [deletingWorker, setDeletingWorker] = useState<Worker | null>(null)
-  const currentEditingWorker = editingWorker === null
+  const liveEditingWorker = editingWorker === null
     ? null
     : data.workers?.items.find((worker) => worker.id === editingWorker.id) ?? editingWorker
+  const currentEditingWorker = editingWorker === null || liveEditingWorker === null
+    ? null
+    : hasSameWorkerPolicy(editingWorker, liveEditingWorker)
+      ? liveEditingWorker
+      : { ...liveEditingWorker, version: editingWorker.version }
   const currentDeletingWorker = deletingWorker === null
     ? null
     : data.workers?.items.find((worker) => worker.id === deletingWorker.id) ?? deletingWorker
@@ -118,4 +123,14 @@ function workerCounters(workers: WorkerList | null): readonly Counter[] {
     { label: "Enabled", value: enabled.toLocaleString(), tone: "quiet" },
     { label: "Slots", value: `${used.toLocaleString()} / ${slots.toLocaleString()}`, tone: "active" },
   ]
+}
+
+function hasSameWorkerPolicy(opened: Worker, live: Worker): boolean {
+  return opened.name === live.name
+    && (opened.transport ?? "http") === (live.transport ?? "http")
+    && opened.api_url === live.api_url
+    && opened.endpoint_id === live.endpoint_id
+    && opened.compute_slots === live.compute_slots
+    && opened.enabled === live.enabled
+    && (opened.has_password ?? false) === (live.has_password ?? false)
 }
