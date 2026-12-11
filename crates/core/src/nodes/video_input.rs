@@ -101,9 +101,9 @@ pub(crate) fn parse_frame_rate(s: &str) -> Option<f64> {
 
 /// Above this threshold `r_frame_rate` is typically a container timebase
 /// (e.g. MP4 `90000/1` or WebM/FLV `1000/1`) rather than the video cadence
-/// when `avg_frame_rate` is a normal video rate.
+/// when `avg_frame_rate` is clearly lower.
 const TIMEBASE_R_FRAME_RATE_THRESHOLD: f64 = 210.0;
-const TIMEBASE_AVG_FRAME_RATE_LIMIT: f64 = 70.0;
+const TIMEBASE_AVG_RATIO_THRESHOLD: f64 = 0.9;
 
 fn select_frame_rate(r_frame_rate: Option<&str>, avg_frame_rate: Option<&str>) -> Option<f64> {
     let parse_usable = |rate: Option<&str>| {
@@ -114,11 +114,14 @@ fn select_frame_rate(r_frame_rate: Option<&str>, avg_frame_rate: Option<&str>) -
     let avg_fps = parse_usable(avg_frame_rate);
 
     match (r_fps, avg_fps) {
-        (Some(r), Some(avg))
-            if r > TIMEBASE_R_FRAME_RATE_THRESHOLD && avg < TIMEBASE_AVG_FRAME_RATE_LIMIT =>
-        {
-            Some(avg)
+        (Some(r), Some(avg)) if r > TIMEBASE_R_FRAME_RATE_THRESHOLD => {
+            if avg < r * TIMEBASE_AVG_RATIO_THRESHOLD {
+                Some(avg)
+            } else {
+                Some(r)
+            }
         }
+        (Some(r), None) if r > TIMEBASE_R_FRAME_RATE_THRESHOLD => None,
         (Some(r), _) => Some(r),
         (None, Some(avg)) => Some(avg),
         (None, None) => None,
@@ -1299,6 +1302,35 @@ pub(crate) mod tests {
         );
         let (moderate_info, _) = extract_metadata(&moderate_probe, &test_mkv_path()).unwrap();
         assert_eq!(moderate_info.fps, 120.0);
+    }
+
+    #[test]
+    fn test_high_r_frame_rate_prefers_clearly_lower_avg_and_rejects_timebase_without_avg() {
+        // VFR / dropped-frame clip with r=342/1 and avg=15885000/134737 (~117.896 fps).
+        let dropped_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "342/1", "avg_frame_rate": "15885000/134737""#,
+        );
+        let (dropped_info, _) = extract_metadata(&dropped_probe, &test_mkv_path()).unwrap();
+        let expected_avg = 15_885_000.0 / 134_737.0;
+        assert!(
+            (dropped_info.fps - expected_avg).abs() < 1e-6,
+            "expected ~{expected_avg}, got {}",
+            dropped_info.fps
+        );
+
+        // Timebase-sized r_frame_rate with no usable avg_frame_rate must never return the timebase.
+        assert_eq!(select_frame_rate(Some("90000/1"), Some("0/0")), None);
+        let missing_avg_probe = single_video_stream_probe(
+            r#""width": 1920, "height": 1080,
+               "r_frame_rate": "90000/1", "avg_frame_rate": "0/0""#,
+        );
+        let (missing_avg_info, _) = extract_metadata(&missing_avg_probe, &test_mkv_path()).unwrap();
+        assert!(
+            (missing_avg_info.fps - 23.976).abs() < 1e-6,
+            "expected fallback 23.976, got {}",
+            missing_avg_info.fps
+        );
     }
 
     #[test]
