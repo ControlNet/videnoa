@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::extract::connect_info::ConnectInfo;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -130,8 +131,11 @@ pub async fn serve_controller_until(
 async fn login(
     State(auth): State<AuthService>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
-    Json(request): Json<LoginRequest>,
+    request: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
+    let Ok(Json(request)) = request else {
+        return error_response(&AuthError::InvalidRequest);
+    };
     match auth
         .login(address.ip(), &request.password, Utc::now())
         .await
@@ -271,4 +275,63 @@ pub(super) fn error_response(error: &AuthError) -> Response {
 
 fn header_value(value: &str) -> HeaderValue {
     HeaderValue::from_str(value).unwrap_or_else(|_| HeaderValue::from_static("invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::body::{to_bytes, Body};
+    use axum::extract::connect_info::ConnectInfo;
+    use axum::http::{header, Request, StatusCode};
+    use chrono::Utc;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use super::auth_routes;
+    use crate::auth::AuthService;
+    use crate::config::ControllerConfig;
+    use crate::domain::SecretString;
+    use crate::persistence::{Database, DatabaseOptions, Store};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn login_rejects_malformed_json_with_json_invalid_request_error() -> TestResult {
+        let directory = TempDir::new()?;
+        let database = Database::open(DatabaseOptions::new(
+            directory.path().join("controller.sqlite3"),
+        ))
+        .await?;
+        let auth = AuthService::new(ControllerConfig::default().auth, Store::new(database))?;
+        auth.setup(SecretString::new("test-only-admin-password"), Utc::now())
+            .await?;
+
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000);
+        for payload in ["{bad", r#"{"password": 123}"#] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::HOST, "controller.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))?;
+            request.extensions_mut().insert(ConnectInfo(peer));
+
+            let response = auth_routes(auth.clone(), false).oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{payload}");
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                content_type.starts_with("application/json"),
+                "expected application/json for {payload}, got {content_type}"
+            );
+            let body = to_bytes(response.into_body(), 16 * 1024).await?;
+            let json: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(json, serde_json::json!({ "error": "invalid_request" }));
+        }
+        Ok(())
+    }
 }
