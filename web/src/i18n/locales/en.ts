@@ -265,6 +265,7 @@ export const enResources = {
     "iroh.usePublicRelays": "Also use the public iroh relays",
     "iroh.usePublicRelaysHint": "Chosen by latency alongside your relays, not kept as a standby. The Controller must make the same choice.",
         "errors.invalidSessionLifetime": "Session lifetimes must be positive integers, with idle no greater than maximum.",
+		"errors.secureCookieRequiresHttps": "Cannot enable HTTPS-only session cookies over plain HTTP. Open this service over HTTPS first.",
 		"actions.reset": "Reset",
 		"actions.save": "Save",
 		"batch.actions.addPath": "Add",

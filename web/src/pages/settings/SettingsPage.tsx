@@ -224,6 +224,14 @@ export function SettingsPage() {
 			setError(t("errors.invalidSessionLifetime"));
 			return;
 		}
+		if (
+			auth.secure_cookie &&
+			!(config?.auth?.secure_cookie ?? false) &&
+			window.location.protocol === "http:"
+		) {
+			setError(t("errors.secureCookieRequiresHttps"));
+			return;
+		}
 		setSaving(true);
 		setSaveSuccess(false);
 		setError(null);

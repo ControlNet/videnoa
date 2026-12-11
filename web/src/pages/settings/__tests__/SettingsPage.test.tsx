@@ -454,3 +454,126 @@ describe("SettingsPage loading", () => {
 		);
 	});
 });
+
+describe("SettingsPage secure_cookie guard", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it("refuses enabling secure_cookie over plain HTTP", async () => {
+		vi.stubGlobal("location", { ...window.location, protocol: "http:" });
+		vi.mocked(getConfig).mockResolvedValue({
+			config: makeConfig({
+				auth: {
+					session_absolute_seconds: 2592000,
+					session_idle_seconds: 604800,
+					secure_cookie: false,
+				},
+			}),
+			etag: '"v1"',
+		});
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const secureCookie = await screen.findByLabelText("Require HTTPS for session cookies");
+		expect(secureCookie).not.toBeChecked();
+
+		fireEvent.click(secureCookie);
+		expect(secureCookie).toBeChecked();
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		expect(
+			await screen.findByText(
+				"Cannot enable HTTPS-only session cookies over plain HTTP. Open this service over HTTPS first.",
+			),
+		).toBeInTheDocument();
+		expect(updateConfig).not.toHaveBeenCalled();
+	});
+
+	it("allows keeping or disabling secure_cookie over plain HTTP when already enabled", async () => {
+		vi.stubGlobal("location", { ...window.location, protocol: "http:" });
+		vi.mocked(getConfig).mockResolvedValue({
+			config: makeConfig({
+				auth: {
+					session_absolute_seconds: 2592000,
+					session_idle_seconds: 604800,
+					secure_cookie: true,
+				},
+			}),
+			etag: '"v1"',
+		});
+		vi.mocked(updateConfig).mockImplementation(async (config) => ({ config, etag: '"v2"' }));
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const profilingToggle = await screen.findByLabelText("Profiling telemetry");
+		fireEvent.click(profilingToggle);
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(updateConfig).toHaveBeenCalledWith(
+			expect.objectContaining({
+				auth: expect.objectContaining({ secure_cookie: true }),
+			}),
+			'"v1"',
+		);
+
+		fireEvent.click(screen.getByLabelText("Require HTTPS for session cookies"));
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(2);
+		});
+		expect(updateConfig).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				auth: expect.objectContaining({ secure_cookie: false }),
+			}),
+			'"v2"',
+		);
+	});
+
+	it("allows enabling secure_cookie when served over HTTPS", async () => {
+		vi.stubGlobal("location", { ...window.location, protocol: "https:" });
+		vi.mocked(getConfig).mockResolvedValue({
+			config: makeConfig({
+				auth: {
+					session_absolute_seconds: 2592000,
+					session_idle_seconds: 604800,
+					secure_cookie: false,
+				},
+			}),
+			etag: '"v1"',
+		});
+		vi.mocked(updateConfig).mockImplementation(async (config) => ({ config, etag: '"v2"' }));
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const secureCookie = await screen.findByLabelText("Require HTTPS for session cookies");
+		fireEvent.click(secureCookie);
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(updateConfig).toHaveBeenCalledWith(
+			expect.objectContaining({
+				auth: expect.objectContaining({ secure_cookie: true }),
+			}),
+			'"v1"',
+		);
+	});
+});

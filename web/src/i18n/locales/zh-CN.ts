@@ -265,6 +265,7 @@ export const zhCNResources: MatchingResources = {
     "iroh.usePublicRelays": "同时使用公共 iroh relay",
     "iroh.usePublicRelaysHint": "与自托管 relay 一起按延迟择优，不是备用线路。Controller 必须做相同选择。",
         "errors.invalidSessionLifetime": "会话时长必须为正整数，闲置期限不能超过最长有效期。",
+		"errors.secureCookieRequiresHttps": "无法在普通 HTTP 连接下启用仅通过 HTTPS 发送的会话 Cookie，请先通过 HTTPS 访问此服务。",
 		"actions.reset": "重置",
 		"actions.save": "保存",
 		"batch.actions.addPath": "添加",
