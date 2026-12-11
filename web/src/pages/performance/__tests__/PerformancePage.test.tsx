@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPerformanceExport, getPerformanceOverview } from "@/api/client";
 import { i18n, initializeI18n } from "@/i18n";
 import type {
@@ -106,6 +106,10 @@ beforeEach(async () => {
 	vi.clearAllMocks();
 	initializeI18n();
 	await i18n.changeLanguage("en");
+});
+
+afterEach(() => {
+	vi.useRealTimers();
 });
 
 describe("PerformancePage overview cards", () => {
@@ -372,5 +376,64 @@ describe("PerformancePage overview cards", () => {
 		expect(
 			screen.getByTestId("performance-utilization-timeline-row-1700000001000-1"),
 		).toHaveTextContent("+1s");
+	});
+
+	it("keeps newer poll metrics when an earlier hung poll rejects later", async () => {
+		vi.useFakeTimers();
+
+		let rejectOverview1: (reason?: unknown) => void = () => {};
+		let rejectExport1: (reason?: unknown) => void = () => {};
+		vi.mocked(getPerformanceOverview)
+			.mockReturnValueOnce(
+				new Promise((_, reject) => {
+					rejectOverview1 = reject;
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeOverviewPayload({
+					metrics: {
+						cpu_util_percent: 42.0,
+						ram_used_bytes: 8 * 1024 * 1024 * 1024,
+						ram_total_bytes: 16 * 1024 * 1024 * 1024,
+						process_ram_used_bytes: 2 * 1024 * 1024 * 1024,
+						gpu_util_percent: 61.0,
+						vram_used_bytes: 3 * 1024 * 1024 * 1024,
+						vram_total_bytes: 8 * 1024 * 1024 * 1024,
+						process_vram_used_bytes: 1 * 1024 * 1024 * 1024,
+					},
+				}),
+			);
+		vi.mocked(getPerformanceExport)
+			.mockReturnValueOnce(
+				new Promise((_, reject) => {
+					rejectExport1 = reject;
+				}),
+			)
+			.mockResolvedValueOnce(makeExportPayload());
+
+		render(<PerformancePage />);
+		expect(getPerformanceOverview).toHaveBeenCalledTimes(1);
+		expect(getPerformanceExport).toHaveBeenCalledTimes(1);
+
+		// Advance 5 s so poll 2 runs and resolves with fresh metrics while poll 1 is still hung.
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(5000);
+		});
+		expect(getPerformanceOverview).toHaveBeenCalledTimes(2);
+		expect(getPerformanceExport).toHaveBeenCalledTimes(2);
+		expect(screen.getByTestId("performance-value-cpu")).toHaveTextContent("42.0%");
+		expect(screen.getByTestId("performance-utilization-trend-chart")).toBeInTheDocument();
+
+		// Hung poll 1 finally rejects; poll 2 metrics and chart must stay displayed.
+		await act(async () => {
+			rejectOverview1(new Error("stale poll timeout"));
+			rejectExport1(new Error("stale export timeout"));
+			await Promise.resolve();
+		});
+
+		expect(screen.getByTestId("performance-value-cpu")).toHaveTextContent("42.0%");
+		expect(screen.getByTestId("performance-utilization-trend-chart")).toBeInTheDocument();
+		expect(screen.queryByText(/stale poll timeout/)).not.toBeInTheDocument();
+		expect(screen.queryByText(/stale export timeout/)).not.toBeInTheDocument();
 	});
 });

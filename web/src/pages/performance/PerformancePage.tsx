@@ -689,14 +689,16 @@ export function PerformancePage() {
 
 	useEffect(() => {
 		let isCancelled = false;
+		let requestId = 0;
 
 		const fetchPerformanceData = async () => {
+			const id = ++requestId;
 			const [overviewResult, exportResult] = await Promise.allSettled([
 				getPerformanceOverview(),
 				getPerformanceExport(),
 			]);
 
-			if (isCancelled) {
+			if (isCancelled || id !== requestId) {
 				return;
 			}
 
