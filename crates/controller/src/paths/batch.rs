@@ -109,10 +109,14 @@ impl Scan<'_> {
         if recursive && index + 1 < segments.len() {
             self.walk(directory, path, segments, patterns, index + 1, depth)?;
         }
-        for entry in directory
-            .entries()
-            .map_err(|_| "A matched directory cannot be read.")?
-        {
+        let entries = match directory.entries() {
+            Ok(entries) => entries,
+            Err(source) if depth > 0 && source.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(());
+            }
+            Err(_) => return Err("A matched directory cannot be read."),
+        };
+        for entry in entries {
             self.entries += 1;
             if self.entries > MAX_ENTRIES {
                 return Err("Pattern exceeds 20000 scanned entries. Narrow the input pattern.");
@@ -138,8 +142,13 @@ impl Scan<'_> {
             let Ok(child) = self.paths.media_path(&path.join(name), &self.paths.inputs) else {
                 continue;
             };
-            let metadata = std::fs::symlink_metadata(&child)
-                .map_err(|_| "A matched path changed while scanning.")?;
+            let metadata = match std::fs::symlink_metadata(&child) {
+                Ok(metadata) => metadata,
+                Err(error) if depth > 0 && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    continue;
+                }
+                Err(_) => return Err("A matched path changed while scanning."),
+            };
             if metadata.file_type().is_symlink() {
                 return Err("A matched path changed while scanning.");
             }
@@ -149,11 +158,24 @@ impl Scan<'_> {
                     return Err("Pattern matches more than 500 files. Narrow the input pattern.");
                 }
             } else if metadata.is_dir() && (recursive || index + 1 < segments.len()) {
-                let nested_root = Root::open(&child)
-                    .map_err(|_| "A matched directory is unsafe or unavailable.")?;
-                let nested = nested_root
-                    .clone_directory()
-                    .map_err(|_| "A matched directory is unavailable.")?;
+                let nested_root = match Root::open(&child) {
+                    Ok(root) => root,
+                    Err(PathError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return Err("A matched directory is unsafe or unavailable."),
+                };
+                let nested = match nested_root.clone_directory() {
+                    Ok(directory) => directory,
+                    Err(PathError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return Err("A matched directory is unavailable."),
+                };
                 self.walk(
                     &nested,
                     &child,
@@ -164,6 +186,69 @@ impl Scan<'_> {
                 )?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn recursive_match_skips_unreadable_directory_and_private_links(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let directory = tempfile::TempDir::new()?;
+        let base = std::fs::canonicalize(directory.path())?;
+        let input = base.join("input");
+        let output = base.join("output");
+        let data_root = base.join("data");
+        let temp_root = base.join("temp");
+        for path in [&input, &output, &data_root, &temp_root] {
+            std::fs::create_dir(path)?;
+        }
+        let ok_dir = input.join("a");
+        let locked_dir = input.join("locked");
+        std::fs::create_dir_all(&ok_dir)?;
+        std::fs::create_dir_all(&locked_dir)?;
+        let ok_file = ok_dir.join("ok.mkv");
+        std::fs::write(&ok_file, b"ok")?;
+        std::fs::write(locked_dir.join("secret.mkv"), b"secret")?;
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))?;
+        let _restore_locked = RestoreMode(locked_dir.clone(), 0o700);
+
+        let capabilities = super::PathCapabilities::open(&crate::config::PathConfig {
+            input_roots: vec![input.clone()],
+            output_roots: vec![output],
+            data_root: data_root.clone(),
+            temp_root,
+        })?;
+
+        let matches = capabilities.match_inputs(&format!("{}/**/*.mkv", input.display()))?;
+        assert_eq!(matches, vec![ok_file.clone()]);
+
+        let shallow_matches = capabilities.match_inputs(&format!("{}/*/*.mkv", input.display()))?;
+        assert_eq!(shallow_matches, vec![ok_file.clone()]);
+
+        // Symlink pointing into private Controller storage must not expose its files.
+        std::fs::write(data_root.join("private.mkv"), b"private")?;
+        std::os::unix::fs::symlink(&data_root, input.join("private_link"))?;
+        let matches = capabilities.match_inputs(&format!("{}/**/*.mkv", input.display()))?;
+        assert_eq!(matches, vec![ok_file]);
+
+        // Unreadable base directory itself must still fail.
+        let _restore_input = RestoreMode(input.clone(), 0o700);
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o000))?;
+        assert!(capabilities
+            .match_inputs(&format!("{}/**/*.mkv", input.display()))
+            .is_err());
         Ok(())
     }
 }
