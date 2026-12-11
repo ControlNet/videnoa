@@ -745,8 +745,8 @@ impl JobsPersistence {
                         completed_at = ?3,
                         error = ?4,
                         updated_at = ?5,
-                        cancel_requested_at = COALESCE(?6, cancel_requested_at),
-                        cancel_reason = COALESCE(?7, cancel_reason)
+                        cancel_requested_at = ?6,
+                        cancel_reason = ?7
                      WHERE id = ?1",
                     params![
                         pending.job_id,

@@ -223,6 +223,47 @@ fn pending_terminal_sidecar_is_replayed_before_running_jobs_are_cancelled() -> R
 }
 
 #[test]
+fn pending_terminal_sidecar_replay_clears_cancel_fields_for_completed_job() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let mut running = job("cancelled-then-completed", JobStatus::Running);
+    running.started_at = Some(Utc::now() - chrono::Duration::seconds(10));
+    persistence.upsert_job(&running)?;
+    assert!(persistence.record_cancel_request(
+        "cancelled-then-completed",
+        &CancelRequest {
+            requested_at: Utc::now() - chrono::Duration::seconds(5),
+            reason: CancelReason::User,
+        },
+    )?);
+
+    persistence.write_pending_terminal_sidecar(&PendingTerminalTransition {
+        job_id: "cancelled-then-completed".to_owned(),
+        status: JobStatus::Completed,
+        completed_at: Utc::now(),
+        error: None,
+        cancel_requested_at: None,
+        cancel_reason: None,
+    })?;
+    drop(persistence);
+
+    let reopened = JobsPersistence::new(dir.path())?;
+    let (restored, interrupted) = reopened.load_jobs_for_startup_with_interrupted()?;
+    assert!(interrupted.is_empty());
+    let job = restored
+        .iter()
+        .find(|j| j.id == "cancelled-then-completed")
+        .expect("replayed job should exist");
+    assert_eq!(job.status, JobStatus::Completed);
+    assert!(
+        job.cancel_request.is_none(),
+        "completed sidecar replay must clear stale cancel request fields, got {:?}",
+        job.cancel_request
+    );
+    Ok(())
+}
+
+#[test]
 fn staged_file_records_persist_across_running_reconciliation_until_cleared() -> Result<()> {
     let dir = TempDir::new()?;
     let persistence = JobsPersistence::new(dir.path())?;
