@@ -54,6 +54,14 @@ impl Reconciler {
         report: &mut RecoveryReport,
     ) -> Result<(), RecoveryError> {
         if error.is_authentication() {
+            if !worker.online
+                && worker.next_health_check_at.is_none()
+                && worker.health_retry_count > 0
+                && worker.last_error.as_deref() == Some(AUTHENTICATION_FAILED)
+            {
+                report.defer(task_id);
+                return Ok(());
+            }
             // Like the health service: offline with no next check, so the
             // worker's tasks wait until a probe sees the credentials work.
             let update = offline(
@@ -210,5 +218,151 @@ fn offline(
         next_health_check_at,
         last_error: Some(last_error.to_owned()),
         updated_at: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::Utc;
+
+    use crate::config::PathConfig;
+    use crate::domain::{ComputeSlots, TaskId, WorkerApiUrl, WorkerId, WorkerName};
+    use crate::paths::PathCapabilities;
+    use crate::persistence::{
+        ChangeObserver, Database, DatabaseOptions, DurableChange, NewWorker, Store,
+    };
+    use crate::recovery::{Reconciler, RecoveryConfig, RecoveryReport, ShutdownCoordinator};
+    use crate::remote::{PayloadLimits, RemoteTimeouts, VidenoaClientError};
+    use crate::workers::AUTHENTICATION_FAILED;
+
+    #[tokio::test]
+    async fn defer_for_worker_does_not_rewrite_already_auth_blocked_worker() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let input_root = dir.path().join("input");
+        let output_root = dir.path().join("output");
+        let data_root = dir.path().join("data");
+        let temp_root = dir.path().join("temp");
+        for path in [&input_root, &output_root, &data_root, &temp_root] {
+            std::fs::create_dir_all(path).expect("create root");
+        }
+        let database = Database::open(DatabaseOptions::new(data_root.join("controller.sqlite3")))
+            .await
+            .expect("open db");
+        let store = Store::new(database);
+        let worker_notifications = Arc::new(AtomicUsize::new(0));
+        store.observe_changes(ChangeObserver::new({
+            let worker_notifications = Arc::clone(&worker_notifications);
+            move |change| {
+                if matches!(change, DurableChange::Worker(_)) {
+                    worker_notifications.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+        let now = Utc::now();
+        let worker_id = WorkerId::random();
+        store
+            .insert_worker(&NewWorker {
+                password: None,
+                id: worker_id,
+                name: WorkerName::new("auth-blocked"),
+                api_url: WorkerApiUrl::parse("http://127.0.0.1:9/").expect("url"),
+                enabled: true,
+                online: true,
+                compute_slots: ComputeSlots::try_from(1_u64).expect("slots"),
+                created_at: now,
+            })
+            .await
+            .expect("insert worker");
+
+        let paths = PathCapabilities::open(&PathConfig {
+            input_roots: vec![input_root],
+            output_roots: vec![output_root],
+            data_root,
+            temp_root,
+        })
+        .expect("paths");
+        let shutdown = ShutdownCoordinator::new();
+        let reconciler = Reconciler::new(
+            store.clone(),
+            RecoveryConfig::new(
+                paths,
+                RemoteTimeouts::new(
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                )
+                .expect("timeouts"),
+                PayloadLimits::new(1024, 512).expect("limits"),
+                Duration::from_secs(1),
+                Duration::from_secs(10),
+                3,
+            ),
+            shutdown.clone(),
+        );
+        let stage = shutdown.begin_stage().expect("stage");
+        let auth_error = VidenoaClientError::ClientStatus {
+            status: 401,
+            reason: None,
+            code: None,
+        };
+
+        let first_task = TaskId::random();
+        let initial_worker = store
+            .worker(worker_id)
+            .await
+            .expect("worker")
+            .expect("some");
+        let mut first_report = RecoveryReport::default();
+        reconciler
+            .defer_for_worker(
+                &initial_worker,
+                first_task,
+                &auth_error,
+                now,
+                &stage,
+                &mut first_report,
+            )
+            .await
+            .expect("first defer");
+        let blocked = store
+            .worker(worker_id)
+            .await
+            .expect("worker")
+            .expect("some");
+        assert!(!blocked.online);
+        assert!(blocked.next_health_check_at.is_none());
+        assert_eq!(blocked.health_retry_count, 1);
+        assert_eq!(blocked.last_error.as_deref(), Some(AUTHENTICATION_FAILED));
+        assert_eq!(worker_notifications.load(Ordering::SeqCst), 1);
+
+        let second_task = TaskId::random();
+        let mut second_report = RecoveryReport::default();
+        reconciler
+            .defer_for_worker(
+                &blocked,
+                second_task,
+                &auth_error,
+                now,
+                &stage,
+                &mut second_report,
+            )
+            .await
+            .expect("second defer");
+
+        assert!(second_report
+            .deferred()
+            .iter()
+            .any(|entry| entry.task_id == second_task));
+        let after = store
+            .worker(worker_id)
+            .await
+            .expect("worker")
+            .expect("some");
+        assert_eq!(after.version, blocked.version);
+        assert_eq!(worker_notifications.load(Ordering::SeqCst), 1);
     }
 }
