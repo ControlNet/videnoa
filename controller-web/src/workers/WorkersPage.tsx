@@ -1,7 +1,7 @@
 import { Plus } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
-import type { ApiClient } from "../api/client"
+import type { ApiClient, ApiClientError } from "../api/client"
 import type { Worker, WorkerList } from "../api/workerSchemas"
 import { Button } from "../ui/Button"
 import { type Counter, Counters } from "../ui/Counters"
@@ -32,6 +32,22 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
     : hasSameWorkerPolicy(editingWorker, liveEditingWorker)
       ? liveEditingWorker
       : { ...liveEditingWorker, version: editingWorker.version }
+  // A changed live policy keeps the opened version, so the Save returns 409.
+  // Once the list has refetched, re-seed the dialog from the live row so the
+  // form shows current values and the next Save sends the current version.
+  const [reseededConflict, setReseededConflict] = useState<ApiClientError | null>(null)
+  if (
+    formOpen
+    && data.actionError?.code === "conflict"
+    && data.actionError !== reseededConflict
+    && editingWorker !== null
+    && liveEditingWorker !== null
+    && !hasSameWorkerPolicy(editingWorker, liveEditingWorker)
+  ) {
+    setReseededConflict(data.actionError)
+    setEditingWorker(liveEditingWorker)
+  }
+  const formReloaded = data.actionError !== null && data.actionError === reseededConflict
   const currentDeletingWorker = deletingWorker === null
     ? null
     : data.workers?.items.find((worker) => worker.id === deletingWorker.id) ?? deletingWorker
@@ -97,7 +113,7 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
         <WorkerTable workers={data.workers} loading={data.loading} disabled={data.mutating} onEdit={openForm} onEnabledChange={(worker, enabled) => void data.setEnabled(worker, enabled)} onDelete={openDelete} />
       </div>
       <WorkerDeleteDialog worker={currentDeletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
-      {formOpen ? <WorkerFormDialog worker={currentEditingWorker} open submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
+      {formOpen ? <WorkerFormDialog key={editingWorker === null ? "new" : `${editingWorker.id}:${String(editingWorker.version)}`} worker={currentEditingWorker} open reloaded={formReloaded} submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
     </div>
   )
 }

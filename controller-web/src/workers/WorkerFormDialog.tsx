@@ -16,6 +16,8 @@ import { workerActionMessage, workerServerFieldErrors } from "./workerErrors"
 type WorkerFormDialogProps = {
   readonly worker: Worker | null
   readonly open: boolean
+  /** The form was re-seeded with the live worker after a version conflict. */
+  readonly reloaded?: boolean
   readonly submitting: boolean
   readonly actionError: ApiClientError | null
   readonly onClose: () => void
@@ -32,6 +34,8 @@ type WorkerFields = {
   readonly clearPassword: boolean
   readonly enabled: boolean
 }
+
+const workerReloadedMessage = "Worker changed on the Controller. The form now shows its current values; review them before saving again."
 
 const emptyFields: WorkerFields = { transport: "http", name: "", apiUrl: "", computeSlots: "1", enabled: true, password: "", clearPassword: false }
 
@@ -124,7 +128,7 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
           <div><h2 id="worker-form-title">{props.worker === null ? "Add Worker" : "Edit Worker"}</h2></div>
           <Button variant="outline" size="sm" icon aria-label="Close worker form" onClick={props.onClose}><X size={14} aria-hidden="true" /></Button>
         </header>
-        {props.actionError === null ? null : <div className="operation-error alert alert--danger" role="alert">{workerActionMessage(props.actionError)}</div>}
+        {props.actionError === null ? null : <div className="operation-error alert alert--danger" role="alert">{props.reloaded ? workerReloadedMessage : workerActionMessage(props.actionError)}</div>}
         <Field ref={firstInputRef} id="worker-name" label="Worker name" name="name" autoComplete="off" spellCheck={false} value={fields.name} error={nameError} onChange={(event) => { setFields({ ...fields, name: event.currentTarget.value }); clearFieldError("name") }} />
         <SegmentedField
           name="transport"

@@ -414,4 +414,67 @@ describe("Workers page", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/changed on the Controller|worker changed/i)
     expect(screen.getByRole("dialog", { name: "Edit Worker" })).toBeInTheDocument()
   })
+
+  it("reloads the edit form with the current worker after a conflict so the next save succeeds", async () => {
+    // Given: one worker at version 4 whose edit dialog is open.
+    const initialWorker: Worker = {
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      version: 4,
+      name: "render-east",
+      transport: "http",
+      api_url: "https://worker.example/api/",
+      has_password: false,
+      enabled: true,
+      online: true,
+      compute_slots: 4,
+      capabilities: { workflows: [], invalid_workflows: [], refreshed_at: null },
+      capacity: { used_slots: 0, available_slots: 4, assigned_tasks: 0, staged_tasks: 0, processing_tasks: 0, active_uploads: 0, active_downloads: 0, progress: null },
+      last_seen_at: "2030-01-01T00:01:00Z",
+      last_assigned_at: null,
+      created_at: "2030-01-01T00:00:00Z",
+      updated_at: "2030-01-01T00:01:00Z",
+      last_error: null,
+    }
+    let currentWorker: Worker = { ...initialWorker }
+    const putBodies: WorkerUpdateRequest[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "PUT") {
+          const body = workerUpdateRequestSchema.parse(await request.json())
+          putBodies.push(body)
+          if (body.version !== currentWorker.version) {
+            return Response.json({ error: { code: "conflict", message: "worker changed since it was read", retryable: false, field_errors: [] } }, { status: 409 })
+          }
+          currentWorker = { ...currentWorker, version: currentWorker.version + 1, name: body.name, compute_slots: body.compute_slots }
+          return Response.json(currentWorker)
+        }
+        return Response.json({ items: [currentWorker], total: 1 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<WorkersPage apiClient={apiClient} />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit render-east" }))
+
+    // When: another operator raises compute_slots to 8 (version 5) and this dialog saves with version 4.
+    currentWorker = { ...initialWorker, version: 5, compute_slots: 8, updated_at: "2030-01-01T00:02:00Z" }
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-east-renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save Worker" }))
+    await waitFor(() => expect(putBodies).toHaveLength(1))
+    expect(putBodies[0]?.version).toBe(4)
+
+    // Then: the dialog reloads the current values and says so.
+    await waitFor(() => expect(within(screen.getByRole("dialog", { name: "Edit Worker" })).getByLabelText("Compute slots")).toHaveValue(8))
+    const dialog = screen.getByRole("dialog", { name: "Edit Worker" })
+    expect(within(dialog).getByLabelText("Worker name")).toHaveValue("render-east")
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("The form now shows its current values")
+
+    // And: saving again sends version 5 and succeeds.
+    fireEvent.change(within(dialog).getByLabelText("Worker name"), { target: { value: "render-east-renamed" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save Worker" }))
+    await waitFor(() => expect(putBodies).toHaveLength(2))
+    expect(putBodies[1]?.version).toBe(5)
+    expect(putBodies[1]?.compute_slots).toBe(8)
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Worker" })).not.toBeInTheDocument())
+  })
 })
