@@ -7,7 +7,7 @@ const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE
 const positiveU16Schema = z.number().int().min(1).max(65_535)
 
 export const workerApiUrlSchema = z.string().refine((value) => {
-  if (!URL.canParse(value)) return false
+  if (!/^https?:\/\//.test(value) || !URL.canParse(value)) return false
   const url = new URL(value)
   return (url.protocol === "http:" || url.protocol === "https:")
     && url.username === ""

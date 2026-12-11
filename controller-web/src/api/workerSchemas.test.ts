@@ -113,6 +113,8 @@ describe("worker API schemas", () => {
     ["query", "https://worker.example/api?token=value"],
     ["fragment", "https://worker.example/api#status"],
     ["scheme", "ftp://worker.example/api"],
+    ["uppercase https scheme", "HTTPS://worker.example:3000"],
+    ["uppercase http scheme", "HTTP://worker.example:3000"],
   ])("rejects a worker URL containing unsupported %s", (_case, apiUrl) => {
     // Given: an API base URL rejected by WorkerApiUrl.
     const payload = { name: "render-east", api_url: apiUrl, enabled: true, compute_slots: 2 }
@@ -122,6 +124,15 @@ describe("worker API schemas", () => {
 
     // Then: the client enforces the same URL policy as Rust.
     expect(parsed.success).toBe(false)
+  })
+
+  it.each([
+    "http://worker.example:3000",
+    "https://worker.example/api",
+  ])("accepts lowercase worker URL %s", (apiUrl) => {
+    const payload = { name: "render-east", api_url: apiUrl, enabled: true, compute_slots: 2 }
+
+    expect(workerCreateRequestSchema.safeParse(payload).success).toBe(true)
   })
 
   it.each([0, 65_536])("rejects compute slot bound %s", (computeSlots) => {
