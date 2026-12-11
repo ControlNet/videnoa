@@ -138,9 +138,11 @@ impl ShutdownCoordinator {
         _now: chrono::DateTime<chrono::Utc>,
         bound: Duration,
     ) -> Result<DrainOutcome, ShutdownError> {
-        scheduler.pause_for_shutdown().await;
+        let deadline = tokio::time::Instant::now() + bound;
+        let _ = tokio::time::timeout_at(deadline, scheduler.pause_for_shutdown()).await;
         self.stop_stage_intake();
-        let outcome = self.drain(bound).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let outcome = self.drain(remaining).await;
         match outcome {
             DrainOutcome::Drained => Ok(DrainOutcome::Drained),
             DrainOutcome::TimedOut { outstanding_writes } => Err(ShutdownError::DrainTimedOut {
@@ -184,4 +186,63 @@ impl Drop for WritePermit {
 fn release_stage(state: &ShutdownState) {
     state.outstanding_stages.fetch_sub(1, Ordering::SeqCst);
     state.changes.send_modify(|generation| *generation += 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    use super::{ShutdownCoordinator, ShutdownError};
+    use crate::lifecycle::DurableAction;
+    use crate::persistence::{Database, DatabaseOptions, Store};
+    use crate::scheduler::Scheduler;
+
+    #[tokio::test]
+    async fn shutdown_bounds_pause_wait_and_still_stops_stage_intake(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let database = Database::open(DatabaseOptions::new(
+            directory.path().join("controller.sqlite3"),
+        ))
+        .await?;
+        let store = Store::new(database);
+        let bootstrap = crate::config::ConfigBootstrap::open(directory.path())?;
+        bootstrap.initialize(&store)?;
+        let scheduler = Scheduler::load(store)?;
+        let admission = scheduler
+            .admit(DurableAction::Submit)
+            .await?
+            .ok_or_else(|| std::io::Error::other("submit was not admitted"))?;
+
+        let coordinator = ShutdownCoordinator::new();
+        let cancellation = coordinator.cancellation_token();
+        let stage = coordinator
+            .begin_stage()
+            .ok_or_else(|| std::io::Error::other("stage intake should be open"))?;
+
+        let bound = Duration::from_millis(40);
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            coordinator.shutdown(&scheduler, Utc::now(), bound),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("shutdown hung waiting on submission admission"))?;
+
+        assert!(matches!(
+            result,
+            Err(ShutdownError::DrainTimedOut {
+                outstanding_stages: 1,
+                outstanding_writes: 0,
+            })
+        ));
+        assert!(cancellation.is_cancelled());
+        assert!(coordinator.begin_stage().is_none());
+
+        drop(stage);
+        drop(admission);
+        Ok(())
+    }
 }
