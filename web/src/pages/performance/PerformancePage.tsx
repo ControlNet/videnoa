@@ -690,6 +690,7 @@ export function PerformancePage() {
 	useEffect(() => {
 		let isCancelled = false;
 		let requestId = 0;
+		let lastAppliedId = 0;
 
 		const fetchPerformanceData = async () => {
 			const id = ++requestId;
@@ -698,9 +699,12 @@ export function PerformancePage() {
 				getPerformanceExport(),
 			]);
 
-			if (isCancelled || id !== requestId) {
+			// Polls can overlap when a sample takes longer than the interval, so only
+			// drop a response that is older than the one already shown.
+			if (isCancelled || id < lastAppliedId) {
 				return;
 			}
+			lastAppliedId = id;
 
 			if (overviewResult.status === "fulfilled") {
 				setOverview(overviewResult.value);

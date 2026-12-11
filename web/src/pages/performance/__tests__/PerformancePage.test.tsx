@@ -436,4 +436,66 @@ describe("PerformancePage overview cards", () => {
 		expect(screen.queryByText(/stale poll timeout/)).not.toBeInTheDocument();
 		expect(screen.queryByText(/stale export timeout/)).not.toBeInTheDocument();
 	});
+
+	it("applies a slow poll that resolves after a newer poll has started", async () => {
+		vi.useFakeTimers();
+
+		const cpuPayload = (cpu: number) =>
+			makeOverviewPayload({
+				metrics: {
+					...makeOverviewPayload().metrics,
+					cpu_util_percent: cpu,
+				},
+			});
+
+		let resolveOverview1: (value: PerformanceOverviewResponse) => void = () => {};
+		let resolveExport1: (value: PerformanceExportResponse) => void = () => {};
+		let resolveOverview2: (value: PerformanceOverviewResponse) => void = () => {};
+		let resolveExport2: (value: PerformanceExportResponse) => void = () => {};
+		vi.mocked(getPerformanceOverview)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOverview1 = resolve;
+				}),
+			)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOverview2 = resolve;
+				}),
+			);
+		vi.mocked(getPerformanceExport)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveExport1 = resolve;
+				}),
+			)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveExport2 = resolve;
+				}),
+			);
+
+		render(<PerformancePage />);
+
+		// Poll 2 starts while poll 1 is still in flight (each sample takes longer than 5 s).
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(5000);
+		});
+		expect(getPerformanceOverview).toHaveBeenCalledTimes(2);
+
+		// Poll 1 resolves before poll 2: it is still the newest data, so it must be shown.
+		await act(async () => {
+			resolveOverview1(cpuPayload(11));
+			resolveExport1(makeExportPayload());
+			await Promise.resolve();
+		});
+		expect(screen.getByTestId("performance-value-cpu")).toHaveTextContent("11.0%");
+
+		await act(async () => {
+			resolveOverview2(cpuPayload(22));
+			resolveExport2(makeExportPayload());
+			await Promise.resolve();
+		});
+		expect(screen.getByTestId("performance-value-cpu")).toHaveTextContent("22.0%");
+	});
 });
