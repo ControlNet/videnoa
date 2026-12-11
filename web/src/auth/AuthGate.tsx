@@ -7,7 +7,6 @@ import { useUIStore } from '@/stores/ui-store';
 import { resolveStartupLocale } from '@/i18n';
 import { PasswordField } from './PasswordField';
 import { type AuthErrorKey, authErrorKey, authRequest, onPasswordChangeElsewhere, useAuthStore } from './store';
-import { setCsrfToken } from './transport';
 
 export function AuthGate({ children }: { children: ReactNode }) {
   const { session, error, refresh, accept } = useAuthStore();
@@ -18,8 +17,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     const expired = () => {
-      setCsrfToken(null);
-      useAuthStore.setState({ session: { password_enabled: true, authenticated: false }, error: null });
+      useAuthStore.getState().accept({ password_enabled: true, authenticated: false });
       useJobStore.getState().unsubscribeFromJob();
       useJobStore.setState({ jobs: [], runtimePreviewsByNodeId: {}, runtimePreviewsByJobId: {} });
       useUIStore.getState().closeModal();

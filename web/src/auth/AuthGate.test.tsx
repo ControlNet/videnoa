@@ -161,3 +161,28 @@ it('shows a generic message when a password change fails unexpectedly', async ()
   fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Unable to complete the request. Please retry.');
 });
+
+it('stays on the login screen when an in-flight refresh resolves after videnoa-auth-expired', async () => {
+  let resolveRefresh: (response: Response) => void = () => {};
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ password_enabled: true, authenticated: true, csrf_token: testCsrf }))
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRefresh = resolve; }));
+  vi.stubGlobal('fetch', fetcher);
+
+  render(<AuthGate><div>Protected editor</div></AuthGate>);
+  expect(await screen.findByText('Protected editor')).toBeInTheDocument();
+
+  const check = useAuthStore.getState().refresh();
+  act(() => window.dispatchEvent(new Event('videnoa-auth-expired')));
+  expect(screen.queryByText('Protected editor')).not.toBeInTheDocument();
+  expect(screen.getByLabelText('Password')).toBeInTheDocument();
+
+  await act(async () => {
+    resolveRefresh(Response.json({ password_enabled: true, authenticated: true, csrf_token: testCsrf }));
+    await check;
+  });
+
+  expect(useAuthStore.getState().session?.authenticated).toBe(false);
+  expect(screen.queryByText('Protected editor')).not.toBeInTheDocument();
+  expect(screen.getByLabelText('Password')).toBeInTheDocument();
+});
