@@ -229,3 +229,29 @@ async fn test_files_download_directory_returns_bad_request() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_files_download_fifo_returns_bad_request_without_waiting_for_a_writer() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = temp_dir();
+    create_workspace_file(temp.path(), "task-123/output.mkv", b"output");
+    let fifo = workspace_path(temp.path(), "task-123/pipe");
+    let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo_c` is a valid NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let app = test_app(temp.path());
+
+    let request = send(&app, Method::GET, "/api/files/task-123/pipe", Body::empty());
+    let Ok(response) = tokio::time::timeout(std::time::Duration::from_secs(5), request).await
+    else {
+        // Open the write end so the reader blocked in open() returns and the
+        // runtime can shut down instead of hanging the test.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        panic!("downloading a FIFO must not wait for a writer");
+    };
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
