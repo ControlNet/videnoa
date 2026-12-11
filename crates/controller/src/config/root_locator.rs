@@ -36,6 +36,8 @@ enum PreparedMigration {
     FreshCopying,
     ResumedCopying,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MigrationDestination {
     MissingOrEmpty,
     Copying,
