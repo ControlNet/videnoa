@@ -1,5 +1,5 @@
 import { Check, Loader2, RotateCcw, Save } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { apiErrorCode, getConfig, updateConfig } from "@/api/client";
 import { PasswordSettings, SessionSettings } from "@/auth/AccessSettings";
@@ -120,6 +120,7 @@ export function SettingsPage() {
 	const [error, setError] = useState<string | null>(null);
 	const [saveSuccess, setSaveSuccess] = useState(false);
 	const isDesktop = useMemo(() => isDesktopRuntime(), []);
+	const requestIdRef = useRef(0);
 
 	const config = draft?.config ?? null;
 	const etag = draft?.etag ?? null;
@@ -143,14 +144,13 @@ export function SettingsPage() {
 
 	useEffect(() => {
 		let cancelled = false;
-		let requestId = 0;
 
 		const load = (preserveUnsaved: boolean) => {
-			const currentRequest = ++requestId;
+			const currentRequest = ++requestIdRef.current;
 			void (async () => {
 				try {
 					const data = await getConfig();
-					if (cancelled || currentRequest !== requestId) return;
+					if (cancelled || currentRequest !== requestIdRef.current) return;
 					const normalized = normalizeConfig(data.config);
 					setDraft((prev) =>
 						preserveUnsaved
@@ -162,7 +162,7 @@ export function SettingsPage() {
 								},
 					);
 				} catch (err) {
-					if (cancelled || currentRequest !== requestId) return;
+					if (cancelled || currentRequest !== requestIdRef.current) return;
 					// The shared `i18n.t`, not `t`: `t` changes with the language,
 					// and rerunning this effect then would drop unsaved edits.
 					setError(
@@ -171,7 +171,7 @@ export function SettingsPage() {
 							: i18n.t("errors.loadConfig", { ns: "settings" }),
 					);
 				} finally {
-					if (!cancelled && currentRequest === requestId) {
+					if (!cancelled && currentRequest === requestIdRef.current) {
 						setLoading(false);
 					}
 				}
@@ -195,20 +195,27 @@ export function SettingsPage() {
 		return !jsonEqual(config, formState);
 	}, [config, formState]);
 
-	const reloadConfig = useCallback(async () => {
+	const reloadConfig = useCallback(async (): Promise<boolean> => {
+		const currentRequest = ++requestIdRef.current;
 		setLoading(true);
 		try {
 			const data = await getConfig();
+			if (currentRequest !== requestIdRef.current) return false;
 			const normalized = normalizeConfig(data.config);
 			setDraft({
 				config: normalized,
 				etag: data.etag,
 				formState: structuredClone(normalized),
 			});
+			return true;
 		} catch (err) {
+			if (currentRequest !== requestIdRef.current) return false;
 			setError(err instanceof Error ? err.message : t("errors.loadConfig"));
+			return true;
 		} finally {
-			setLoading(false);
+			if (currentRequest === requestIdRef.current) {
+				setLoading(false);
+			}
 		}
 	}, [normalizeConfig, t]);
 
@@ -232,11 +239,13 @@ export function SettingsPage() {
 			setError(t("errors.secureCookieRequiresHttps"));
 			return;
 		}
+		const currentRequest = ++requestIdRef.current;
 		setSaving(true);
 		setSaveSuccess(false);
 		setError(null);
 		try {
 			const updated = await updateConfig(formState, etag);
+			if (currentRequest !== requestIdRef.current) return;
 			const normalized = normalizeConfig(updated.config);
 			setDraft({
 				config: normalized,
@@ -249,18 +258,21 @@ export function SettingsPage() {
 				setSaveSuccess(false);
 			}, 3000);
 		} catch (err) {
+			if (currentRequest !== requestIdRef.current) return;
 			if (apiErrorCode(err) === "config_changed") {
 				// Saving this form would revert what was written meanwhile (e.g.
 				// the language switch): show the current settings instead.
-				await reloadConfig();
-				setError(t("errors.configChanged"));
+				const reloaded = await reloadConfig();
+				if (reloaded) {
+					setError(t("errors.configChanged"));
+				}
 				return;
 			}
 			setError(err instanceof Error ? err.message : t("errors.saveConfig"));
 		} finally {
 			setSaving(false);
 		}
-	}, [etag, formState, normalizeConfig, reloadConfig, t]);
+	}, [config, etag, formState, normalizeConfig, reloadConfig, t]);
 
 	const handleReset = useCallback(async () => {
 		setError(null);

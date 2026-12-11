@@ -577,3 +577,120 @@ describe("SettingsPage secure_cookie guard", () => {
 		);
 	});
 });
+
+describe("SettingsPage request ordering", () => {
+	it("ignores a stale password-changed reload that resolves after Save", async () => {
+		let resolveSlowReload: (value: { config: AppConfig; etag: string | null }) => void = () => {};
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({
+				config: makeConfig({ paths: { models_dir: "models-v1", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" } }),
+				etag: '"v1"',
+			})
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveSlowReload = resolve;
+				}),
+			);
+		vi.mocked(updateConfig).mockResolvedValue({
+			config: makeConfig({
+				paths: { models_dir: "models-v2", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" },
+				performance: { profiling_enabled: true },
+			}),
+			etag: '"v2"',
+		});
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		const models = await screen.findByLabelText(/^Models/);
+		expect(models).toHaveValue("models-v1");
+
+		// Edit and trigger a slow videnoa-password-changed reload before saving.
+		fireEvent.change(models, { target: { value: "models-v2" } });
+		fireEvent.click(screen.getByLabelText("Profiling telemetry"));
+		act(() => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(2);
+		});
+
+		// Save finishes cleanly with v2 first.
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => {
+			expect(updateConfig).toHaveBeenCalledTimes(1);
+		});
+		expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+		// The slow v1 reload now resolves; it must not revert the saved v2 state.
+		await act(async () => {
+			resolveSlowReload({
+				config: makeConfig({
+					paths: { models_dir: "models-v1", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" },
+					iroh: { enabled: false },
+				}),
+				etag: '"v1"',
+			});
+			await Promise.resolve();
+		});
+
+		expect(screen.getByLabelText(/^Models/)).toHaveValue("models-v2");
+		expect(screen.getByLabelText("Profiling telemetry")).toBeChecked();
+	});
+
+	it("ignores a stale reloadConfig response when a newer reload starts", async () => {
+		let resolveSlowReset: (value: { config: AppConfig; etag: string | null }) => void = () => {};
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({
+				config: makeConfig({ paths: { models_dir: "initial", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" } }),
+				etag: '"v1"',
+			})
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveSlowReset = resolve;
+				}),
+			)
+			.mockResolvedValueOnce({
+				config: makeConfig({ paths: { models_dir: "latest", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" } }),
+				etag: '"v3"',
+			});
+
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+
+		expect(await screen.findByLabelText(/^Models/)).toHaveValue("initial");
+
+		// Trigger Reset (slow reloadConfig), then a newer password-changed reload resolves first.
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(2);
+		});
+
+		await act(async () => {
+			window.dispatchEvent(new Event("videnoa-password-changed"));
+		});
+		await waitFor(() => {
+			expect(getConfig).toHaveBeenCalledTimes(3);
+		});
+		await waitFor(() => {
+			expect(screen.getByLabelText(/^Models/)).toHaveValue("latest");
+		});
+
+		// Stale Reset response resolves afterwards and must not overwrite "latest".
+		await act(async () => {
+			resolveSlowReset({
+				config: makeConfig({ paths: { models_dir: "stale-reset", trt_cache_dir: "trt_cache", presets_dir: "presets", workflows_dir: "data/workflows" } }),
+				etag: '"v2"',
+			});
+			await Promise.resolve();
+		});
+
+		expect(screen.getByLabelText(/^Models/)).toHaveValue("latest");
+	});
+});
