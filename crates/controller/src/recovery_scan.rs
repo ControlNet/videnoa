@@ -184,30 +184,23 @@ mod tests {
         assert_eq!(next_wakeup(scan, [scan, early].into_iter()), early);
     }
 
-    #[tokio::test]
-    async fn fill_dispatches_non_cancelled_verifying_and_publishing_on_auth_blocked_worker() {
-        use sha2::{Digest, Sha256};
+    struct ScanFixture {
+        _dir: tempfile::TempDir,
+        store: crate::persistence::Store,
+        orchestrator: Orchestrator,
+        input_root: std::path::PathBuf,
+        output_root: std::path::PathBuf,
+        temp_root: std::path::PathBuf,
+    }
 
+    async fn setup_scan_fixture() -> ScanFixture {
         use crate::config::{ControllerConfig, PathConfig};
-        use crate::domain::{
-            AttemptId, ComputeSlots, InputExtension, InputPath, OutputExtension, OutputPath,
-            RemotePath, SubmissionKey, TaskSource, WorkerApiUrl, WorkerCapabilities, WorkerId,
-            WorkerName, WorkflowKind, WorkflowName, WorkflowSummary,
-        };
-        use crate::lifecycle::{
-            AdvanceCommand, DownloadEvidence, LifecycleService, PublicationIntent,
-            SubmissionEvidence, UploadEvidence,
-        };
         use crate::operations::EventHub;
         use crate::paths::PathCapabilities;
-        use crate::persistence::{
-            Database, DatabaseOptions, InputContentIdentity, InputIdentity, NewTask, NewWorker,
-            Reservation, Sha256Digest, Store, WorkerHealthUpdate,
-        };
+        use crate::persistence::{Database, DatabaseOptions, Store};
         use crate::recovery::{Reconciler, RecoveryConfig, ShutdownCoordinator};
         use crate::remote::{PayloadLimits, RemoteTimeouts};
         use crate::scheduler::{Scheduler, TransferConfig, TransferExecutor, TransferResources};
-        use crate::workers::AUTHENTICATION_FAILED;
 
         let dir = tempfile::TempDir::new().expect("tempdir");
         let input_root = dir.path().join("input");
@@ -274,8 +267,26 @@ mod tests {
             shutdown,
             &events,
         );
+        ScanFixture {
+            _dir: dir,
+            store,
+            orchestrator,
+            input_root,
+            output_root,
+            temp_root,
+        }
+    }
 
-        let now = Utc::now();
+    async fn seed_online_worker(
+        store: &crate::persistence::Store,
+        now: chrono::DateTime<Utc>,
+    ) -> crate::domain::WorkerId {
+        use crate::domain::{
+            ComputeSlots, WorkerApiUrl, WorkerCapabilities, WorkerId, WorkerName, WorkflowKind,
+            WorkflowName, WorkflowSummary,
+        };
+        use crate::persistence::{NewWorker, WorkerHealthUpdate};
+
         let worker_id = WorkerId::random();
         store
             .insert_worker(&NewWorker {
@@ -311,126 +322,17 @@ mod tests {
             })
             .await
             .expect("online worker");
+        worker_id
+    }
 
-        let service = LifecycleService::new(store.clone());
-        let payload = b"verified-video-bytes";
-        let digest = Sha256Digest::new(Sha256::digest(payload).into());
-        let size = u64::try_from(payload.len()).expect("len");
-
-        let seed_task = |name: &str, target_status: TaskStatus, cancel: bool| {
-            let name = name.to_owned();
-            let store = store.clone();
-            let service = service.clone();
-            let input_root = input_root.clone();
-            let output_root = output_root.clone();
-            let temp_root = temp_root.clone();
-            async move {
-                let task_id = TaskId::random();
-                let input_path = input_root.join(format!("{name}.mkv"));
-                std::fs::write(&input_path, b"src").expect("write input");
-                let output_path = output_root.join(format!("{name}.mp4"));
-                store
-                    .insert_task(&NewTask {
-                        id: task_id,
-                        request: crate::domain::TaskCreateRequest {
-                            input_path: InputPath::new(input_path.to_string_lossy().into_owned()),
-                            output_path: OutputPath::new(
-                                output_path.to_string_lossy().into_owned(),
-                            ),
-                            workflow: WorkflowName::new("anime-upscale"),
-                            priority: 0,
-                            source: TaskSource::Api,
-                            source_reference: None,
-                        },
-                        input_extension: InputExtension::new("mkv"),
-                        output_extension: OutputExtension::new("mp4"),
-                        input_size: 3,
-                        input_mtime: now,
-                        input_identity: InputIdentity::new([1; 16]),
-                        input_content_identity: InputContentIdentity::new([2; 16]),
-                        created_at: now,
-                    })
-                    .await
-                    .expect("insert task");
-                let attempt_id = AttemptId::random();
-                service
-                    .reserve(&Reservation {
-                        task_id,
-                        expected_task_version: 0,
-                        worker_id,
-                        attempt_id,
-                        submission_key: SubmissionKey::random(),
-                        reserved_at: now,
-                    })
-                    .await
-                    .expect("reserve");
-                let mut commands = vec![
-                    AdvanceCommand::StartUpload,
-                    AdvanceCommand::FinishUpload(UploadEvidence {
-                        remote_input_path: RemotePath::new("task/input.mkv"),
-                        remote_output_path: RemotePath::new("task/output.mp4"),
-                    }),
-                    AdvanceCommand::StartSubmission,
-                    AdvanceCommand::PersistSubmission(SubmissionEvidence {
-                        remote_job_id: crate::domain::RemoteJobId::random(),
-                        remote_input_path: RemotePath::new("task/input.mkv"),
-                        remote_output_path: RemotePath::new("task/output.mp4"),
-                    }),
-                    AdvanceCommand::FinishProcessing,
-                    AdvanceCommand::StartDownload,
-                    AdvanceCommand::FinishDownload(DownloadEvidence {
-                        size,
-                        sha256: digest,
-                    }),
-                ];
-                if matches!(
-                    target_status,
-                    TaskStatus::Publishing | TaskStatus::RemoteCleanup
-                ) {
-                    commands.push(AdvanceCommand::FinishVerification(
-                        PublicationIntent::direct(),
-                    ));
-                }
-                if target_status == TaskStatus::RemoteCleanup {
-                    commands.push(AdvanceCommand::FinishPublication);
-                }
-                for cmd in commands {
-                    let t = store.task(task_id).await.expect("task").expect("some");
-                    let a = store
-                        .attempt(attempt_id)
-                        .await
-                        .expect("attempt")
-                        .expect("some");
-                    service.advance(&t, &a, cmd, now).await.expect("advance");
-                }
-                let ws = temp_root.join(task_id.to_string());
-                std::fs::create_dir_all(&ws).expect("ws");
-                std::fs::write(ws.join("output.mp4.verified"), payload).expect("verified");
-                let mut ev = [0_u8; 40];
-                ev[..8].copy_from_slice(&size.to_be_bytes());
-                ev[8..].copy_from_slice(digest.as_bytes());
-                std::fs::write(ws.join("output.mp4.verified.evidence"), ev).expect("evidence");
-                if cancel {
-                    let t = store.task(task_id).await.expect("task").expect("some");
-                    let a = store
-                        .attempt(attempt_id)
-                        .await
-                        .expect("attempt")
-                        .expect("some");
-                    service
-                        .request_cancellation(&t, Some(&a), now)
-                        .await
-                        .expect("cancel");
-                }
-                (task_id, output_path)
-            }
-        };
-
-        let (pub_id, pub_out) = seed_task("pub", TaskStatus::Publishing, false).await;
-        let (verify_id, verify_out) = seed_task("verify", TaskStatus::Verifying, false).await;
-        let (cleanup_id, _) = seed_task("cleanup", TaskStatus::RemoteCleanup, false).await;
-        let (cancelled_verify_id, _) =
-            seed_task("cancelled-verify", TaskStatus::Verifying, true).await;
+    async fn auth_block_worker(
+        store: &crate::persistence::Store,
+        worker_id: crate::domain::WorkerId,
+        now: chrono::DateTime<Utc>,
+    ) {
+        use crate::domain::WorkerCapabilities;
+        use crate::persistence::WorkerHealthUpdate;
+        use crate::workers::AUTHENTICATION_FAILED;
 
         store
             .update_worker_health(&WorkerHealthUpdate {
@@ -450,31 +352,234 @@ mod tests {
             })
             .await
             .expect("auth-block worker");
+    }
+
+    fn write_verified_artifact(
+        temp_root: &std::path::Path,
+        task_id: TaskId,
+        payload: &[u8],
+        digest: crate::persistence::Sha256Digest,
+    ) {
+        let size = u64::try_from(payload.len()).expect("len");
+        let ws = temp_root.join(task_id.to_string());
+        std::fs::create_dir_all(&ws).expect("ws");
+        std::fs::write(ws.join("output.mp4.verified"), payload).expect("verified");
+        let mut ev = [0_u8; 40];
+        ev[..8].copy_from_slice(&size.to_be_bytes());
+        ev[8..].copy_from_slice(digest.as_bytes());
+        std::fs::write(ws.join("output.mp4.verified.evidence"), ev).expect("evidence");
+    }
+
+    async fn advance_scan_task(
+        store: &crate::persistence::Store,
+        task_id: TaskId,
+        attempt_id: crate::domain::AttemptId,
+        target_status: TaskStatus,
+        size: u64,
+        digest: crate::persistence::Sha256Digest,
+    ) {
+        use crate::domain::{RemoteJobId, RemotePath};
+        use crate::lifecycle::{
+            AdvanceCommand, DownloadEvidence, LifecycleService, PublicationIntent,
+            SubmissionEvidence, UploadEvidence,
+        };
+
+        let now = Utc::now();
+        let service = LifecycleService::new(store.clone());
+        let mut commands = vec![
+            AdvanceCommand::StartUpload,
+            AdvanceCommand::FinishUpload(UploadEvidence {
+                remote_input_path: RemotePath::new("task/input.mkv"),
+                remote_output_path: RemotePath::new("task/output.mp4"),
+            }),
+            AdvanceCommand::StartSubmission,
+            AdvanceCommand::PersistSubmission(SubmissionEvidence {
+                remote_job_id: RemoteJobId::random(),
+                remote_input_path: RemotePath::new("task/input.mkv"),
+                remote_output_path: RemotePath::new("task/output.mp4"),
+            }),
+            AdvanceCommand::FinishProcessing,
+            AdvanceCommand::StartDownload,
+            AdvanceCommand::FinishDownload(DownloadEvidence {
+                size,
+                sha256: digest,
+            }),
+        ];
+        if matches!(
+            target_status,
+            TaskStatus::Publishing | TaskStatus::RemoteCleanup
+        ) {
+            commands.push(AdvanceCommand::FinishVerification(
+                PublicationIntent::direct(),
+            ));
+        }
+        if target_status == TaskStatus::RemoteCleanup {
+            commands.push(AdvanceCommand::FinishPublication);
+        }
+        for cmd in commands {
+            let task = store.task(task_id).await.expect("task").expect("some");
+            let attempt = store
+                .attempt(attempt_id)
+                .await
+                .expect("attempt")
+                .expect("some");
+            service
+                .advance(&task, &attempt, cmd, now)
+                .await
+                .expect("advance");
+        }
+    }
+
+    async fn seed_scan_task(
+        fixture: &ScanFixture,
+        worker_id: crate::domain::WorkerId,
+        name: &str,
+        target_status: TaskStatus,
+        cancel: bool,
+        payload: &[u8],
+    ) -> (TaskId, std::path::PathBuf) {
+        use sha2::{Digest, Sha256};
+
+        use crate::domain::{
+            AttemptId, InputExtension, InputPath, OutputExtension, OutputPath, SubmissionKey,
+            TaskSource, WorkflowName,
+        };
+        use crate::lifecycle::LifecycleService;
+        use crate::persistence::{
+            InputContentIdentity, InputIdentity, NewTask, Reservation, Sha256Digest,
+        };
+
+        let now = Utc::now();
+        let digest = Sha256Digest::new(Sha256::digest(payload).into());
+        let size = u64::try_from(payload.len()).expect("len");
+        let service = LifecycleService::new(fixture.store.clone());
+        let task_id = TaskId::random();
+        let input_path = fixture.input_root.join(format!("{name}.mkv"));
+        std::fs::write(&input_path, b"src").expect("write input");
+        let output_path = fixture.output_root.join(format!("{name}.mp4"));
+        fixture
+            .store
+            .insert_task(&NewTask {
+                id: task_id,
+                request: crate::domain::TaskCreateRequest {
+                    input_path: InputPath::new(input_path.to_string_lossy().into_owned()),
+                    output_path: OutputPath::new(output_path.to_string_lossy().into_owned()),
+                    workflow: WorkflowName::new("anime-upscale"),
+                    priority: 0,
+                    source: TaskSource::Api,
+                    source_reference: None,
+                },
+                input_extension: InputExtension::new("mkv"),
+                output_extension: OutputExtension::new("mp4"),
+                input_size: 3,
+                input_mtime: now,
+                input_identity: InputIdentity::new([1; 16]),
+                input_content_identity: InputContentIdentity::new([2; 16]),
+                created_at: now,
+            })
+            .await
+            .expect("insert task");
+        let attempt_id = AttemptId::random();
+        service
+            .reserve(&Reservation {
+                task_id,
+                expected_task_version: 0,
+                worker_id,
+                attempt_id,
+                submission_key: SubmissionKey::random(),
+                reserved_at: now,
+            })
+            .await
+            .expect("reserve");
+        advance_scan_task(
+            &fixture.store,
+            task_id,
+            attempt_id,
+            target_status,
+            size,
+            digest,
+        )
+        .await;
+        write_verified_artifact(&fixture.temp_root, task_id, payload, digest);
+        if cancel {
+            let task = fixture
+                .store
+                .task(task_id)
+                .await
+                .expect("task")
+                .expect("some");
+            let attempt = fixture
+                .store
+                .attempt(attempt_id)
+                .await
+                .expect("attempt")
+                .expect("some");
+            service
+                .request_cancellation(&task, Some(&attempt), now)
+                .await
+                .expect("cancel");
+        }
+        (task_id, output_path)
+    }
+
+    #[tokio::test]
+    async fn fill_dispatches_non_cancelled_verifying_and_publishing_on_auth_blocked_worker() {
+        let fixture = setup_scan_fixture().await;
+        let now = Utc::now();
+        let worker_id = seed_online_worker(&fixture.store, now).await;
+        let payload = b"verified-video-bytes";
+
+        let (pub_id, pub_out) = seed_scan_task(
+            &fixture,
+            worker_id,
+            "pub",
+            TaskStatus::Publishing,
+            false,
+            payload,
+        )
+        .await;
+        let (verify_id, verify_out) = seed_scan_task(
+            &fixture,
+            worker_id,
+            "verify",
+            TaskStatus::Verifying,
+            false,
+            payload,
+        )
+        .await;
+        let (cleanup_id, _) = seed_scan_task(
+            &fixture,
+            worker_id,
+            "cleanup",
+            TaskStatus::RemoteCleanup,
+            false,
+            payload,
+        )
+        .await;
+        let (cancelled_verify_id, _) = seed_scan_task(
+            &fixture,
+            worker_id,
+            "cancelled-verify",
+            TaskStatus::Verifying,
+            true,
+            payload,
+        )
+        .await;
+        auth_block_worker(&fixture.store, worker_id, now).await;
 
         let mut stages = JoinSet::new();
         let mut active = HashSet::new();
         let not_before = HashMap::new();
-        orchestrator
+        fixture
+            .orchestrator
             .fill(&mut stages, &mut active, &not_before)
             .await
             .expect("fill");
 
-        assert!(
-            active.contains(&pub_id),
-            "non-cancelled Publishing task must not be deferred by worker health"
-        );
-        assert!(
-            active.contains(&verify_id),
-            "non-cancelled Verifying task must not be deferred by worker health"
-        );
-        assert!(
-            !active.contains(&cleanup_id),
-            "RemoteCleanup task must remain deferred on auth-blocked worker"
-        );
-        assert!(
-            !active.contains(&cancelled_verify_id),
-            "cancelled Verifying task must remain deferred on auth-blocked worker"
-        );
+        assert!(active.contains(&pub_id));
+        assert!(active.contains(&verify_id));
+        assert!(!active.contains(&cleanup_id));
+        assert!(!active.contains(&cancelled_verify_id));
 
         while let Some(joined) = stages.join_next().await {
             let _ = joined.expect("join").result;
@@ -485,11 +590,18 @@ mod tests {
             payload
         );
         assert_eq!(
-            store.task(pub_id).await.expect("pub").expect("some").status,
+            fixture
+                .store
+                .task(pub_id)
+                .await
+                .expect("pub")
+                .expect("some")
+                .status,
             TaskStatus::RemoteCleanup
         );
         assert_eq!(
-            store
+            fixture
+                .store
                 .task(verify_id)
                 .await
                 .expect("verify")

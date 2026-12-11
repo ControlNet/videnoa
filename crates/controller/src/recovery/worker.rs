@@ -239,8 +239,15 @@ mod tests {
     use crate::remote::{PayloadLimits, RemoteTimeouts, VidenoaClientError};
     use crate::workers::AUTHENTICATION_FAILED;
 
-    #[tokio::test]
-    async fn defer_for_worker_does_not_rewrite_already_auth_blocked_worker() {
+    async fn setup_reconciler(
+        worker_notifications: Arc<AtomicUsize>,
+    ) -> (
+        tempfile::TempDir,
+        Store,
+        WorkerId,
+        ShutdownCoordinator,
+        Reconciler,
+    ) {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let input_root = dir.path().join("input");
         let output_root = dir.path().join("output");
@@ -253,16 +260,11 @@ mod tests {
             .await
             .expect("open db");
         let store = Store::new(database);
-        let worker_notifications = Arc::new(AtomicUsize::new(0));
-        store.observe_changes(ChangeObserver::new({
-            let worker_notifications = Arc::clone(&worker_notifications);
-            move |change| {
-                if matches!(change, DurableChange::Worker(_)) {
-                    worker_notifications.fetch_add(1, Ordering::SeqCst);
-                }
+        store.observe_changes(ChangeObserver::new(move |change| {
+            if matches!(change, DurableChange::Worker(_)) {
+                worker_notifications.fetch_add(1, Ordering::SeqCst);
             }
         }));
-        let now = Utc::now();
         let worker_id = WorkerId::random();
         store
             .insert_worker(&NewWorker {
@@ -273,11 +275,10 @@ mod tests {
                 enabled: true,
                 online: true,
                 compute_slots: ComputeSlots::try_from(1_u64).expect("slots"),
-                created_at: now,
+                created_at: Utc::now(),
             })
             .await
             .expect("insert worker");
-
         let paths = PathCapabilities::open(&PathConfig {
             input_roots: vec![input_root],
             output_roots: vec![output_root],
@@ -303,6 +304,15 @@ mod tests {
             ),
             shutdown.clone(),
         );
+        (dir, store, worker_id, shutdown, reconciler)
+    }
+
+    #[tokio::test]
+    async fn defer_for_worker_does_not_rewrite_already_auth_blocked_worker() {
+        let worker_notifications = Arc::new(AtomicUsize::new(0));
+        let (_dir, store, worker_id, shutdown, reconciler) =
+            setup_reconciler(Arc::clone(&worker_notifications)).await;
+        let now = Utc::now();
         let stage = shutdown.begin_stage().expect("stage");
         let auth_error = VidenoaClientError::ClientStatus {
             status: 401,
@@ -310,7 +320,6 @@ mod tests {
             code: None,
         };
 
-        let first_task = TaskId::random();
         let initial_worker = store
             .worker(worker_id)
             .await
@@ -320,7 +329,7 @@ mod tests {
         reconciler
             .defer_for_worker(
                 &initial_worker,
-                first_task,
+                TaskId::random(),
                 &auth_error,
                 now,
                 &stage,
