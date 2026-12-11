@@ -406,9 +406,18 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             });
         }
         if metadata.is_dir() {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
+            let builder = {
+                #[cfg(unix)]
+                {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::DirBuilder::new()
+                }
+            };
             match builder.create(&destination_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
