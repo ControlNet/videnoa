@@ -127,6 +127,20 @@ describe("worker API schemas", () => {
   })
 
   it.each([
+    "HTTPS://worker.example:3000",
+    "Http://worker.example:3000",
+  ])("asks for a lowercase scheme when the worker URL is %s", (apiUrl) => {
+    // Given: a URL that is valid except for the scheme case.
+    const payload = { name: "render-east", api_url: apiUrl, enabled: true, compute_slots: 2 }
+
+    // When: the create request is checked before submission.
+    const parsed = workerCreateRequestSchema.safeParse(payload)
+
+    // Then: the error names the scheme case instead of the generic URL policy.
+    expect(parsed.error?.issues.map((issue) => issue.message)).toEqual(["Use a lowercase http:// or https:// scheme."])
+  })
+
+  it.each([
     "http://worker.example:3000",
     "https://worker.example/api",
   ])("accepts lowercase worker URL %s", (apiUrl) => {

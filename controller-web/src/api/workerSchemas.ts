@@ -6,7 +6,10 @@ import { taskProgressSchema } from "./taskSchemas"
 const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
 const positiveU16Schema = z.number().int().min(1).max(65_535)
 
-export const workerApiUrlSchema = z.string().refine((value) => {
+export const workerApiUrlSchema = z.string().refine(
+  (value) => !/^https?:\/\//i.test(value) || /^https?:\/\//.test(value),
+  { message: "Use a lowercase http:// or https:// scheme.", abort: true },
+).refine((value) => {
   if (!/^https?:\/\//.test(value) || !URL.canParse(value)) return false
   const url = new URL(value)
   return (url.protocol === "http:" || url.protocol === "https:")
