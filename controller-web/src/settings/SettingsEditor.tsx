@@ -140,7 +140,8 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {
         const field = fieldForPath(issue.path.map(String))
-        if (field !== null) errors[field] = issue.message
+        // parseStrictInt turns a blank or non-integer entry into NaN.
+        if (field !== null) errors[field] = issue.code === "invalid_type" && issue.expected === "number" ? "Enter a whole number." : issue.message
       }
     }
     if (fields.secureCookie && !settings.secure_cookie && window.location.protocol === "http:") {

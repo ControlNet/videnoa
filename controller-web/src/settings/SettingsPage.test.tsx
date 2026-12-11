@@ -365,6 +365,32 @@ describe("Settings page", () => {
     await waitFor(() => expect(updates).toHaveLength(1))
     expect(updates[0]).toMatchObject({ scheduler: { prefetch_per_worker: 0 } })
   })
+
+  it("asks for a whole number when an integer field is blank or decimal", async () => {
+    // Given: loaded settings.
+    const updates: unknown[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") updates.push(await request.json())
+        return Response.json(testOnlySettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const prefetch = await screen.findByLabelText("Prefetch per worker")
+
+    // When: one field is cleared, another holds a decimal, and the form is submitted.
+    fireEvent.change(prefetch, { target: { value: "" } })
+    fireEvent.change(screen.getByLabelText("Concurrent uploads"), { target: { value: "1.5" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: both fields explain what to enter and nothing is saved.
+    await waitFor(() => expect(document.getElementById("settings-prefetch_per_worker-error")).toHaveTextContent("Enter a whole number."))
+    expect(document.getElementById("settings-max_concurrent_uploads-error")).toHaveTextContent("Enter a whole number.")
+    expect(updates).toHaveLength(0)
+  })
 })
 
 // Synthetic settings and HTTP responses exercise the real page and event store.
