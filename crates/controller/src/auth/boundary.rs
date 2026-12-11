@@ -92,13 +92,15 @@ pub(crate) async fn authorize_mutation(
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    // Parse header bytes directly so a non-ASCII foreign cookie on the same
+    // host cannot make HeaderValue::to_str() reject the whole Cookie header.
+    let prefix = name.as_bytes();
+    headers.get_all(header::COOKIE).iter().find_map(|header| {
+        header.as_bytes().split(|&b| b == b';').find_map(|part| {
+            let value = part.trim_ascii().strip_prefix(prefix)?.strip_prefix(b"=")?;
+            std::str::from_utf8(value).ok()
+        })
+    })
 }
 
 pub(crate) fn same_origin(auth: &AuthService, headers: &HeaderMap) -> bool {
@@ -302,6 +304,109 @@ mod tests {
 
             // When / Then: the peer's next request is not rate limited.
             authenticate(&auth, PEER, &bearer(password)?, Utc::now()).await?;
+            Ok(())
+        }
+    }
+
+    mod cookie {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use chrono::Utc;
+        use tempfile::TempDir;
+
+        use super::super::{authenticate, authenticate_passive, cookie, RequestAuth};
+        use crate::auth::{AuthError, AuthService, SESSION_COOKIE};
+        use crate::config::ControllerConfig;
+        use crate::domain::SecretString;
+        use crate::persistence::{Database, DatabaseOptions, Store};
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        #[test]
+        fn cookie_lookup_handles_non_ascii_siblings_multiple_headers_and_prefix_collisions(
+        ) -> TestResult {
+            let mut utf8_foreign = HeaderMap::new();
+            utf8_foreign.insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"theme=\xe6\x9a\x97\xe8\x89\xb2; videnoa_session=tok1")?,
+            );
+            assert_eq!(cookie(&utf8_foreign, SESSION_COOKIE), Some("tok1"));
+
+            let mut raw_foreign = HeaderMap::new();
+            raw_foreign.insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"foreign=\x80\xff; videnoa_session=tok2; \xfe=val\x81")?,
+            );
+            assert_eq!(cookie(&raw_foreign, SESSION_COOKIE), Some("tok2"));
+
+            let mut multi_header = HeaderMap::new();
+            multi_header.append(
+                header::COOKIE,
+                HeaderValue::from_static("videnoa_session_extra=wrong"),
+            );
+            multi_header.append(
+                header::COOKIE,
+                HeaderValue::from_static("videnoa_session=tok3"),
+            );
+            assert_eq!(cookie(&multi_header, SESSION_COOKIE), Some("tok3"));
+
+            let mut non_utf8_session = HeaderMap::new();
+            non_utf8_session.insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"videnoa_session=\xff\xfe")?,
+            );
+            assert_eq!(cookie(&non_utf8_session, SESSION_COOKIE), None);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn non_ascii_foreign_cookies_do_not_break_session_auth() -> TestResult {
+            let directory = TempDir::new()?;
+            let database = Database::open(DatabaseOptions::new(
+                directory.path().join("controller.sqlite3"),
+            ))
+            .await?;
+            let auth = AuthService::new(ControllerConfig::default().auth, Store::new(database))?;
+            let issued = auth
+                .setup(SecretString::new("test-only-admin-password"), Utc::now())
+                .await?;
+            let session_pair = format!("{SESSION_COOKIE}={}", issued.token);
+
+            let mut utf8_bytes = b"theme=\xe6\x9a\x97\xe8\x89\xb2; ".to_vec();
+            utf8_bytes.extend_from_slice(session_pair.as_bytes());
+            let mut utf8_headers = HeaderMap::new();
+            utf8_headers.insert(header::COOKIE, HeaderValue::from_bytes(&utf8_bytes)?);
+            assert!(matches!(
+                authenticate(&auth, PEER, &utf8_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+
+            let mut raw_bytes = b"foreign=\x80\xff; ".to_vec();
+            raw_bytes.extend_from_slice(session_pair.as_bytes());
+            raw_bytes.extend_from_slice(b"; \xfe=val\x81");
+            let mut raw_headers = HeaderMap::new();
+            raw_headers.insert(header::COOKIE, HeaderValue::from_bytes(&raw_bytes)?);
+            assert!(matches!(
+                authenticate(&auth, PEER, &raw_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+            assert!(matches!(
+                authenticate_passive(&auth, &raw_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+
+            let mut bad_session = HeaderMap::new();
+            bad_session.insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"videnoa_session=\xff\xfe")?,
+            );
+            assert!(matches!(
+                authenticate(&auth, PEER, &bad_session, Utc::now()).await,
+                Err(AuthError::Unauthorized)
+            ));
             Ok(())
         }
     }
