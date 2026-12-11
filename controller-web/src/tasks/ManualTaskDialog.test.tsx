@@ -194,4 +194,95 @@ describe("ManualTaskDialog", () => {
     expect(postRequests).toHaveLength(2)
     expect(postRequests[1]?.headers.get("Idempotency-Key")).not.toBe(postRequests[0]?.headers.get("Idempotency-Key"))
   })
+
+  it.each([
+    [
+      "502 proxy error",
+      () => new Response(JSON.stringify({ error: { code: "unavailable", message: "bad gateway", retryable: true, field_errors: [] } }), {
+        status: 502,
+        headers: { "content-type": "application/json" },
+      }),
+    ],
+    [
+      "500 internal error",
+      () => new Response(JSON.stringify({ error: { code: "internal_error", message: "server error", retryable: false, field_errors: [] } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      }),
+    ],
+    [
+      "201 malformed response",
+      () => Response.json({ id: "not-a-task" }, { status: 201 }),
+    ],
+  ])("preserves the idempotency key on %s and replays it on retry", async (_case, buildErrorResponse) => {
+    const postRequests: Request[] = []
+    const fetcher: typeof fetch = (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "POST") {
+        postRequests.push(request)
+        if (postRequests.length === 1) return Promise.resolve(buildErrorResponse())
+        return Promise.resolve(Response.json(createdTask, { status: 201 }))
+      }
+      return Promise.resolve(Response.json({ items: [] }))
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const onCreated = vi.fn()
+
+    render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={onCreated} />)
+    fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+    fireEvent.change(screen.getByLabelText("Output Path"), { target: { value: "/media/out.mp4" } })
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry Same Task" })).toBeInTheDocument())
+    expect(postRequests).toHaveLength(1)
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry Same Task" }))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(postRequests).toHaveLength(2)
+    expect(postRequests[1]?.headers.get("Idempotency-Key")).toBe(postRequests[0]?.headers.get("Idempotency-Key"))
+  })
+
+  it("clears the idempotency key on a definitive 400 rejection", async () => {
+    const postRequests: Request[] = []
+    const fetcher: typeof fetch = (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "POST") {
+        postRequests.push(request)
+        if (postRequests.length === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "invalid_request",
+                  message: "invalid task",
+                  retryable: false,
+                  field_errors: [{ field: "output_path", code: "invalid_value", message: "output path exists" }],
+                },
+              }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            ),
+          )
+        }
+        return Promise.resolve(Response.json(createdTask, { status: 201 }))
+      }
+      return Promise.resolve(Response.json({ items: [] }))
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const onCreated = vi.fn()
+
+    render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={onCreated} />)
+    fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+    fireEvent.change(screen.getByLabelText("Output Path"), { target: { value: "/media/out.mp4" } })
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument())
+    expect(screen.getByRole("button", { name: "Create Task" })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(postRequests).toHaveLength(2)
+    expect(postRequests[1]?.headers.get("Idempotency-Key")).not.toBe(postRequests[0]?.headers.get("Idempotency-Key"))
+  })
 })

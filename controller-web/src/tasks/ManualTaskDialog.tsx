@@ -98,9 +98,19 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
       onClose()
     } catch (error) {
       if (!(error instanceof ApiClientError)) throw error
-      if (error.code === "network_failure") {
+      const uncertain =
+        error.status === null
+        || error.status >= 500
+        || error.status < 300
+        || error.code === "network_failure"
+        || error.code === "malformed_response"
+      if (uncertain) {
         setIntent(markSubmissionAmbiguous(nextIntent))
-        setServerError("The response was dropped, so creation is uncertain. Retry Same Task to replay the identical request with the same key.")
+        setServerError(
+          error.code === "network_failure"
+            ? "The response was dropped, so creation is uncertain. Retry Same Task to replay the identical request with the same key."
+            : `${error.message} Creation is uncertain. Retry Same Task to replay the identical request with the same key.`,
+        )
       } else {
         setIntent(null)
         setServerError(manualTaskErrorMessage(error))
