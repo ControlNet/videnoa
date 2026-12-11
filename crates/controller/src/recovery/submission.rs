@@ -279,6 +279,20 @@ impl Reconciler {
             .current_attempt(task.id)
             .await?
             .ok_or(RecoveryError::MissingAttempt)?;
+        if task.status.is_terminal() {
+            report.push(task.id, RecoveryCommandKind::Terminal);
+            return Ok(());
+        }
+        if crate::lifecycle::Lifecycle::cancellation(task.status).is_err()
+            || task.cancel_requested_at.is_none()
+            || crate::lifecycle::Lifecycle::destination(
+                task.status,
+                crate::lifecycle::CommandKind::FinishCancellation,
+            )
+            .is_err()
+        {
+            return Err(RecoveryError::Conflict);
+        }
         self.finish_cancellation(task, attempt, worker, now, stage, report)
             .await
     }

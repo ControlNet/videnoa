@@ -130,3 +130,55 @@ async fn reconciling_a_terminal_task_leaves_it_terminal() -> TestResult {
     assert!(durable.failure.is_none());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoning_during_submission_cancellation_stop_completes_terminally() -> TestResult {
+    // Given: a cancelled Submitting task whose accepted run lost its receipt.
+    let (fixture, worker, task, retry_at) =
+        crate::remote_scope::submitting_task_with_lost_receipt("abandon-during-cancel-stop")
+            .await?;
+    crate::remote_scope::request_cancellation(&fixture, &task).await?;
+    let poll = worker.pause(Checkpoint::BeforePollResponse).await;
+    let reconciler = fixture.reconciler()?;
+    let cancelling = tokio::spawn({
+        let reconciler = reconciler.clone();
+        let task_id = task.id;
+        async move { reconciler.reconcile_task_id(task_id, retry_at).await }
+    });
+    worker.await_checkpoint(&poll).await?;
+
+    // When: the operator abandons the task while stop_remote_job is polling the worker.
+    let (durable_task, durable_attempt) = crate::support::coherent_task_attempt(
+        &fixture,
+        &task,
+        TaskStatus::Processing,
+        "abandon while cancel_submission stops the remote job",
+    )
+    .await?;
+    videnoa_controller::lifecycle::LifecycleService::new(fixture.store.clone())
+        .abandon(&durable_task, &durable_attempt, chrono::Utc::now())
+        .await
+        .map_err(|error| {
+            crate::support::lifecycle_operation_error(
+                "abandon while cancel_submission stops the remote job",
+                &durable_task,
+                &durable_attempt,
+                error,
+            )
+        })?;
+    worker.release(poll).await?;
+
+    // Then: reconciliation sees the terminal task instead of returning fatal IllegalCommand.
+    let report = cancelling.await??;
+    assert_eq!(
+        report.command_kind(task.id),
+        Some(videnoa_controller::recovery::RecoveryCommandKind::Terminal)
+    );
+    let durable = fixture.store.task(task.id).await?.expect("task");
+    assert_eq!(durable.status, TaskStatus::Failed);
+    assert_eq!(
+        durable.failure.map(|failure| failure.failure_code),
+        Some(FailureCode::WorkerUnavailable)
+    );
+    Ok(())
+}
