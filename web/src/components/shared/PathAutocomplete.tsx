@@ -113,13 +113,20 @@ export function PathAutocomplete({
 	);
 
 	return (
-		<Popover open={open} onOpenChange={setOpen}>
+		<Popover
+			open={open}
+			onOpenChange={(nextOpen) => {
+				if (nextOpen) setOpen(true);
+				else dismiss();
+			}}
+		>
 			<PopoverAnchor asChild>
 				<Input
 					type="text"
 					value={value}
 					onChange={handleInputChange}
 					onFocus={handleFocus}
+					onBlur={dismiss}
 					onKeyDown={handleKeyDown}
 					className={cn("bg-background/50 border-border/50 px-1.5", className)}
 					placeholder={t("pathAutocomplete.placeholder")}
