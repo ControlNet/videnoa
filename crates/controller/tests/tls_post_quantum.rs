@@ -56,8 +56,10 @@ async fn https_requests_negotiate_x25519mlkem768() -> TestResult {
     });
 
     // When: a reqwest client with this crate's TLS features, trusting only
-    // the test certificate, sends a request.
+    // the test certificate and bypassing any configured proxy, sends a
+    // request.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .tls_certs_only([reqwest::Certificate::from_der(&certificate)?])
         .resolve("localhost", address)
         .build()?;
