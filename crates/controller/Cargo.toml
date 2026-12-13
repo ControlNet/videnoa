@@ -23,12 +23,12 @@ chrono.workspace = true
 clap.workspace = true
 figment.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 glob = "=0.3.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 mime_guess.workspace = true
 percent-encoding.workspace = true
-rand_core.workspace = true
 rust-embed.workspace = true
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rustls.workspace = true
@@ -52,6 +52,7 @@ uuid.workspace = true
 renamore = "=0.3.2"
 
 [dev-dependencies]
+hex.workspace = true
 # Self-signed certificate for the local TLS test server.
 rcgen = "0.14"
 tempfile = "3"

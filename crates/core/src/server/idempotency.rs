@@ -58,7 +58,7 @@ impl RequestFingerprint {
         canonical.push_str(",\"workflow_name\":");
         canonical.push_str(&serde_json::to_string(workflow_name)?);
         canonical.push('}');
-        Ok(Self(format!("{:x}", Sha256::digest(canonical.as_bytes()))))
+        Ok(Self(hex::encode(Sha256::digest(canonical.as_bytes()))))
     }
 
     pub(super) fn as_str(&self) -> &str {

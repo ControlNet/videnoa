@@ -172,10 +172,9 @@ async fn numeric_replay_accepts_fingerprint_persisted_before_normalization() -> 
         ),
     )
     .await?;
-    let legacy = format!(
-        "{:x}",
-        Sha256::digest(br#"{"params":{"value":1.0},"workflow_name":"idempotent-run"}"#)
-    );
+    let legacy = hex::encode(Sha256::digest(
+        br#"{"params":{"value":1.0},"workflow_name":"idempotent-run"}"#,
+    ));
     rusqlite::Connection::open(fixture.data_dir.join("jobs.db"))?.execute(
         "UPDATE jobs SET request_fingerprint = ?1 WHERE id = ?2",
         rusqlite::params![legacy, created["id"].as_str().expect("job id")],

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -339,10 +339,10 @@ fn sha256_file(path: &Path) -> Result<String> {
         if n == 0 {
             break;
         }
-        hasher.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
     }
     let hash = hasher.finalize();
-    Ok(format!("{hash:x}"))
+    Ok(hex::encode(hash))
 }
 
 #[cfg(test)]

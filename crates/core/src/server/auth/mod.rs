@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -14,7 +14,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::Utc;
-use rand_core::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -190,7 +189,7 @@ impl IntoResponse for Reply {
 }
 
 fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 fn random_token() -> String {
     format!(
@@ -690,7 +689,7 @@ impl Database {
                     return Err(AuthError::Invalid);
                 }
                 let hash = Argon2::default()
-                    .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+                    .hash_password(password.as_bytes())
                     .map_err(|_| AuthError::Unavailable)?
                     .to_string();
                 // Issue and credential rotation commit together, including session revocation.

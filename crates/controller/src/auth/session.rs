@@ -3,7 +3,6 @@ use std::net::IpAddr;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
 
 use crate::domain::{AuthMethod, LoginResponse, SecretString, SessionId, SessionResponse};
@@ -229,7 +228,7 @@ fn deadline(
 
 fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

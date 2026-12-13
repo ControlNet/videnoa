@@ -2337,7 +2337,7 @@ fn config_etag(config: &AppConfig) -> String {
     use sha2::{Digest, Sha256};
 
     let bytes = serde_json::to_vec(config).unwrap_or_default();
-    format!("\"{:x}\"", Sha256::digest(bytes))
+    format!("\"{}\"", hex::encode(Sha256::digest(bytes)))
 }
 
 fn with_config_etag(config: AppConfig) -> Response {

@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use argon2::password_hash::PasswordHash;
+use argon2::password_hash::phc::PasswordHash;
 use tempfile::TempDir;
 use videnoa_controller::auth::{hash_password, AuthError, AuthService};
 use videnoa_controller::config::ControllerConfig;

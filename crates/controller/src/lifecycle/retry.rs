@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use rand_core::{OsRng, RngCore};
 
 use crate::config::RetryConfig;
 use crate::domain::RetrySettingsDto;
@@ -20,12 +19,15 @@ impl JitterSample {
     pub const MAX_RAW: u16 = 10_000;
 
     /// Draws an unbiased uniform sample in `0..=10_000` from the OS CSPRNG.
+    ///
+    /// # Panics
+    /// Panics when the OS random number generator fails.
     #[must_use]
     pub fn random() -> Self {
         const SPAN: u32 = JitterSample::MAX_RAW as u32 + 1;
         const LIMIT: u32 = u32::MAX - (u32::MAX % SPAN);
         loop {
-            let candidate = OsRng.next_u32();
+            let candidate = getrandom::u32().expect("the OS random number generator failed");
             if candidate < LIMIT {
                 let value = u16::try_from(candidate % SPAN).unwrap_or(0);
                 return Self(value);

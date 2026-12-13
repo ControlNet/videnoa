@@ -468,7 +468,7 @@ fn onnxruntime_build_identity(build_info: &str) -> String {
         .map(str::trim)
         .filter(|commit| !commit.is_empty() && commit.chars().all(|c| c.is_ascii_alphanumeric()))
         .map_or_else(
-            || format!("{:x}", Sha256::digest(build_info))[..12].to_string(),
+            || hex::encode(Sha256::digest(build_info))[..12].to_string(),
             str::to_string,
         )
 }
@@ -512,7 +512,7 @@ pub fn model_trt_cache_dir(
 ) -> Result<PathBuf> {
     let model = std::fs::read(model_path)
         .with_context(|| format!("failed to read ONNX model: {}", model_path.display()))?;
-    let model_hash = format!("{:x}", Sha256::digest(model));
+    let model_hash = hex::encode(Sha256::digest(model));
     let key = trt_cache_key(identity, &model_hash, runtime);
     Ok(resolve_trt_cache_dir(base_dir, Some(&key)))
 }

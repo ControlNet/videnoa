@@ -312,7 +312,7 @@ fn destination_paths_for_url_and_headers(
     response_headers: Option<&reqwest::header::HeaderMap>,
 ) -> (PathBuf, PathBuf) {
     let digest = Sha256::digest(url.as_str().as_bytes());
-    let digest_hex = format!("{digest:x}");
+    let digest_hex = hex::encode(digest);
     let filename = choose_download_filename(url, &digest_hex, response_headers);
 
     let final_path = download_dir.join(filename);
@@ -857,7 +857,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let digest = format!("{:x}", Sha256::digest(fallback_url.as_str().as_bytes()));
+        let digest = hex::encode(Sha256::digest(fallback_url.as_str().as_bytes()));
 
         assert_eq!(
             fallback_file,

@@ -15,7 +15,7 @@ pub(crate) fn run_fingerprint(
     canonical.push_str(",\"workflow_name\":");
     canonical.push_str(&serde_json::to_string(workflow_name)?);
     canonical.push('}');
-    Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+    Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
 fn write_value(value: &Value, output: &mut String) -> Result<(), serde_json::Error> {
