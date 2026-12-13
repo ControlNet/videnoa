@@ -1166,7 +1166,7 @@ mod authentication_deadline_tests {
 mod key_exchange_tests {
     use super::*;
     use iroh::endpoint::presets;
-    use noq::rustls::crypto::{ring, CryptoProvider};
+    use noq::rustls::crypto::{aws_lc_rs, CryptoProvider};
     use noq::rustls::NamedGroup;
 
     // Synthetic test credential; no production peers.
@@ -1176,8 +1176,8 @@ mod key_exchange_tests {
     /// post-quantum default.
     async fn classical_endpoint() -> Result<Endpoint> {
         let provider = CryptoProvider {
-            kx_groups: vec![ring::kx_group::X25519],
-            ..ring::default_provider()
+            kx_groups: vec![aws_lc_rs::kx_group::X25519],
+            ..aws_lc_rs::default_provider()
         };
         Ok(Endpoint::builder(presets::Minimal)
             .crypto_provider(Arc::new(provider))
