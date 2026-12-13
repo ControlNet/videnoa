@@ -196,6 +196,15 @@ require exposing the service publicly. Never
 record passwords, Authorization values, cookies, CSRF values, or setup bodies in
 logs, configuration, URLs, or source control.
 
+Outbound HTTPS to Workers prefers the hybrid post-quantum key exchange
+`X25519MLKEM768` and verifies certificates against the operating system's
+certificate store, which is the `ca-certificates` package on Linux and is
+included in the container image. The Controller listener is plain HTTP/1.1, so
+the HTTPS reverse proxy chooses the key exchange for browsers: enable
+`X25519MLKEM768` there. Caddy 2.10 or later offers it by default, as does Nginx
+built against OpenSSL 3.5 or later unless `ssl_ecdh_curve` replaces the
+default list.
+
 The listener closes an HTTP/1.1 connection whose request head (request line and
 headers) does not arrive within 30 seconds, including the next request on an
 idle keep-alive connection. Request bodies, uploads, and SSE streams are not

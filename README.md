@@ -164,6 +164,16 @@ idle keep-alive connection. Request bodies, uploads, event streams, and
 WebSockets are not limited by this timeout.
 The server speaks HTTP/1.1 only; cleartext HTTP/2 (h2c) is not accepted.
 
+Outbound HTTPS requests (the HTTP request and download nodes, Jellyfin and model
+downloads) prefer the hybrid post-quantum key exchange `X25519MLKEM768` and
+verify certificates against the operating system's certificate store, which is
+the `ca-certificates` package on Linux and is included in the Docker image. A
+certificate must name its host in subjectAltName; a Common Name alone is not
+accepted. The Worker's own listener is plain HTTP, so when a reverse proxy
+terminates HTTPS in front of it, enable `X25519MLKEM768` on the proxy. Caddy 2.10
+or later offers it by default, as does Nginx built against OpenSSL 3.5 or later
+unless `ssl_ecdh_curve` replaces the default list.
+
 ## Video processing notes
 
 ### Colour handling
