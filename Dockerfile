@@ -42,7 +42,6 @@ FROM rust:1.100.0-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         cmake \
-        libssl-dev \
         libclang-dev \
         protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
