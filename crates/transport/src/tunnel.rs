@@ -126,6 +126,7 @@ impl Server {
                         result = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => result,
                     };
                     let Ok(Ok(conn)) = connected else { return; };
+                    log_key_exchange(&conn, "accepted");
                     // A connection holds its permit on credit until one of its
                     // streams is authorized: it must authorize one before the
                     // deadline, and a rejected stream closes it (see serve_stream).
@@ -188,6 +189,26 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+
+/// The TLS key exchange group the connection's handshake negotiated:
+/// `X25519MLKEM768`, the post-quantum hybrid, between current peers, or a
+/// classical group such as `X25519` with a peer that does not offer it.
+pub(crate) fn key_exchange_group(conn: &Connection) -> Option<noq::rustls::NamedGroup> {
+    conn.handshake_data()?
+        .downcast::<noq::crypto::rustls::HandshakeData>()
+        .ok()?
+        .negotiated_key_exchange_group
+}
+
+/// Logs which key exchange protected a new connection; the handshake carries
+/// no credentials, so nothing secret is logged.
+fn log_key_exchange(conn: &Connection, event: &str) {
+    tracing::debug!(
+        peer = %conn.remote_id().fmt_short(),
+        kx_group = %key_exchange_group(conn).map_or_else(|| "unknown".to_owned(), |group| format!("{group:?}")),
+        "iroh tunnel connection {event}"
+    );
 }
 
 async fn read_headers(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
@@ -430,6 +451,7 @@ impl Client {
                         error
                     }
                 })?;
+        log_key_exchange(&conn, "established");
         *stored = Some(conn.clone());
         Ok((conn, false))
     }
@@ -916,6 +938,9 @@ mod relay_tests {
         relayed_round_trip(&network, &network).await
     }
 
+    // Synthetic test credential; no production peers.
+    const RELAY_TEST_PASSWORD: &str = "relay test credential";
+
     fn test_network(urls: &[&str]) -> Result<Network> {
         Ok(Network::with_relays(urls)?.with_insecure_test_relay_tls())
     }
@@ -933,7 +958,7 @@ mod relay_tests {
         let target = listener.local_addr()?;
         let auth: Authorizer = Arc::new(|_, value| {
             Box::pin(async move {
-                if value == "relay test credential" {
+                if value == RELAY_TEST_PASSWORD {
                     Ok(())
                 } else {
                     Err(TunnelError::Unauthorized)
@@ -955,12 +980,19 @@ mod relay_tests {
         });
         let mut stream = tokio::time::timeout(
             Duration::from_secs(20),
-            client.tunnel(server.id(), "relay test credential"),
+            client.tunnel(server.id(), RELAY_TEST_PASSWORD),
         )
         .await??;
         let mut value = [0; 7];
         stream.read_exact(&mut value).await?;
         assert_eq!(&value, b"relayed");
+        // The production endpoints negotiate the post-quantum hybrid.
+        let slot = client.connections.lock().await[&server.id()].clone();
+        let conn = slot.lock().await.clone().context("no cached connection")?;
+        assert_eq!(
+            key_exchange_group(&conn),
+            Some(noq::rustls::NamedGroup::X25519MLKEM768)
+        );
         origin.await??;
         client.shutdown().await;
         server.shutdown().await;
@@ -1126,6 +1158,100 @@ mod authentication_deadline_tests {
         tokio::time::timeout(Duration::from_secs(5), conn.closed()).await?;
         attacker.close().await;
         server.shutdown().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod key_exchange_tests {
+    use super::*;
+    use iroh::endpoint::presets;
+    use noq::rustls::crypto::{ring, CryptoProvider};
+    use noq::rustls::NamedGroup;
+
+    // Synthetic test credential; no production peers.
+    const PASSWORD: &str = "key exchange test credential";
+
+    /// An endpoint that offers only X25519, like iroh releases before the
+    /// post-quantum default.
+    async fn classical_endpoint() -> Result<Endpoint> {
+        let provider = CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..ring::default_provider()
+        };
+        Ok(Endpoint::builder(presets::Minimal)
+            .crypto_provider(Arc::new(provider))
+            .bind()
+            .await?)
+    }
+
+    /// Opens a tunnel from a Client on `client` to a Server on `server`, and
+    /// returns the key exchange group the Client's connection negotiated.
+    async fn negotiated_group(server: Endpoint, client: Endpoint) -> Result<Option<NamedGroup>> {
+        let root = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let auth: Authorizer = Arc::new(|_, supplied| {
+            Box::pin(async move {
+                if supplied == PASSWORD {
+                    Ok(())
+                } else {
+                    Err(TunnelError::Unauthorized)
+                }
+            })
+        });
+        let server = Server::with_endpoint(
+            server,
+            listener.local_addr()?,
+            auth,
+            PeerMap::default(),
+            AUTH_DEADLINE,
+        )?;
+        let client = Client {
+            endpoint: client,
+            connections: Default::default(),
+            network: Network::default(),
+            _identity: Identity::open(root.path())?,
+        };
+        client.tunnel(server.addr(), PASSWORD).await?;
+        let slot = client.connections.lock().await[&server.id()].clone();
+        let conn = slot.lock().await.clone().context("no cached connection")?;
+        let group = key_exchange_group(&conn);
+        client.shutdown().await;
+        server.shutdown().await;
+        Ok(group)
+    }
+
+    #[tokio::test]
+    async fn current_peers_negotiate_the_post_quantum_hybrid() -> Result<()> {
+        // Given/When: a Client and a Server on iroh's default crypto provider.
+        let group = negotiated_group(
+            Endpoint::bind(presets::Minimal).await?,
+            Endpoint::bind(presets::Minimal).await?,
+        )
+        .await?;
+
+        // Then: the handshake used X25519MLKEM768.
+        assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn classical_peers_still_connect_over_x25519() -> Result<()> {
+        // Given/When: a peer that offers only X25519 on either side.
+        let old_controller = negotiated_group(
+            Endpoint::bind(presets::Minimal).await?,
+            classical_endpoint().await?,
+        )
+        .await?;
+        let old_worker = negotiated_group(
+            classical_endpoint().await?,
+            Endpoint::bind(presets::Minimal).await?,
+        )
+        .await?;
+
+        // Then: both tunnels work, falling back to X25519.
+        assert_eq!(old_controller, Some(NamedGroup::X25519));
+        assert_eq!(old_worker, Some(NamedGroup::X25519));
         Ok(())
     }
 }
