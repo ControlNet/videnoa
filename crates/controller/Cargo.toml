@@ -30,7 +30,8 @@ mime_guess.workspace = true
 percent-encoding.workspace = true
 rand_core.workspace = true
 rust-embed.workspace = true
-reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+rustls.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -51,6 +52,8 @@ uuid.workspace = true
 renamore = "=0.3.2"
 
 [dev-dependencies]
+# Self-signed certificate for the local TLS test server.
+rcgen = "0.14"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

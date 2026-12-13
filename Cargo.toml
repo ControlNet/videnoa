@@ -36,7 +36,13 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 tower = { version = "0.5", features = ["util"] }
 chrono = { version = "0.4", features = ["serde"] }
 tokio-util = "0.7"
-reqwest = { version = "0.12", features = ["json", "blocking"] }
+# Default features use rustls (aws-lc-rs) with the platform certificate
+# verifier; no OpenSSL or native-tls.
+reqwest = { version = "=0.13.5", features = ["json", "blocking", "query"] }
+# Only to turn on prefer-post-quantum, which reqwest leaves off: the
+# aws-lc-rs provider then offers X25519MLKEM768 first. Every crate that
+# builds a reqwest client lists it, so per-package builds keep the feature.
+rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
 rustix = { version = "=0.38.44", features = ["fs"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rayon = "1"

@@ -40,6 +40,7 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 rayon = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -58,6 +59,10 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# Self-signed certificate for the local TLS test server.
+rcgen = "0.14"
 
 [build-dependencies]
 prost-build = "0.14"
