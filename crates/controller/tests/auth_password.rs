@@ -37,3 +37,30 @@ async fn production_password_hash_preserves_argon2id_parameters_and_verification
     ));
     Ok(())
 }
+
+// Written by argon2 0.5.3, the version Videnoa used up to 0.1.11.
+const ARGON2_0_5_3_PASSWORD: &str = "argon2 0.5.3 regression vector";
+const ARGON2_0_5_3_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$6fbPM6gp5TUkk+0cO2Blkw$nV8HWWor9GGGB1MCqu+ivhMgyX2WiBqb8jFF3OmNAxI";
+
+#[tokio::test]
+async fn administrator_hash_from_argon2_0_5_3_still_verifies(
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let directory = TempDir::new()?;
+    let database =
+        Database::open(DatabaseOptions::new(directory.path().join("auth.sqlite3"))).await?;
+    let store = Store::new(database);
+    store
+        .insert_administrator_credential(ARGON2_0_5_3_HASH, chrono::Utc::now())
+        .await?;
+    let auth = AuthService::new(ControllerConfig::default().auth, store)?;
+    let peer = std::net::IpAddr::from([127, 0, 0, 1]);
+    auth.authenticate_bearer(peer, ARGON2_0_5_3_PASSWORD, chrono::Utc::now())
+        .await?;
+    assert!(matches!(
+        auth.authenticate_bearer(peer, "argon2 0.5.3 wrong password", chrono::Utc::now())
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    Ok(())
+}

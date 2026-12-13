@@ -552,7 +552,7 @@ async fn bearer_cache_is_ephemeral_and_tracks_committed_password_rotation() {
     {
         let database = service.0.database.lock().unwrap();
         let hash = stored_hash(&database.connection).unwrap().unwrap();
-        assert!(hash.starts_with("$argon2id$"));
+        assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         assert!(Argon2::default()
             .verify_password(second.as_bytes(), &PasswordHash::new(&hash).unwrap())
             .is_ok());
@@ -1543,4 +1543,37 @@ async fn session_cookie_name_is_scoped_per_instance_and_survives_restart() {
         .unwrap();
     drop(connection);
     assert!(AuthService::open(dir_b.path(), AuthConfig::default()).is_err());
+}
+
+// Written by argon2 0.5.3, the version Videnoa used up to 0.1.11.
+const ARGON2_0_5_3_PASSWORD: &str = "argon2 0.5.3 regression vector";
+const ARGON2_0_5_3_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$6fbPM6gp5TUkk+0cO2Blkw$nV8HWWor9GGGB1MCqu+ivhMgyX2WiBqb8jFF3OmNAxI";
+
+#[tokio::test]
+async fn credential_hashed_by_argon2_0_5_3_still_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(AuthService::open(dir.path(), AuthConfig::default()).unwrap());
+    Connection::open(dir.path().join("auth.sqlite3"))
+        .unwrap()
+        .execute("INSERT INTO credential VALUES (1, ?1)", [ARGON2_0_5_3_HASH])
+        .unwrap();
+
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(
+            bearer_context(ARGON2_0_5_3_PASSWORD),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context("argon2 0.5.3 wrong password"),
+                Action::Check { mutation: false },
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
 }
