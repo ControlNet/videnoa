@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-
 use crate::config::RetryConfig;
 use crate::domain::RetrySettingsDto;
 

@@ -96,15 +96,17 @@ impl Store {
         .bind(&id)
         .execute(&mut *transaction)
         .await?;
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM workers WHERE id = ? AND {deletable}")))
-            .bind(&id)
-            .bind(&id)
-            .bind(version)
-            .bind(&id)
-            .bind(&id)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected();
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM workers WHERE id = ? AND {deletable}"
+        )))
+        .bind(&id)
+        .bind(&id)
+        .bind(version)
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
         if deleted == 1 {
             transaction.commit().await?;
             return Ok(WorkerDeleteOutcome::Deleted);

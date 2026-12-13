@@ -179,11 +179,7 @@ fn push_filters(builder: &mut QueryBuilder<Sqlite>, query: &TaskListQuery) {
     }
 }
 
-fn push_order(
-    builder: &mut QueryBuilder<Sqlite>,
-    sort: TaskSortField,
-    direction: SortDirection,
-) {
+fn push_order(builder: &mut QueryBuilder<Sqlite>, sort: TaskSortField, direction: SortDirection) {
     let direction = match direction {
         SortDirection::Asc => " ASC",
         SortDirection::Desc => " DESC",
@@ -211,11 +207,7 @@ fn order(builder: &mut QueryBuilder<Sqlite>, field: &'static str, direction: &st
         .push(", id ASC");
 }
 
-fn nullable_order(
-    builder: &mut QueryBuilder<Sqlite>,
-    field: &'static str,
-    direction: &str,
-) {
+fn nullable_order(builder: &mut QueryBuilder<Sqlite>, field: &'static str, direction: &str) {
     builder
         .push(" ORDER BY ")
         .push(field)
