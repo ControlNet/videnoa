@@ -51,7 +51,7 @@ impl Store {
     /// Returns an error when `SQLite` access or persisted decoding fails.
     pub async fn worker(&self, id: WorkerId) -> Result<Option<WorkerRecord>, PersistenceError> {
         let sql = format!("{WORKER_COLUMNS} WHERE id = ?");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_optional(self.database.pool())
             .await?
@@ -83,7 +83,7 @@ impl Store {
              RETURNING version",
             COMPUTE = *COMPUTE,
         );
-        let updated_version: Option<i64> = sqlx::query_scalar(&sql)
+        let updated_version: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(update.password.is_some())
             .bind(
                 update
@@ -125,7 +125,7 @@ impl Store {
                  FROM workers worker WHERE worker.id = ?",
                 COMPUTE = *COMPUTE,
             );
-            let state: Option<(i64, i64)> = sqlx::query_as(&sql)
+            let state: Option<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(update.id.to_string())
                 .fetch_optional(&mut *transaction)
                 .await?;
@@ -179,7 +179,7 @@ impl Store {
             "SELECT COUNT(*) FROM tasks WHERE worker_id = ? AND status IN {COMPUTE}",
             COMPUTE = *COMPUTE,
         );
-        let count: i64 = sqlx::query_scalar(&sql)
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_one(self.database.pool())
             .await?;

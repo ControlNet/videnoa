@@ -47,7 +47,9 @@ async fn upgraded(release: &str) -> TestResult<(TempDir, Store)> {
                 .create_if_missing(true),
         )
         .await?;
-    sqlx::raw_sql(&dump).execute(&pool).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(dump))
+        .execute(&pool)
+        .await?;
     pool.close().await;
     let database = Database::open(DatabaseOptions::new(&path)).await?;
     Ok((directory, Store::new(database)))
@@ -280,7 +282,9 @@ async fn retention_older_than_representable_dates_purges_nothing() -> TestResult
 }
 
 async fn count(store: &Store, table: &str) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-        .fetch_one(store.database().pool())
-        .await?)
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(store.database().pool())
+            .await?,
+    )
 }

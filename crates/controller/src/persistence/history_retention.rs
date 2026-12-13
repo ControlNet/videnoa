@@ -36,7 +36,7 @@ impl Store {
              ORDER BY id LIMIT ?",
             terminal = *TERMINAL,
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(timestamp(updated_before))
             .bind(after.map_or_else(String::new, |id| id.to_string()))
             .bind(i64::from(limit))
@@ -60,26 +60,26 @@ impl Store {
         );
         let mut transaction = self.database.pool().begin().await?;
         // Write first: the version check and the deletes see one snapshot.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM task_idempotency WHERE task_id = ? AND {unchanged}"
-        ))
+        )))
         .bind(&id)
         .bind(&id)
         .bind(version)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM task_attempts WHERE task_id = ? AND {unchanged}"
-        ))
+        )))
         .bind(&id)
         .bind(&id)
         .bind(version)
         .execute(&mut *transaction)
         .await?;
-        let deleted = sqlx::query(&format!(
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM tasks WHERE id = ? AND version = ? AND status IN {}",
             *TERMINAL
-        ))
+        )))
         .bind(&id)
         .bind(version)
         .execute(&mut *transaction)

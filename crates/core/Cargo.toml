@@ -44,7 +44,7 @@ rustls = { workspace = true }
 rayon = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = { workspace = true }
 libloading = "0.9"
 prost = "0.14"

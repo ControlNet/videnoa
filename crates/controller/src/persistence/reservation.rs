@@ -43,7 +43,7 @@ impl Store {
             STAGE_IN = *STAGE_IN,
             COMPUTE = *COMPUTE,
         );
-        let attempt_no = sqlx::query(&sql)
+        let attempt_no = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(reservation.worker_id.to_string())
             .bind(timestamp(reservation.reserved_at))
             .bind(timestamp(reservation.reserved_at))

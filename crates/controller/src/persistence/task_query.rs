@@ -111,7 +111,7 @@ where
 }
 
 async fn plan(store: &Store, sql: &str) -> Result<Vec<String>, PersistenceError> {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(store.database.pool())
         .await?
         .iter()
@@ -122,7 +122,7 @@ async fn plan(store: &Store, sql: &str) -> Result<Vec<String>, PersistenceError>
 fn page_builder(
     query: &TaskListQuery,
     explain: bool,
-) -> Result<QueryBuilder<'static, Sqlite>, PersistenceError> {
+) -> Result<QueryBuilder<Sqlite>, PersistenceError> {
     let prefix = if explain {
         format!("EXPLAIN QUERY PLAN SELECT {TASK_COLUMNS} FROM tasks WHERE 1 = 1")
     } else {
@@ -142,7 +142,7 @@ fn page_builder(
     Ok(builder)
 }
 
-fn push_filters(builder: &mut QueryBuilder<'static, Sqlite>, query: &TaskListQuery) {
+fn push_filters(builder: &mut QueryBuilder<Sqlite>, query: &TaskListQuery) {
     if let Some(status) = query.status {
         builder
             .push(" AND status = ")
@@ -180,7 +180,7 @@ fn push_filters(builder: &mut QueryBuilder<'static, Sqlite>, query: &TaskListQue
 }
 
 fn push_order(
-    builder: &mut QueryBuilder<'static, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     sort: TaskSortField,
     direction: SortDirection,
 ) {
@@ -203,7 +203,7 @@ fn push_order(
     }
 }
 
-fn order(builder: &mut QueryBuilder<'static, Sqlite>, field: &'static str, direction: &str) {
+fn order(builder: &mut QueryBuilder<Sqlite>, field: &'static str, direction: &str) {
     builder
         .push(" ORDER BY ")
         .push(field)
@@ -212,7 +212,7 @@ fn order(builder: &mut QueryBuilder<'static, Sqlite>, field: &'static str, direc
 }
 
 fn nullable_order(
-    builder: &mut QueryBuilder<'static, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     field: &'static str,
     direction: &str,
 ) {

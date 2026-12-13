@@ -60,7 +60,7 @@ pub(super) async fn update_task_status(
            AND id = ? AND status = ? AND version = ?",
         COMPUTE = *COMPUTE,
     );
-    let result = sqlx::query(&sql)
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(status)
         .bind(occurred_at)
         .bind(status)

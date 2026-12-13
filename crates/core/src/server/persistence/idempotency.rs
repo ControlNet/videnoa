@@ -199,7 +199,7 @@ impl JobsPersistence {
             transaction.execute("ALTER TABLE jobs ADD COLUMN request_fingerprint TEXT", [])?;
         }
 
-        let incomplete: u64 = transaction.query_row(
+        let incomplete: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM jobs
              WHERE (idempotency_key IS NULL) <> (request_fingerprint IS NULL)",
             [],

@@ -147,7 +147,7 @@ async fn contradictory_remote_output_evidence_fails_before_download_network_acce
     Ok(())
 }
 
-async fn update_attempt(fixture: &Fixture, attempt_id: AttemptId, sql: &str) -> TestResult {
+async fn update_attempt(fixture: &Fixture, attempt_id: AttemptId, sql: &'static str) -> TestResult {
     let options =
         SqliteConnectOptions::new().filename(fixture.directory.path().join("controller.sqlite3"));
     let pool = SqlitePoolOptions::new()

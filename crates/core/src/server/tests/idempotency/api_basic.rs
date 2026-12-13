@@ -39,7 +39,7 @@ async fn first_keyed_submission_persists_mapping_and_returns_created() -> Result
     // Then: the job is created and its durable mapping is populated.
     assert_eq!(status, StatusCode::CREATED);
     let connection = rusqlite::Connection::open(fixture.data_dir.join("jobs.db"))?;
-    let (has_key, fingerprint_length): (bool, u64) = connection.query_row(
+    let (has_key, fingerprint_length): (bool, i64) = connection.query_row(
         "SELECT idempotency_key IS NOT NULL, length(request_fingerprint) FROM jobs WHERE id = ?1",
         rusqlite::params![body["id"].as_str().expect("job id")],
         |row| Ok((row.get(0)?, row.get(1)?)),

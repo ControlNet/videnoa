@@ -71,12 +71,12 @@ impl Store {
         );
         let mut transaction = self.database.pool().begin().await?;
         // Write first, so the guard and the detach serialize with lifecycle writes.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE task_attempts
              SET worker_name = (SELECT name FROM workers WHERE id = ?), worker_id = NULL,
                  version = version + 1
              WHERE worker_id = ? AND {deletable}"
-        ))
+        )))
         .bind(&id)
         .bind(&id)
         .bind(&id)
@@ -85,10 +85,10 @@ impl Store {
         .bind(&id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tasks SET worker_id = NULL, version = version + 1
              WHERE worker_id = ? AND {deletable}"
-        ))
+        )))
         .bind(&id)
         .bind(&id)
         .bind(version)
@@ -96,7 +96,7 @@ impl Store {
         .bind(&id)
         .execute(&mut *transaction)
         .await?;
-        let deleted = sqlx::query(&format!("DELETE FROM workers WHERE id = ? AND {deletable}"))
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM workers WHERE id = ? AND {deletable}")))
             .bind(&id)
             .bind(&id)
             .bind(version)
@@ -110,7 +110,7 @@ impl Store {
             return Ok(WorkerDeleteOutcome::Deleted);
         }
         transaction.rollback().await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT version,
                 EXISTS(SELECT 1 FROM tasks
                     WHERE worker_id = ? AND status NOT IN {TERMINAL}) OR
@@ -118,7 +118,7 @@ impl Store {
                     WHERE worker_id = ? AND status NOT IN {TERMINAL}) AS referenced
              FROM workers WHERE id = ?",
             TERMINAL = *TERMINAL,
-        ))
+        )))
         .bind(&id)
         .bind(&id)
         .bind(&id)
@@ -142,7 +142,7 @@ impl Store {
     /// Returns an error when `SQLite` access or count conversion fails.
     pub async fn worker_capacity(&self, id: WorkerId) -> Result<WorkerCapacity, PersistenceError> {
         let sql = format!("{} WHERE w.id = ? GROUP BY w.id", *CAPACITY_SELECT);
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_one(self.database.pool())
             .await?;
@@ -157,7 +157,7 @@ impl Store {
         &self,
     ) -> Result<HashMap<WorkerId, WorkerCapacity>, PersistenceError> {
         let sql = format!("{} GROUP BY w.id", *CAPACITY_SELECT);
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .fetch_all(self.database.pool())
             .await?
             .iter()
