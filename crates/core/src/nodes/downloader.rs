@@ -9,13 +9,18 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use url::Url;
 
-use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::node::{
+    block_on_http, check_cancelled_rx, select_or_cancel, sleep_or_cancel, ExecutionContext, Node,
+    PortDefinition,
+};
 use crate::types::{PortData, PortType};
 
 pub struct DownloaderNode;
 
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+// A stall limit per read; the async client's `timeout` would cap the whole
+// transfer and cut off large files.
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
 const DOWNLOAD_RETRY_BACKOFF_MS: u64 = 250;
 
@@ -70,7 +75,7 @@ impl Node for DownloaderNode {
         // One directory per download keeps the original file name without
         // colliding with other downloads; it is removed when the job ends.
         let download_dir = ctx.scratch.allocate_dir()?;
-        let final_path = download_to_file(&parsed_url, &redacted, &download_dir)?;
+        let final_path = download_to_file(&parsed_url, &redacted, &download_dir, ctx)?;
 
         let mut outputs = HashMap::new();
         outputs.insert("path".to_string(), PortData::Path(final_path));
@@ -97,68 +102,83 @@ fn parse_http_url(raw: &str) -> Result<Url> {
     }
 }
 
-fn download_to_file(url: &Url, redacted_url: &str, download_dir: &Path) -> Result<PathBuf> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_REQUEST_TIMEOUT)
-        .build()
-        .context("failed to build HTTP client for downloader")?;
-
-    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
-        match download_once(&client, url, redacted_url, download_dir) {
-            Ok(final_path) => return Ok(final_path),
-            Err(attempt_error) => {
-                let DownloadAttemptError { retryable, error } = attempt_error;
-
-                if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
-                    debug!(
-                        url = %redacted_url,
-                        attempt,
-                        max_attempts = DOWNLOAD_MAX_ATTEMPTS,
-                        error = %error,
-                        "download attempt failed; retrying"
-                    );
-
-                    let backoff_ms = DOWNLOAD_RETRY_BACKOFF_MS.saturating_mul(attempt as u64);
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
-                    continue;
-                }
-
-                if retryable {
-                    return Err(anyhow!(
-                        "download failed after {} attempts for {}: {}",
-                        DOWNLOAD_MAX_ATTEMPTS,
-                        redacted_url,
-                        error
-                    ));
-                }
-
-                return Err(error);
-            }
-        }
-    }
-
-    Err(anyhow!(
-        "download failed after {} attempts for {}",
-        DOWNLOAD_MAX_ATTEMPTS,
-        redacted_url
-    ))
-}
-
-fn download_once(
-    client: &reqwest::blocking::Client,
+fn download_to_file(
     url: &Url,
     redacted_url: &str,
     download_dir: &Path,
-) -> std::result::Result<PathBuf, DownloadAttemptError> {
-    let mut response = client.get(url.as_str()).send().map_err(|err| {
-        let wrapped = anyhow!("failed to start download from {redacted_url}");
-        if is_retryable_reqwest_error(&err) {
-            DownloadAttemptError::retryable(wrapped)
-        } else {
-            DownloadAttemptError::fatal(wrapped)
+    ctx: &ExecutionContext,
+) -> Result<PathBuf> {
+    ctx.check_cancelled()?;
+    let mut cancel_rx = ctx.cancellation.clone();
+    block_on_http(async move {
+        let client = reqwest::Client::builder()
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .read_timeout(DOWNLOAD_READ_TIMEOUT)
+            .build()
+            .context("failed to build HTTP client for downloader")?;
+
+        for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+            check_cancelled_rx(&cancel_rx)?;
+            match download_once(&client, url, redacted_url, download_dir, &mut cancel_rx).await {
+                Ok(final_path) => return Ok(final_path),
+                Err(attempt_error) => {
+                    let DownloadAttemptError { retryable, error } = attempt_error;
+
+                    if retryable && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                        debug!(
+                            url = %redacted_url,
+                            attempt,
+                            max_attempts = DOWNLOAD_MAX_ATTEMPTS,
+                            error = %error,
+                            "download attempt failed; retrying"
+                        );
+
+                        let backoff_ms = DOWNLOAD_RETRY_BACKOFF_MS.saturating_mul(attempt as u64);
+                        sleep_or_cancel(&mut cancel_rx, Duration::from_millis(backoff_ms)).await?;
+                        continue;
+                    }
+
+                    if retryable {
+                        return Err(anyhow!(
+                            "download failed after {} attempts for {}: {}",
+                            DOWNLOAD_MAX_ATTEMPTS,
+                            redacted_url,
+                            error
+                        ));
+                    }
+
+                    return Err(error);
+                }
+            }
         }
-    })?;
+
+        Err(anyhow!(
+            "download failed after {} attempts for {}",
+            DOWNLOAD_MAX_ATTEMPTS,
+            redacted_url
+        ))
+    })
+}
+
+async fn download_once(
+    client: &reqwest::Client,
+    url: &Url,
+    redacted_url: &str,
+    download_dir: &Path,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> std::result::Result<PathBuf, DownloadAttemptError> {
+    check_cancelled_rx(cancel_rx).map_err(DownloadAttemptError::fatal)?;
+    let mut response = select_or_cancel(cancel_rx, client.get(url.as_str()).send())
+        .await
+        .map_err(DownloadAttemptError::fatal)?
+        .map_err(|err| {
+            let wrapped = anyhow!("failed to start download from {redacted_url}");
+            if is_retryable_reqwest_error(&err) {
+                DownloadAttemptError::retryable(wrapped)
+            } else {
+                DownloadAttemptError::fatal(wrapped)
+            }
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -179,19 +199,28 @@ fn download_once(
 
     cleanup_file_if_exists(&tmp_path);
 
+    let mut tmp_guard = TempFileCleanupGuard::new(&tmp_path);
     let mut tmp_file = fs::File::create(&tmp_path)
         .with_context(|| format!("failed to create temp file: {}", tmp_path.display()))
         .map_err(DownloadAttemptError::fatal)?;
-    let mut tmp_guard = TempFileCleanupGuard::new(&tmp_path);
 
-    response.copy_to(&mut tmp_file).map_err(|err| {
-        let wrapped = anyhow!("failed while reading HTTP body from {redacted_url}");
-        if is_retryable_reqwest_error(&err) {
-            DownloadAttemptError::retryable(wrapped)
-        } else {
-            DownloadAttemptError::fatal(wrapped)
-        }
-    })?;
+    loop {
+        let chunk = select_or_cancel(cancel_rx, response.chunk())
+            .await
+            .map_err(DownloadAttemptError::fatal)?
+            .map_err(|_| {
+                DownloadAttemptError::retryable(anyhow!(
+                    "failed while reading HTTP body from {redacted_url}"
+                ))
+            })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        tmp_file
+            .write_all(&chunk)
+            .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))
+            .map_err(DownloadAttemptError::fatal)?;
+    }
 
     tmp_file
         .flush()
@@ -204,6 +233,8 @@ fn download_once(
         .map_err(DownloadAttemptError::fatal)?;
 
     drop(tmp_file);
+
+    check_cancelled_rx(cancel_rx).map_err(DownloadAttemptError::fatal)?;
 
     fs::rename(&tmp_path, &final_path)
         .with_context(|| {
@@ -281,7 +312,7 @@ fn destination_paths_for_url_and_headers(
     response_headers: Option<&reqwest::header::HeaderMap>,
 ) -> (PathBuf, PathBuf) {
     let digest = Sha256::digest(url.as_str().as_bytes());
-    let digest_hex = format!("{digest:x}");
+    let digest_hex = hex::encode(digest);
     let filename = choose_download_filename(url, &digest_hex, response_headers);
 
     let final_path = download_dir.join(filename);
@@ -392,7 +423,30 @@ fn sanitize_filename_candidate(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(cleaned)
+    Some(cap_filename_length(cleaned))
+}
+
+/// Most file systems allow 255 bytes per name; this leaves room for the
+/// `.part` suffix of the download in progress.
+const MAX_FILENAME_BYTES: usize = 200;
+
+/// Shortens `name` to [`MAX_FILENAME_BYTES`] on a character boundary, keeping
+/// a short extension.
+fn cap_filename_length(name: String) -> String {
+    if name.len() <= MAX_FILENAME_BYTES {
+        return name;
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && ext.len() <= 16)
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    let mut stem_end = MAX_FILENAME_BYTES - extension.len();
+    while !name.is_char_boundary(stem_end) {
+        stem_end -= 1;
+    }
+    format!("{}{extension}", &name[..stem_end])
 }
 
 fn parse_content_disposition_parameters(raw: &str) -> Vec<(String, String)> {
@@ -544,7 +598,7 @@ fn redacted_url_for_display(url: &Url) -> String {
     if redacted.query().is_some() {
         redacted.set_query(Some("<redacted>"));
     }
-    redacted.to_string()
+    crate::logging::redact_sensitive_text(redacted.as_str())
 }
 
 #[cfg(test)]
@@ -559,7 +613,7 @@ mod tests {
         Arc,
     };
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn unique_id() -> u128 {
         SystemTime::now()
@@ -582,7 +636,7 @@ mod tests {
         }
         let mut files = Vec::new();
         if let Some(root) = ctx.scratch.root() {
-            walk(root, &mut files);
+            walk(&root, &mut files);
         }
         files
     }
@@ -761,6 +815,24 @@ mod tests {
     }
 
     #[test]
+    fn test_filename_derivation_caps_long_names_and_keeps_the_extension() {
+        // 100 CJK characters are 300 bytes of UTF-8, more than most file
+        // systems allow in one name.
+        let stem = "\u{756a}".repeat(100);
+        let url = Url::parse(&format!("https://example.com/{stem}.mkv")).unwrap();
+
+        let (final_path, part_path) =
+            destination_paths_for_url_and_headers(Path::new("/scratch"), &url, None);
+        let file_name = final_path.file_name().unwrap().to_str().unwrap();
+        let part_name = part_path.file_name().unwrap().to_str().unwrap();
+
+        assert!(file_name.len() <= 200, "{} bytes", file_name.len());
+        assert!(file_name.starts_with("\u{756a}"), "{file_name}");
+        assert!(file_name.ends_with(".mkv"), "{file_name}");
+        assert!(part_name.len() <= 255, "{} bytes", part_name.len());
+    }
+
+    #[test]
     fn test_filename_derivation_fallback_chain_without_headers() {
         let basename_url =
             Url::parse("https://example.com/media/My%20Clip.mp4?token=secret").unwrap();
@@ -785,7 +857,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let digest = format!("{:x}", Sha256::digest(fallback_url.as_str().as_bytes()));
+        let digest = hex::encode(Sha256::digest(fallback_url.as_str().as_bytes()));
 
         assert_eq!(
             fallback_file,
@@ -817,7 +889,12 @@ mod tests {
             _ => panic!("expected path Path output"),
         };
 
-        assert!(output_path.starts_with(downloads_root()));
+        let scratch_root = ctx
+            .scratch
+            .root()
+            .expect("download should allocate a private scratch root");
+        assert!(output_path.starts_with(&scratch_root));
+        assert!(!output_path.starts_with(shared_downloads_root()));
         assert_eq!(
             output_path.file_name().and_then(|name| name.to_str()),
             Some(format!("{id}.mp4").as_str())
@@ -1051,8 +1128,8 @@ mod tests {
         }
     }
 
-    fn downloads_root() -> PathBuf {
-        std::env::temp_dir().join("videnoa").join("downloads")
+    fn shared_downloads_root() -> PathBuf {
+        std::env::temp_dir().join("videnoa")
     }
 
     fn single_downloader_graph(url: &str) -> crate::graph::PipelineGraph {
@@ -1114,8 +1191,12 @@ mod tests {
                             spawn_single_response_server(ServerResponse::Success(body.clone()));
                         let ctx = ExecutionContext::default();
                         let path = download(&format!("{base}/{name}"), &ctx);
+                        let scratch_root = ctx
+                            .scratch
+                            .root()
+                            .expect("download should allocate scratch root");
                         server.join().unwrap();
-                        (path.clone(), fs::read(&path).unwrap(), body)
+                        (path.clone(), scratch_root, fs::read(&path).unwrap(), body)
                     })
                 })
                 .collect();
@@ -1127,9 +1208,11 @@ mod tests {
 
         // Then: neither job sees the other's file or temporary file.
         assert_ne!(results[0].0.parent(), results[1].0.parent());
-        for (path, bytes, body) in &results {
+        assert_ne!(results[0].1, results[1].1);
+        for (path, scratch_root, bytes, body) in &results {
             assert_eq!(bytes, body, "{} holds another job's bytes", path.display());
-            assert!(path.starts_with(downloads_root()));
+            assert!(path.starts_with(scratch_root));
+            assert!(!path.starts_with(shared_downloads_root()));
         }
     }
 
@@ -1140,6 +1223,10 @@ mod tests {
             spawn_single_response_server(ServerResponse::Success(b"payload".to_vec()));
         let ctx = ExecutionContext::default();
         let path = download(&format!("{base}/{}.mp4", unique_id()), &ctx);
+        let execution_dir = ctx
+            .scratch
+            .root()
+            .expect("download lives in a per-execution directory");
         server.join().unwrap();
         assert!(
             path.exists(),
@@ -1151,10 +1238,6 @@ mod tests {
 
         // Then: its download directory is gone.
         assert!(!path.exists());
-        let execution_dir = path
-            .ancestors()
-            .find(|dir| dir.parent() == Some(downloads_root().as_path()))
-            .expect("download lives in a per-execution directory");
         assert!(!execution_dir.exists());
     }
 
@@ -1173,8 +1256,13 @@ mod tests {
 
         // Then: the downloaded file was cleaned up with the job.
         let path = output_path(&outputs);
-        assert!(path.starts_with(downloads_root()));
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert!(!path.starts_with(shared_downloads_root()));
         assert!(!path.exists(), "download should be removed at job end");
+        assert!(
+            !path.parent().unwrap().parent().unwrap().exists(),
+            "execution scratch root should be removed at job end"
+        );
     }
 
     #[test]
@@ -1225,5 +1313,312 @@ mod tests {
         drop(outer);
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_execute_redacts_url_credentials_in_errors() {
+        let id = unique_id();
+        let invalid_scheme_url =
+            format!("ftp://alice:super-secret-pass@example.com/video/{id}.mp4?token=qsecret");
+        let ctx = ExecutionContext::default();
+        let mut node = DownloaderNode::new();
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(invalid_scheme_url))]),
+                &ctx,
+            )
+            .err()
+            .expect("invalid scheme should fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("alice"), "error leaked username: {msg}");
+        assert!(
+            !msg.contains("super-secret-pass"),
+            "error leaked password: {msg}"
+        );
+        assert!(!msg.contains("qsecret"), "error leaked query: {msg}");
+        assert!(
+            msg.contains("***REDACTED***"),
+            "error missing redaction: {msg}"
+        );
+
+        let (base_url, server_handle) = spawn_single_response_server(ServerResponse::Status {
+            code: 404,
+            reason: "Not Found",
+            body: b"missing".to_vec(),
+        });
+        let authed_url = base_url.replacen("http://", "http://bob:very-secret-pwd@", 1)
+            + &format!("/clip/{id}.mkv?api_key=key123");
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(authed_url))]),
+                &ctx,
+            )
+            .err()
+            .expect("404 should fail");
+        server_handle.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 404"), "error: {msg}");
+        assert!(!msg.contains("bob"), "error leaked username: {msg}");
+        assert!(
+            !msg.contains("very-secret-pwd"),
+            "error leaked password: {msg}"
+        );
+        assert!(!msg.contains("key123"), "error leaked query: {msg}");
+        assert!(
+            msg.contains("***REDACTED***"),
+            "error missing redaction: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_execute_respects_cancellation_and_cleans_part_file() {
+        // Pre-cancelled context must fail immediately without touching the network.
+        let (_pre_tx, pre_rx) = tokio::sync::watch::channel(true);
+        let pre_cancelled = ExecutionContext {
+            cancellation: Some(pre_rx),
+            ..ExecutionContext::default()
+        };
+        let mut node = DownloaderNode::new();
+        let err = node
+            .execute(
+                &HashMap::from([(
+                    "url".to_string(),
+                    PortData::Str("http://127.0.0.1:9/never-connect.mkv".to_string()),
+                )]),
+                &pre_cancelled,
+            )
+            .err()
+            .expect("pre-cancelled download must fail");
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+
+        // Mid-stream cancellation stops reading chunks and cleans up `.part`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_chunk_sent = Arc::new(std::sync::Barrier::new(2));
+        let server_barrier = Arc::clone(&first_chunk_sent);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let total = 256 * 1024;
+            let headers =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(headers.as_bytes());
+            let chunk = vec![b'a'; 64 * 1024];
+            let _ = stream.write_all(&chunk);
+            let _ = stream.flush();
+            server_barrier.wait();
+            // Send a second chunk after cancel triggers so `read` returns and loop checks cancel.
+            thread::sleep(Duration::from_millis(50));
+            let _ = stream.write_all(&chunk);
+            let _ = stream.flush();
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let cancel_handle = thread::spawn(move || {
+            first_chunk_sent.wait();
+            let _ = cancel_tx.send(true);
+        });
+
+        let url = format!("http://{addr}/stream-{}.mkv", unique_id());
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled streaming download must fail");
+        cancel_handle.join().unwrap();
+        server.join().unwrap();
+
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert_eq!(
+            scratch_files(&ctx),
+            Vec::<PathBuf>::new(),
+            "cancelled download must not leave .part or final files"
+        );
+    }
+
+    #[test]
+    fn test_execute_cancel_interrupts_stalled_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            // Stall indefinitely without sending response headers; exit once the
+            // client closes the socket (or after the safety timeout).
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let mut node = DownloaderNode::new();
+        let url = format!("http://{addr}/stalled-send-{}.mkv", unique_id());
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled stalled download must fail");
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled send: {cancel_latency:?}"
+        );
+        assert_eq!(
+            scratch_files(&ctx),
+            Vec::<PathBuf>::new(),
+            "cancelled stalled download must not leave files"
+        );
+    }
+
+    #[test]
+    fn test_execute_cancel_interrupts_stalled_body_read_and_cleans_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&vec![b'x'; 1024]);
+            let _ = stream.flush();
+            let _ = first_chunk_tx.send(());
+            // Stall mid-body without ever sending another byte; exit once the
+            // client closes the socket (or after the safety timeout).
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_chunk_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let mut node = DownloaderNode::new();
+        let url = format!("http://{addr}/stalled-body-{}.mkv", unique_id());
+        let err = node
+            .execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled stalled body read must fail");
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(
+            crate::node::is_cancellation(&err),
+            "expected cancellation error, got: {err:#}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled read: {cancel_latency:?}"
+        );
+        assert_eq!(
+            scratch_files(&ctx),
+            Vec::<PathBuf>::new(),
+            "cancelled stalled download must clean up .part file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_runs_and_cancels_inside_tokio_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let url = format!("http://{addr}/tokio-stall-{}.mkv", unique_id());
+        let err = tokio::task::spawn_blocking(move || {
+            let mut node = DownloaderNode::new();
+            node.execute(
+                &HashMap::from([("url".to_string(), PortData::Str(url))]),
+                &ctx,
+            )
+            .err()
+            .expect("cancelled download inside spawn_blocking must fail")
+        })
+        .await
+        .unwrap();
+        let finished = Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "{cancel_latency:?}"
+        );
     }
 }

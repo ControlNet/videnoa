@@ -1,7 +1,7 @@
 import { Plus } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
-import type { ApiClient } from "../api/client"
+import type { ApiClient, ApiClientError } from "../api/client"
 import type { Worker, WorkerList } from "../api/workerSchemas"
 import { Button } from "../ui/Button"
 import { type Counter, Counters } from "../ui/Counters"
@@ -24,9 +24,33 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   const [formOpen, setFormOpen] = useState(false)
   const [editingWorker, setEditingWorker] = useState<Worker | null>(null)
   const [deletingWorker, setDeletingWorker] = useState<Worker | null>(null)
-  const currentEditingWorker = editingWorker === null
+  const liveEditingWorker = editingWorker === null
     ? null
     : data.workers?.items.find((worker) => worker.id === editingWorker.id) ?? editingWorker
+  const currentEditingWorker = editingWorker === null || liveEditingWorker === null
+    ? null
+    : hasSameWorkerPolicy(editingWorker, liveEditingWorker)
+      ? liveEditingWorker
+      : { ...liveEditingWorker, version: editingWorker.version }
+  // A changed live policy keeps the opened version, so the Save returns 409.
+  // Once the list has refetched, re-seed the dialog from the live row so the
+  // form shows current values and the next Save sends the current version.
+  const [reseededConflict, setReseededConflict] = useState<ApiClientError | null>(null)
+  if (
+    formOpen
+    && data.actionError?.code === "conflict"
+    && data.actionError !== reseededConflict
+    && editingWorker !== null
+    && liveEditingWorker !== null
+    && !hasSameWorkerPolicy(editingWorker, liveEditingWorker)
+  ) {
+    setReseededConflict(data.actionError)
+    setEditingWorker(liveEditingWorker)
+  }
+  const formReloaded = data.actionError !== null && data.actionError === reseededConflict
+  const currentDeletingWorker = deletingWorker === null
+    ? null
+    : data.workers?.items.find((worker) => worker.id === deletingWorker.id) ?? deletingWorker
 
   useEffect(() => {
     void confirmedDeleteGeneration
@@ -62,8 +86,8 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   }
 
   async function confirmDelete(): Promise<void> {
-    if (deletingWorker === null) return
-    const worker = deletingWorker
+    if (currentDeletingWorker === null) return
+    const worker = currentDeletingWorker
     setDeletingWorker(null)
     const deleted = await data.deleteWorker(worker)
     confirmedDeleteFocusRef.current = deleted ? "add" : "trigger"
@@ -88,8 +112,8 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
       <div className="route-body">
         <WorkerTable workers={data.workers} loading={data.loading} disabled={data.mutating} onEdit={openForm} onEnabledChange={(worker, enabled) => void data.setEnabled(worker, enabled)} onDelete={openDelete} />
       </div>
-      <WorkerDeleteDialog worker={deletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
-      {formOpen ? <WorkerFormDialog worker={currentEditingWorker} open submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
+      <WorkerDeleteDialog worker={currentDeletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
+      {formOpen ? <WorkerFormDialog key={editingWorker === null ? "new" : `${editingWorker.id}:${String(editingWorker.version)}`} worker={currentEditingWorker} open reloaded={formReloaded} submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
     </div>
   )
 }
@@ -115,4 +139,14 @@ function workerCounters(workers: WorkerList | null): readonly Counter[] {
     { label: "Enabled", value: enabled.toLocaleString(), tone: "quiet" },
     { label: "Slots", value: `${used.toLocaleString()} / ${slots.toLocaleString()}`, tone: "active" },
   ]
+}
+
+function hasSameWorkerPolicy(opened: Worker, live: Worker): boolean {
+  return opened.name === live.name
+    && (opened.transport ?? "http") === (live.transport ?? "http")
+    && opened.api_url === live.api_url
+    && opened.endpoint_id === live.endpoint_id
+    && opened.compute_slots === live.compute_slots
+    && opened.enabled === live.enabled
+    && (opened.has_password ?? false) === (live.has_password ?? false)
 }

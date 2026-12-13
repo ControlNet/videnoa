@@ -175,7 +175,7 @@ pub(super) fn select_root(roots: &[Root], path: &Path) -> Result<(Root, PathBuf)
     Ok((Root::open(&anchor)?, relative.to_path_buf()))
 }
 
-pub(super) fn validate_absolute(path: &Path) -> Result<(), PathError> {
+pub(crate) fn validate_absolute(path: &Path) -> Result<(), PathError> {
     #[cfg(not(windows))]
     let malformed = path.to_string_lossy().contains('\\');
     #[cfg(windows)]

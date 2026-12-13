@@ -96,4 +96,32 @@ impl Store {
         self.notify_change(DurableChange::Task(attempt.attempt.task_id));
         Ok(true)
     }
+
+    /// Releases only the finished request's claim after a local CAS conflict,
+    /// leaving retry count and deadline untouched so cancellation can proceed
+    /// without waiting out a submission backoff.
+    pub(crate) async fn release_submission_claim(
+        &self,
+        attempt: &AttemptRecord,
+        owner: SubmissionOwner,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<bool, PersistenceError> {
+        let result = sqlx::query(
+            "UPDATE task_attempts SET submission_owner = NULL, version = version + 1,
+                updated_at_ms = ?
+             WHERE id = ? AND status = 'submitting' AND version = ?
+               AND submission_owner = ? AND remote_job_id IS NULL",
+        )
+        .bind(timestamp(occurred_at))
+        .bind(attempt.attempt.id.to_string())
+        .bind(sqlite_u64("attempt_version", attempt.version)?)
+        .bind(owner.to_string())
+        .execute(self.database.pool())
+        .await?;
+        if result.rows_affected() != 1 {
+            return Ok(false);
+        }
+        self.notify_change(DurableChange::Task(attempt.attempt.task_id));
+        Ok(true)
+    }
 }

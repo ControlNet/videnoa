@@ -5,8 +5,6 @@ use serde_json::Value;
 use crate::domain::RemotePath;
 use crate::persistence::AttemptRecord;
 
-use super::RecoveryError;
-
 pub(super) fn submission_params(
     input: &RemotePath,
     output: &RemotePath,
@@ -20,18 +18,11 @@ pub(super) fn submission_params(
     ])
 }
 
-pub(super) fn remote_paths(
-    attempt: &AttemptRecord,
-) -> Result<(&RemotePath, &RemotePath), RecoveryError> {
-    let input = attempt
-        .attempt
-        .remote_input_path
-        .as_ref()
-        .ok_or(RecoveryError::MissingRemoteEvidence)?;
-    let output = attempt
-        .attempt
-        .remote_output_path
-        .as_ref()
-        .ok_or(RecoveryError::MissingRemoteEvidence)?;
-    Ok((input, output))
+/// The attempt's remote input and output paths, which `FinishUpload`
+/// always records; `None` only for a corrupted row.
+pub(super) fn remote_paths(attempt: &AttemptRecord) -> Option<(&RemotePath, &RemotePath)> {
+    Some((
+        attempt.attempt.remote_input_path.as_ref()?,
+        attempt.attempt.remote_output_path.as_ref()?,
+    ))
 }

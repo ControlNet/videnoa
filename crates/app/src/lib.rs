@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::prelude::*;
 
@@ -23,11 +23,7 @@ use videnoa_core::server::{app_router_with_static, app_state_with_config};
 use videnoa_core::types::PortData;
 
 #[derive(Parser)]
-#[command(
-    name = "videnoa",
-    about = "AI-powered anime video enhancement",
-    args_conflicts_with_subcommands = true
-)]
+#[command(name = "videnoa", about = "AI-powered anime video enhancement")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -55,7 +51,7 @@ struct Cli {
     #[arg(long)]
     host: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 }
 
@@ -74,8 +70,6 @@ struct AuthArgs {
 enum AuthCommand {
     /// Clear the access password and sessions while this instance is stopped.
     Reset {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
         #[arg(long)]
         yes: bool,
     },
@@ -97,13 +91,23 @@ struct RunArgs {
     params: Vec<String>,
 }
 
+fn validate_cli(cli: &Cli) -> std::result::Result<(), clap::Error> {
+    if cli.command.is_some() && (cli.port.is_some() || cli.host.is_some()) {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--host and --port can only be used when starting the server",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_from_env() -> Result<()> {
     let cli = Cli::parse();
+    if let Err(err) = validate_cli(&cli) {
+        err.exit();
+    }
     if let Some(Commands::Auth(AuthArgs {
-        command: AuthCommand::Reset {
-            data_dir: directory,
-            yes,
-        },
+        command: AuthCommand::Reset { yes },
     })) = &cli.command
     {
         eprintln!("This removes the access password and all sessions, restoring open access.");
@@ -111,7 +115,7 @@ pub async fn run_from_env() -> Result<()> {
             *yes,
             "Pass --yes to confirm the reset. Stop the instance first."
         );
-        videnoa_core::server::auth::reset(&data_dir(directory.as_deref()))?;
+        videnoa_core::server::auth::reset(&data_dir(cli.data_dir.as_deref()))?;
         println!("Access password and sessions cleared.");
         return Ok(());
     }
@@ -122,7 +126,6 @@ pub async fn run_from_env() -> Result<()> {
     };
     let resolved_data_dir = data_dir(cli.data_dir.as_deref());
 
-    videnoa_core::runtime::setup_runtime_libs();
     init_logging(
         mode,
         Some(resolved_data_dir.as_path()),
@@ -213,7 +216,7 @@ fn init_logging(
             let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stderr)
+                        .with_writer(logging::redacting_make_writer(std::io::stderr))
                         .with_filter(console_env_filter),
                 )
                 .with(
@@ -240,7 +243,7 @@ fn init_logging(
             let console_env_filter = parse_env_filter_with_fallback(&console_filter, "console");
             let subscriber = tracing_subscriber::registry().with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(std::io::stderr)
+                    .with_writer(logging::redacting_make_writer(std::io::stderr))
                     .with_filter(console_env_filter),
             );
 
@@ -396,10 +399,13 @@ async fn run_server(
         );
     }
     let _ = stop_accepting.send(());
-    // WebSockets and event streams never finish by themselves.
-    if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, server)
-        .await
-        .is_err()
+    // WebSockets and event streams never finish by themselves. Closing iroh
+    // in the same grace tells tunnel peers right away that this worker is gone.
+    if tokio::time::timeout(HTTP_SHUTDOWN_GRACE, async {
+        tokio::join!(server, shutdown_state.shutdown_iroh())
+    })
+    .await
+    .is_err()
     {
         info!("Closing connections that are still open");
     }
@@ -566,12 +572,75 @@ fn unwrap_workflow(value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+fn lookup_workflow_input_port_type<'a>(
+    node_params: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    node_params
+        .get("ports")
+        .and_then(|v| v.as_array())
+        .and_then(|ports| {
+            ports.iter().find_map(|port| {
+                let name = port.get("name")?.as_str()?;
+                if name == key {
+                    port.get("port_type")?.as_str()
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn parse_workflow_param_value(
+    key: &str,
+    value: &str,
+    port_type: Option<&str>,
+) -> Result<serde_json::Value> {
+    match port_type {
+        Some("Int") => {
+            let parsed: i64 = value
+                .parse()
+                .with_context(|| format!("invalid Int value '{value}' for parameter '{key}'"))?;
+            Ok(serde_json::Value::Number(parsed.into()))
+        }
+        Some("Float") => {
+            let parsed: f64 = value
+                .parse()
+                .with_context(|| format!("invalid Float value '{value}' for parameter '{key}'"))?;
+            anyhow::ensure!(
+                parsed.is_finite(),
+                "invalid Float value '{value}' for parameter '{key}': must be finite"
+            );
+            let number = serde_json::Number::from_f64(parsed)
+                .with_context(|| format!("invalid Float value '{value}' for parameter '{key}'"))?;
+            Ok(serde_json::Value::Number(number))
+        }
+        Some("Bool") => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(serde_json::Value::Bool(true)),
+            "false" | "0" => Ok(serde_json::Value::Bool(false)),
+            _ => bail!(
+                "invalid Bool value '{value}' for parameter '{key}': expected 'true', 'false', '1', or '0'"
+            ),
+        },
+        _ => Ok(serde_json::Value::String(value.to_string())),
+    }
+}
+
 fn inject_params_into_workflow_input(
     workflow: &serde_json::Value,
     params: &HashMap<String, String>,
 ) -> Result<serde_json::Value> {
     if params.is_empty() {
         return Ok(workflow.clone());
+    }
+
+    for key in params.keys() {
+        if key.is_empty() {
+            bail!("--param key cannot be empty");
+        }
+        if key == "ports" {
+            bail!("--param cannot override reserved 'ports' key");
+        }
     }
 
     let mut wf = workflow.clone();
@@ -593,8 +662,14 @@ fn inject_params_into_workflow_input(
                 .and_then(|p| p.as_object_mut())
                 .context("WorkflowInput node missing 'params' object")?;
 
+            let mut updates = Vec::with_capacity(params.len());
             for (key, value) in params {
-                node_params.insert(key.clone(), serde_json::Value::String(value.clone()));
+                let port_type = lookup_workflow_input_port_type(node_params, key);
+                let parsed = parse_workflow_param_value(key, value, port_type)?;
+                updates.push((key.clone(), parsed));
+            }
+            for (key, parsed) in updates {
+                node_params.insert(key, parsed);
             }
             found = true;
         }
@@ -610,39 +685,16 @@ fn inject_params_into_workflow_input(
     Ok(wf)
 }
 
-const KNOWN_FLAGS: &[&str] = &[
-    "--input",
-    "-i",
-    "--output",
-    "-o",
-    "--param",
-    "--help",
-    "-h",
-    "--version",
-    "-V",
-    "--verbose",
-    "--log-filter",
-    "--port",
-    "--host",
-    "--data-dir",
-];
-
-fn parse_dynamic_args(args: &[String], workflow_ports: &[String]) -> HashMap<String, String> {
-    let mut dynamic = HashMap::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg.starts_with("--") && !KNOWN_FLAGS.contains(&arg.as_str()) {
-            let name = arg.trim_start_matches('-');
-            if workflow_ports.contains(&name.to_string()) && i + 1 < args.len() {
-                dynamic.insert(name.to_string(), args[i + 1].clone());
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
+fn format_workflow_param_hint(interface_inputs: &[String]) -> Option<String> {
+    if interface_inputs.is_empty() {
+        return None;
     }
-    dynamic
+    let flags = interface_inputs
+        .iter()
+        .map(|name| format!("--param {name}=<VALUE>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("Workflow accepts parameters: {flags}"))
 }
 
 /// Build the compile context for `videnoa run` from the same `config.toml`
@@ -682,19 +734,9 @@ async fn run_workflow(
         .map(|iface| iface.inputs.iter().map(|p| p.name.clone()).collect())
         .unwrap_or_default();
 
-    if !interface_inputs.is_empty() {
-        info!(
-            "Workflow accepts parameters: {} (or use --param key=value)",
-            interface_inputs
-                .iter()
-                .map(|n| format!("--{n} <VALUE>"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+    if let Some(hint) = format_workflow_param_hint(&interface_inputs) {
+        info!("{hint}");
     }
-
-    let raw_cli_args: Vec<String> = std::env::args().collect();
-    let dynamic_args = parse_dynamic_args(&raw_cli_args, &interface_inputs);
 
     let mut all_params: HashMap<String, String> = HashMap::new();
 
@@ -703,10 +745,6 @@ async fn run_workflow(
     }
     if let Some(ref out) = output {
         all_params.insert("output".to_string(), out.display().to_string());
-    }
-
-    for (key, value) in &dynamic_args {
-        all_params.insert(key.clone(), value.clone());
     }
 
     for item in &raw_params {
@@ -879,6 +917,109 @@ mod param_injection_tests {
         assert!(wi_params["ports"].is_array());
         assert_eq!(wi_params["input"], "/new/path.mkv");
     }
+
+    #[test]
+    fn injects_typed_int_float_and_bool_params() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [
+                        {"name": "scale", "port_type": "Int"},
+                        {"name": "alpha", "port_type": "Float"},
+                        {"name": "enabled", "port_type": "Bool"},
+                        {"name": "skip", "port_type": "Bool"},
+                        {"name": "flag_one", "port_type": "Bool"},
+                        {"name": "flag_false", "port_type": "Bool"},
+                        {"name": "label", "port_type": "Str"}
+                    ]
+                }
+            }],
+            "connections": []
+        });
+
+        let params = HashMap::from([
+            ("scale".to_string(), "4".to_string()),
+            ("alpha".to_string(), "0.5".to_string()),
+            ("enabled".to_string(), "true".to_string()),
+            ("skip".to_string(), "0".to_string()),
+            ("flag_one".to_string(), " 1 ".to_string()),
+            ("flag_false".to_string(), "FALSE".to_string()),
+            ("label".to_string(), "42".to_string()),
+        ]);
+
+        let result = inject_params_into_workflow_input(&workflow, &params).unwrap();
+        let wi_params = &result["nodes"][0]["params"];
+        assert_eq!(wi_params["scale"], serde_json::json!(4));
+        assert_eq!(wi_params["alpha"], serde_json::json!(0.5));
+        assert_eq!(wi_params["enabled"], serde_json::json!(true));
+        assert_eq!(wi_params["skip"], serde_json::json!(false));
+        assert_eq!(wi_params["flag_one"], serde_json::json!(true));
+        assert_eq!(wi_params["flag_false"], serde_json::json!(false));
+        assert_eq!(wi_params["label"], serde_json::json!("42"));
+    }
+
+    #[test]
+    fn rejects_invalid_typed_params() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [
+                        {"name": "scale", "port_type": "Int"},
+                        {"name": "alpha", "port_type": "Float"},
+                        {"name": "enabled", "port_type": "Bool"}
+                    ]
+                }
+            }],
+            "connections": []
+        });
+
+        for (key, value) in [
+            ("scale", "abc"),
+            ("scale", "1.5"),
+            ("alpha", "abc"),
+            ("alpha", "NaN"),
+            ("alpha", "inf"),
+            ("enabled", "yes"),
+            ("enabled", "2"),
+            ("enabled", ""),
+        ] {
+            let params = HashMap::from([(key.to_string(), value.to_string())]);
+            let err = inject_params_into_workflow_input(&workflow, &params)
+                .expect_err(&format!("expected error for {key}={value}"));
+            assert!(
+                err.to_string().contains(key),
+                "error should mention parameter '{key}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_ports_key_and_empty_key() {
+        let workflow = serde_json::json!({
+            "nodes": [{
+                "id": "wi",
+                "node_type": "WorkflowInput",
+                "params": {
+                    "ports": [{"name": "input", "port_type": "Path"}]
+                }
+            }],
+            "connections": []
+        });
+
+        let reserved = HashMap::from([("ports".to_string(), "x".to_string())]);
+        let err = inject_params_into_workflow_input(&workflow, &reserved)
+            .expect_err("reserved key 'ports' must be rejected");
+        assert!(err.to_string().contains("ports"));
+
+        let empty = HashMap::from([(String::new(), "x".to_string())]);
+        let err = inject_params_into_workflow_input(&workflow, &empty)
+            .expect_err("empty key must be rejected");
+        assert!(err.to_string().contains("empty"));
+    }
 }
 
 #[cfg(test)]
@@ -1007,87 +1148,126 @@ mod format_port_data_tests {
 }
 
 #[cfg(test)]
-mod dynamic_args_tests {
+mod cli_tests {
     use super::*;
 
+    fn parse_cli<I, T>(args: I) -> std::result::Result<Cli, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = Cli::try_parse_from(args)?;
+        validate_cli(&cli)?;
+        Ok(cli)
+    }
+
     #[test]
-    fn extracts_workflow_ports() {
-        let args: Vec<String> = vec![
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn data_dir_works_before_and_after_run_subcommand() {
+        let before = parse_cli(["videnoa", "--data-dir", "/tmp/data", "run", "wf.json"])
+            .expect("--data-dir before `run` should parse");
+        assert_eq!(before.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(matches!(before.command, Some(Commands::Run(_))));
+
+        let after_cmd = parse_cli(["videnoa", "run", "--data-dir", "/tmp/data", "wf.json"])
+            .expect("--data-dir after `run` should parse");
+        assert_eq!(after_cmd.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(matches!(after_cmd.command, Some(Commands::Run(_))));
+
+        let trailing = parse_cli(["videnoa", "run", "wf.json", "--data-dir", "/tmp/data"])
+            .expect("trailing --data-dir on `run` should parse");
+        assert_eq!(trailing.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(matches!(trailing.command, Some(Commands::Run(_))));
+    }
+
+    #[test]
+    fn data_dir_works_with_auth_reset_and_server_mode() {
+        let server = parse_cli(["videnoa", "--data-dir", "/tmp/data"])
+            .expect("--data-dir in server mode should parse");
+        assert_eq!(server.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(server.command.is_none());
+
+        let reset_after = parse_cli([
             "videnoa",
-            "run",
-            "workflow.json",
-            "--input_path",
-            "/path/to/video",
-            "--scale",
-            "4",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let ports = vec!["input_path".to_string(), "scale".to_string()];
-        let result = parse_dynamic_args(&args, &ports);
-        assert_eq!(result.get("input_path").unwrap(), "/path/to/video");
-        assert_eq!(result.get("scale").unwrap(), "4");
-    }
+            "auth",
+            "reset",
+            "--data-dir",
+            "/tmp/data",
+            "--yes",
+        ])
+        .expect("--data-dir after `auth reset` should parse");
+        assert_eq!(reset_after.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(matches!(
+            reset_after.command,
+            Some(Commands::Auth(AuthArgs {
+                command: AuthCommand::Reset { yes: true }
+            }))
+        ));
 
-    #[test]
-    fn ignores_known_flags() {
-        let args: Vec<String> = vec![
+        let reset_before = parse_cli([
             "videnoa",
-            "run",
-            "workflow.json",
-            "--input",
-            "/path/to/video",
-            "--output",
-            "/path/to/output",
-            "--scale",
-            "4",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let ports = vec![
-            "input".to_string(),
-            "output".to_string(),
-            "scale".to_string(),
-        ];
-        let result = parse_dynamic_args(&args, &ports);
-        assert!(!result.contains_key("input"));
-        assert!(!result.contains_key("output"));
-        assert_eq!(result.get("scale").unwrap(), "4");
+            "--data-dir",
+            "/tmp/data",
+            "auth",
+            "reset",
+            "--yes",
+        ])
+        .expect("--data-dir before `auth reset` should parse");
+        assert_eq!(reset_before.data_dir, Some(PathBuf::from("/tmp/data")));
     }
 
     #[test]
-    fn ignores_unknown_ports() {
-        let args: Vec<String> = vec!["videnoa", "run", "workflow.json", "--unknown_arg", "value"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let ports = vec!["input_path".to_string()];
-        let result = parse_dynamic_args(&args, &ports);
-        assert!(result.is_empty());
+    fn server_only_flags_still_conflict_with_run_subcommand() {
+        assert_eq!(
+            parse_cli(["videnoa", "--port", "3000", "run", "wf.json"])
+                .err()
+                .map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            parse_cli(["videnoa", "--host", "127.0.0.1", "run", "wf.json"])
+                .err()
+                .map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
+        assert!(parse_cli(["videnoa", "run", "--port", "3000", "wf.json"]).is_err());
+        assert!(parse_cli(["videnoa", "run", "--host", "127.0.0.1", "wf.json"]).is_err());
     }
 
     #[test]
-    fn trailing_flag_without_value_is_skipped() {
-        let args: Vec<String> = vec!["videnoa", "run", "workflow.json", "--scale"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let ports = vec!["scale".to_string()];
-        let result = parse_dynamic_args(&args, &ports);
-        assert!(result.is_empty());
+    fn run_accepts_param_flag_and_rejects_dynamic_port_flags() {
+        let parsed = parse_cli([
+            "videnoa", "run", "wf.json", "--param", "scale=4", "--param", "crf=18",
+        ])
+        .expect("--param should be accepted by `run`");
+        match parsed.command {
+            Some(Commands::Run(run)) => {
+                assert_eq!(run.params, vec!["scale=4", "crf=18"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        assert!(
+            parse_cli(["videnoa", "run", "wf.json", "--scale", "4"]).is_err(),
+            "dynamic --<port> flags are rejected by clap"
+        );
     }
 
     #[test]
-    fn empty_ports_returns_empty() {
-        let args: Vec<String> = vec!["videnoa", "run", "workflow.json", "--scale", "4"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let ports: Vec<String> = vec![];
-        let result = parse_dynamic_args(&args, &ports);
-        assert!(result.is_empty());
+    fn workflow_param_hint_suggests_param_flags_only() {
+        let inputs = vec!["input_path".to_string(), "scale".to_string()];
+        let hint = format_workflow_param_hint(&inputs).expect("non-empty inputs produce hint");
+        assert_eq!(
+            hint,
+            "Workflow accepts parameters: --param input_path=<VALUE> --param scale=<VALUE>"
+        );
+        assert!(!hint.contains("--input_path "));
+        assert!(!hint.contains("--scale "));
+        assert!(format_workflow_param_hint(&[]).is_none());
     }
 }
 

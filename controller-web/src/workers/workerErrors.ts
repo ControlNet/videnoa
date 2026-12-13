@@ -2,7 +2,7 @@ import type { ApiClientError } from "../api/client"
 
 export function workerActionMessage(error: ApiClientError): string {
   if (error.message === "worker changed since it was read") return "Worker changed on the Controller. The current row was reloaded; review it before retrying."
-  if (error.message === "worker is referenced by tasks") return "This worker is still referenced by durable tasks and cannot be deleted. Disable it instead."
+  if (error.message === "worker still has unfinished tasks") return "This worker still has unfinished tasks and cannot be deleted. Disable it instead."
   if (error.message === "worker capacity is below durable usage") return "Compute slots cannot be reduced below currently used durable capacity."
   if (error.message === "worker name is already registered") return "That worker name is already registered. Enter a unique name."
   if (error.message === "worker API URL is already registered") return "That worker API URL is already registered. Enter a unique base URL."

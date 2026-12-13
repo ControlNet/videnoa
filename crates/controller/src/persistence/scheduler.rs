@@ -17,7 +17,7 @@ impl Store {
         &self,
     ) -> Result<Option<SchedulerCandidate>, PersistenceError> {
         let policy = self.config_manager().scheduler();
-        let row = sqlx::query(&SCHEDULER_CANDIDATE_SQL)
+        let row = sqlx::query(sqlx::AssertSqlSafe(SCHEDULER_CANDIDATE_SQL.as_str()))
             .bind(policy.paused)
             .bind(i64::from(policy.prefetch_per_worker))
             .fetch_optional(self.database.pool())
@@ -33,7 +33,7 @@ impl Store {
         &self,
         limit: u16,
     ) -> Result<Vec<UploadCandidateRecord>, PersistenceError> {
-        let rows = sqlx::query(&UPLOAD_CANDIDATES_SQL)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(UPLOAD_CANDIDATES_SQL.as_str()))
             .bind(self.config_manager().scheduler().paused)
             .bind(i64::from(limit))
             .fetch_all(self.database.pool())

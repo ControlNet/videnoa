@@ -116,12 +116,15 @@ impl Store {
         };
         let result = sqlx::query(
             "UPDATE tasks SET status = ?, cancel_requested_at_ms = ?, version = version + 1,
-                updated_at_ms = ? WHERE id = ? AND status = ? AND version = ?
+                updated_at_ms = ?,
+                next_retry_at_ms = CASE WHEN ? THEN NULL ELSE next_retry_at_ms END
+                WHERE id = ? AND status = ? AND version = ?
                 AND cancel_requested_at_ms IS NULL",
         )
         .bind(next_status)
         .bind(requested_at)
         .bind(requested_at)
+        .bind(write.immediate)
         .bind(write.task_id.to_string())
         .bind(task_status(write.from))
         .bind(sqlite_u64("task_version", write.task_version)?)
@@ -135,7 +138,7 @@ impl Store {
             if let Some(attempt) = write.attempt {
                 let result = sqlx::query(
                     "UPDATE task_attempts SET status = 'cancelled', completed_at_ms = ?,
-                        version = version + 1, updated_at_ms = ?
+                        next_retry_at_ms = NULL, version = version + 1, updated_at_ms = ?
                      WHERE id = ? AND status = ? AND version = ?",
                 )
                 .bind(requested_at)

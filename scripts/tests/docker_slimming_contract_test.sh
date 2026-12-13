@@ -75,14 +75,19 @@ require_exact_line \
   "$WORKER_DOCKERFILE" \
   'ARG MEDIA_TOOLS_URL=https://github.com/ControlNet/videnoa/releases/download/misc/bin_linux64.zip' \
   'Worker runtime must download the Linux release media tools bundle'
-grep -Eq '^ARG MEDIA_TOOLS_SHA256=[0-9a-f]{64}$' "$WORKER_DOCKERFILE" \
-  || fail 'Worker runtime must pin the media tools bundle SHA256'
+require_exact_line \
+  "$WORKER_DOCKERFILE" \
+  "ARG MEDIA_TOOLS_SHA256=$(awk '$2 == "bin_linux64.zip" { print $1 }' "$REPO_ROOT/scripts/misc_assets.sha256")" \
+  'Worker runtime must pin the media tools bundle SHA256 listed in scripts/misc_assets.sha256'
 grep -Fq 'sha256sum --quiet -c SHA256SUMS' "$WORKER_DOCKERFILE" \
   || fail 'Worker runtime must verify the media tools bundle SHA256SUMS'
 require_exact_line \
   "$WORKER_DOCKERFILE" \
   "COPY --from=media-tools $MEDIA_TOOLS_DIR/ /app/bin/" \
   'Worker runtime must install the media tools bundle into /app/bin'
+# The documented Worker state mount is /app/data.
+grep -Eq '^RUN mkdir -p .*/app/data( |$)' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must create /app/data'
 
 require_exact_line \
   "$WORKER_DOCKERFILE" \
@@ -94,8 +99,20 @@ require_exact_line \
   'Worker runtime must use the release ONNX Runtime version'
 require_exact_line \
   "$WORKER_DOCKERFILE" \
+  'ARG ORT_SHA256=2083e361072a79ce16a90dcd5f5cb3ab92574a82a3ce0ac01e5cfa3158176f53' \
+  'Worker runtime must pin the ONNX Runtime archive SHA256'
+grep -Fq -- 'wget -q --tries=4 --timeout=120 "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz"' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must download ONNX Runtime with retry and timeout flags'
+grep -Fq -- 'echo "${ORT_SHA256}  onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" | sha256sum -c -' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must verify the ONNX Runtime archive SHA256 before extracting'
+require_exact_line \
+  "$WORKER_DOCKERFILE" \
   'ARG TRT_VERSION=10.9.0.34' \
   'Worker runtime must use the RIFE-compatible TensorRT release'
+grep -Fq -- 'pip install --no-cache-dir --no-deps "tensorrt-cu12-libs==${TRT_VERSION}"' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime must install TensorRT runtime libs with --no-deps'
+grep -Fq -- 'CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime HEALTHCHECK must honor ${PORT:-3000}'
 
 for release_version_pin in \
   'ARG CUDA_NVRTC_VERSION=12.8.61-1' \

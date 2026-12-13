@@ -62,7 +62,7 @@ impl Store {
         id: crate::domain::TaskId,
     ) -> Result<Option<TaskRecord>, PersistenceError> {
         let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id.to_string())
             .fetch_optional(self.database.pool())
             .await?
@@ -81,7 +81,7 @@ impl Store {
              ORDER BY updated_at_ms DESC, id DESC LIMIT 1",
             TERMINAL = *TERMINAL,
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .fetch_optional(self.database.pool())
             .await?;
         row.map(|row| {
@@ -119,7 +119,7 @@ impl Store {
                 TERMINAL = *TERMINAL,
             ),
         };
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some((updated_at_ms, id)) = scan.after {
             query = query.bind(updated_at_ms).bind(id.to_string());
         }

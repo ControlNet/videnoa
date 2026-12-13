@@ -1,17 +1,21 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use super::{private, ConfigError};
+use super::private::RootExistence;
+use super::{atomic_file, private, ConfigError};
+use crate::paths::{path_contains, paths_equal};
 
 const LOCATOR_FILE: &str = ".videnoa-data-root.toml";
 const LOCATOR_PENDING: &str = ".videnoa-data-root.toml.pending";
 const MIGRATION_MARKER: &str = ".videnoa-data-root-migration.toml";
 const MIGRATION_MARKER_PENDING: &str = ".videnoa-data-root-migration.toml.pending";
+const CACHE_MARKER: &str = ".videnoa-cache-root.toml";
+const CACHE_MARKER_PENDING: &str = ".videnoa-cache-root.toml.pending";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,11 +30,31 @@ enum MigrationState {
     Active,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PreparedMigration {
+    Active,
+    FreshCopying,
+    ResumedCopying,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MigrationDestination {
+    MissingOrEmpty,
+    Copying,
+    Active,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MigrationMarker {
     source: PathBuf,
     state: MigrationState,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CacheMarker {
+    managed: bool,
 }
 
 pub(super) fn load(bootstrap_root: &Path) -> Result<Option<PathBuf>, ConfigError> {
@@ -63,24 +87,87 @@ pub(super) fn persist(bootstrap_root: &Path, data_root: &Path) -> Result<(), Con
     )
 }
 
-pub(super) fn migrate_data_root(source: &Path, destination: &Path) -> Result<(), ConfigError> {
-    if source == destination {
-        return Ok(());
+pub(super) fn validate_migration_destination(
+    source: &Path,
+    destination: &Path,
+) -> Result<MigrationDestination, ConfigError> {
+    if paths_equal(source, destination) {
+        return Ok(MigrationDestination::Active);
     }
-    if source.starts_with(destination) || destination.starts_with(source) {
+    if path_contains(source, destination) || path_contains(destination, source) {
         return Err(ConfigError::InvalidRoot {
             field: "paths.data_root",
             path: destination.to_path_buf(),
             reason: "current and new data roots must not contain each other",
         });
     }
+    match private::validate_root_location(destination, "paths.data_root")? {
+        RootExistence::Missing => Ok(MigrationDestination::MissingOrEmpty),
+        RootExistence::Existing => inspect_migration_directory(destination, source),
+    }
+}
+
+pub(super) fn migrate_data_root(source: &Path, destination: &Path) -> Result<(), ConfigError> {
+    if paths_equal(source, destination) {
+        return Ok(());
+    }
+    // Check location, containment, and emptiness/marker before preparing or chmodding.
+    validate_migration_destination(source, destination)?;
     let destination = private::prepare_root(destination, "paths.data_root")?;
     let marker = destination.join(MIGRATION_MARKER);
-    if prepare_destination(&destination, &marker, source)? == MigrationState::Active {
-        return Ok(());
+    match prepare_destination(&destination, &marker, source)? {
+        PreparedMigration::Active => return Ok(()),
+        PreparedMigration::FreshCopying => {}
+        PreparedMigration::ResumedCopying => {
+            remove_stale_sqlite_sidecars(source, &destination)?;
+        }
     }
     copy_directory(source, &destination)?;
     persist_migration_marker(&destination, source, MigrationState::Active)
+}
+
+pub(super) fn validate_cache_root_destination(
+    cache_root: &Path,
+    data_root: &Path,
+    owned_roots: &[PathBuf],
+) -> Result<(), ConfigError> {
+    if paths_equal(cache_root, data_root) {
+        private::validate_root_location(cache_root, "paths.cache_root")?;
+        return Ok(());
+    }
+    if path_contains(cache_root, data_root) {
+        return Err(ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            path: cache_root.to_path_buf(),
+            reason: "cache root must not contain data root",
+        });
+    }
+    match private::validate_root_location(cache_root, "paths.cache_root")? {
+        RootExistence::Missing => Ok(()),
+        RootExistence::Existing => {
+            if owned_roots.iter().any(|root| paths_equal(cache_root, root)) {
+                return Ok(());
+            }
+            inspect_cache_directory(cache_root)
+        }
+    }
+}
+
+/// Prepares the active cache root at startup. Destination checks belong to
+/// the settings change that picks a new root: here an existing cache root may
+/// predate markers and still hold task workspaces.
+pub(super) fn prepare_cache_root(
+    cache_root: &Path,
+    data_root: &Path,
+    owned_roots: &[PathBuf],
+) -> Result<(), ConfigError> {
+    let prepared = private::prepare_root(cache_root, "paths.cache_root")?;
+    let shared = paths_equal(cache_root, data_root)
+        || owned_roots.iter().any(|root| paths_equal(cache_root, root));
+    if !shared {
+        persist_cache_marker(&prepared)?;
+    }
+    Ok(())
 }
 
 pub(super) fn retained_sources(active_root: &Path) -> Result<Vec<PathBuf>, ConfigError> {
@@ -118,22 +205,95 @@ pub(super) fn retained_sources(active_root: &Path) -> Result<Vec<PathBuf>, Confi
     Ok(roots)
 }
 
+fn inspect_migration_directory(
+    destination: &Path,
+    source: &Path,
+) -> Result<MigrationDestination, ConfigError> {
+    if directory_is_empty(destination)? {
+        return Ok(MigrationDestination::MissingOrEmpty);
+    }
+    match read_migration_marker(destination, &destination.join(MIGRATION_MARKER), source)? {
+        MigrationState::Copying => Ok(MigrationDestination::Copying),
+        MigrationState::Active => Ok(MigrationDestination::Active),
+    }
+}
+
+fn inspect_cache_directory(cache_root: &Path) -> Result<(), ConfigError> {
+    if directory_is_empty(cache_root)? {
+        return Ok(());
+    }
+    let marker = cache_root.join(CACHE_MARKER);
+    reject_symlink(&marker, "paths.cache_root")?;
+    let recorded = fs::read_to_string(&marker).map_err(|error| ConfigError::InvalidRoot {
+        field: "paths.cache_root",
+        path: cache_root.to_path_buf(),
+        reason: if error.kind() == std::io::ErrorKind::NotFound {
+            "destination must be empty"
+        } else {
+            "cache root marker is unreadable"
+        },
+    })?;
+    let parsed: CacheMarker = toml::from_str(&recorded).map_err(|_| ConfigError::InvalidRoot {
+        field: "paths.cache_root",
+        path: cache_root.to_path_buf(),
+        reason: "cache root marker is invalid",
+    })?;
+    if !parsed.managed {
+        return Err(ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            path: cache_root.to_path_buf(),
+            reason: "cache root marker is invalid",
+        });
+    }
+    Ok(())
+}
+
+fn directory_is_empty(directory: &Path) -> Result<bool, ConfigError> {
+    let mut entries =
+        fs::read_dir(directory).map_err(|error| io_error(directory.to_path_buf(), error))?;
+    Ok(entries
+        .next()
+        .transpose()
+        .map_err(|error| io_error(directory.to_path_buf(), error))?
+        .is_none())
+}
+
 fn prepare_destination(
     destination: &Path,
     marker: &Path,
     source: &Path,
-) -> Result<MigrationState, ConfigError> {
-    let mut entries =
-        fs::read_dir(destination).map_err(|error| io_error(destination.to_path_buf(), error))?;
-    if entries
-        .next()
-        .transpose()
-        .map_err(|error| io_error(destination.to_path_buf(), error))?
-        .is_none()
-    {
+) -> Result<PreparedMigration, ConfigError> {
+    if directory_is_empty(destination)? {
         persist_migration_marker(destination, source, MigrationState::Copying)?;
-        return Ok(MigrationState::Copying);
+        return Ok(PreparedMigration::FreshCopying);
     }
+    match read_migration_marker(destination, marker, source)? {
+        MigrationState::Copying => Ok(PreparedMigration::ResumedCopying),
+        MigrationState::Active => Ok(PreparedMigration::Active),
+    }
+}
+
+fn remove_stale_sqlite_sidecars(source: &Path, destination: &Path) -> Result<(), ConfigError> {
+    for sidecar in ["controller.sqlite3-wal", "controller.sqlite3-shm"] {
+        let source_path = source.join(sidecar);
+        match fs::symlink_metadata(&source_path) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(source_path, error)),
+        }
+        let destination_path = destination.join(sidecar);
+        reject_symlink(&destination_path, "paths.data_root")?;
+        remove_existing_regular_file(&destination_path)?;
+    }
+    Ok(())
+}
+
+fn read_migration_marker(
+    destination: &Path,
+    marker: &Path,
+    source: &Path,
+) -> Result<MigrationState, ConfigError> {
+    reject_symlink(marker, "paths.data_root")?;
     let recorded = fs::read_to_string(marker).map_err(|error| ConfigError::InvalidRoot {
         field: "paths.data_root",
         path: destination.to_path_buf(),
@@ -149,7 +309,7 @@ fn prepare_destination(
             path: destination.to_path_buf(),
             reason: "destination migration marker is invalid",
         })?;
-    if recorded.source != source {
+    if !paths_equal(&recorded.source, source) {
         return Err(ConfigError::InvalidRoot {
             field: "paths.data_root",
             path: destination.to_path_buf(),
@@ -157,6 +317,19 @@ fn prepare_destination(
         });
     }
     Ok(recorded.state)
+}
+
+fn persist_cache_marker(cache_root: &Path) -> Result<(), ConfigError> {
+    let contents =
+        toml::to_string(&CacheMarker { managed: true }).map_err(|error| ConfigError::Schema {
+            detail: error.to_string(),
+        })?;
+    replace_private_file(
+        &cache_root.join(CACHE_MARKER),
+        &cache_root.join(CACHE_MARKER_PENDING),
+        &contents,
+        "paths.cache_root",
+    )
 }
 
 fn persist_migration_marker(
@@ -209,9 +382,7 @@ fn replace_private_file(
             std::io::Error::other("private file has no parent"),
         )
     })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_error(parent.to_path_buf(), error))
+    atomic_file::sync_directory(parent).map_err(|error| io_error(parent.to_path_buf(), error))
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> {
@@ -221,6 +392,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             || entry.file_name() == MIGRATION_MARKER_PENDING
             || entry.file_name() == LOCATOR_FILE
             || entry.file_name() == LOCATOR_PENDING
+            || entry.file_name() == CACHE_MARKER_PENDING
         {
             continue;
         }
@@ -236,28 +408,60 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             });
         }
         if metadata.is_dir() {
-            match fs::create_dir(&destination_path) {
+            let builder = {
+                #[cfg(unix)]
+                {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::DirBuilder::new()
+                }
+            };
+            match builder.create(&destination_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if !destination_path.is_dir() {
+                    let dest_meta = fs::symlink_metadata(&destination_path)
+                        .map_err(|meta_error| io_error(destination_path.clone(), meta_error))?;
+                    if dest_meta.file_type().is_symlink() {
+                        return Err(ConfigError::InvalidRoot {
+                            field: "paths.data_root",
+                            path: destination_path,
+                            reason: "symbolic links are not allowed in Controller data",
+                        });
+                    }
+                    if !dest_meta.is_dir() {
                         return Err(io_error(destination_path, error));
                     }
+                    #[cfg(unix)]
+                    fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o700))
+                        .map_err(|perm_error| io_error(destination_path.clone(), perm_error))?;
                 }
                 Err(error) => return Err(io_error(destination_path, error)),
             }
-            #[cfg(unix)]
-            fs::set_permissions(
-                &destination_path,
-                fs::Permissions::from_mode(metadata.permissions().mode()),
-            )
-            .map_err(|error| io_error(destination_path.clone(), error))?;
             copy_directory(&source_path, &destination_path)?;
+            apply_copied_permissions(&destination_path, &metadata)?;
         } else if metadata.is_file() {
-            fs::copy(&source_path, &destination_path)
+            remove_existing_regular_file(&destination_path)?;
+            let mut source_file = fs::File::open(&source_path)
+                .map_err(|error| io_error(source_path.clone(), error))?;
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut destination_file = options
+                .open(&destination_path)
                 .map_err(|error| io_error(destination_path.clone(), error))?;
-            File::open(&destination_path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| io_error(destination_path, error))?;
+            std::io::copy(&mut source_file, &mut destination_file)
+                .map_err(|error| io_error(destination_path.clone(), error))?;
+            // Windows `FlushFileBuffers` needs a handle opened for writing.
+            destination_file
+                .sync_all()
+                .map_err(|error| io_error(destination_path.clone(), error))?;
+            drop(destination_file);
+            apply_copied_permissions(&destination_path, &metadata)?;
         } else {
             return Err(ConfigError::InvalidRoot {
                 field: "paths.data_root",
@@ -266,9 +470,47 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             });
         }
     }
-    File::open(destination)
-        .and_then(|directory| directory.sync_all())
+    atomic_file::sync_directory(destination)
         .map_err(|error| io_error(destination.to_path_buf(), error))
+}
+
+fn remove_existing_regular_file(path: &Path) -> Result<(), ConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(ConfigError::InvalidRoot {
+            field: "paths.data_root",
+            path: path.to_path_buf(),
+            reason: "symbolic links are not allowed in Controller data",
+        }),
+        Ok(metadata) if metadata.is_file() => {
+            #[cfg(windows)]
+            if metadata.permissions().readonly() {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                fs::set_permissions(path, permissions)
+                    .map_err(|error| io_error(path.to_path_buf(), error))?;
+            }
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(path.to_path_buf(), error)),
+            }
+        }
+        Ok(_) => Err(ConfigError::InvalidRoot {
+            field: "paths.data_root",
+            path: path.to_path_buf(),
+            reason: "path is not a regular file",
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(path.to_path_buf(), error)),
+    }
+}
+
+fn apply_copied_permissions(path: &Path, metadata: &fs::Metadata) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    let permissions = fs::Permissions::from_mode(metadata.permissions().mode());
+    #[cfg(not(unix))]
+    let permissions = metadata.permissions();
+    fs::set_permissions(path, permissions).map_err(|error| io_error(path.to_path_buf(), error))
 }
 
 fn validate_absolute_root(field: &'static str, path: &Path) -> Result<(), ConfigError> {
@@ -306,4 +548,126 @@ fn reject_symlink(path: &Path, field: &'static str) -> Result<(), ConfigError> {
 
 fn io_error(path: PathBuf, source: std::io::Error) -> ConfigError {
     ConfigError::Io { path, source }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{migrate_data_root, persist_migration_marker, MigrationState};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn resumed_copying_migration_removes_stale_sqlite_sidecars_absent_from_source() -> TestResult {
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let source = base.join("source");
+        let destination = base.join("destination");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+
+        fs::write(source.join("controller.sqlite3"), b"fresh-db")?;
+        persist_migration_marker(&destination, &source, MigrationState::Copying)?;
+        fs::write(destination.join("controller.sqlite3"), b"old-db")?;
+        fs::write(destination.join("controller.sqlite3-wal"), b"stale-wal")?;
+        fs::write(destination.join("controller.sqlite3-shm"), b"stale-shm")?;
+        fs::write(destination.join("keep-extra"), b"not-wiped")?;
+
+        migrate_data_root(&source, &destination)?;
+
+        assert_eq!(
+            fs::read(destination.join("controller.sqlite3"))?,
+            b"fresh-db"
+        );
+        assert!(!destination.join("controller.sqlite3-wal").exists());
+        assert!(!destination.join("controller.sqlite3-shm").exists());
+        assert_eq!(fs::read(destination.join("keep-extra"))?, b"not-wiped");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_data_root_preserves_readonly_files_and_directories_on_fresh_and_resumed_copy(
+    ) -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreModes(Vec<(std::path::PathBuf, u32)>);
+        impl Drop for RestoreModes {
+            fn drop(&mut self) {
+                for (path, mode) in self.0.iter().rev() {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+                }
+            }
+        }
+
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let source = base.join("source");
+        let destination = base.join("destination");
+        let source_sub = source.join("locked_dir");
+        fs::create_dir_all(&source_sub)?;
+
+        let source_file = source.join("readonly.txt");
+        let source_child = source_sub.join("nested.txt");
+        fs::write(&source_file, b"readonly-top")?;
+        fs::write(&source_child, b"readonly-child")?;
+        fs::set_permissions(&source_file, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&source_child, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o500))?;
+
+        let dest_sub = destination.join("locked_dir");
+        let _restore = RestoreModes(vec![
+            (source_sub.clone(), 0o700),
+            (source_child, 0o600),
+            (source_file, 0o600),
+            (dest_sub.clone(), 0o700),
+            (dest_sub.join("nested.txt"), 0o600),
+            (destination.join("readonly.txt"), 0o600),
+        ]);
+
+        // Fresh migration with 0o400 file and 0o500 subdirectory containing 0o400 child.
+        migrate_data_root(&source, &destination)?;
+
+        assert_eq!(fs::read(destination.join("readonly.txt"))?, b"readonly-top");
+        assert_eq!(fs::read(dest_sub.join("nested.txt"))?, b"readonly-child");
+        assert_eq!(
+            fs::metadata(destination.join("readonly.txt"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(fs::metadata(&dest_sub)?.permissions().mode() & 0o777, 0o500);
+        assert_eq!(
+            fs::metadata(dest_sub.join("nested.txt"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+
+        // Resumed `Copying` migration onto the already-chmodded 0o400/0o500 destination.
+        persist_migration_marker(&destination, &source, MigrationState::Copying)?;
+        migrate_data_root(&source, &destination)?;
+
+        assert_eq!(fs::read(destination.join("readonly.txt"))?, b"readonly-top");
+        assert_eq!(fs::read(dest_sub.join("nested.txt"))?, b"readonly-child");
+        assert_eq!(
+            fs::metadata(destination.join("readonly.txt"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(fs::metadata(&dest_sub)?.permissions().mode() & 0o777, 0o500);
+        assert_eq!(
+            fs::metadata(dest_sub.join("nested.txt"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        Ok(())
+    }
 }

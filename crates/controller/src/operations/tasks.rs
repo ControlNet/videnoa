@@ -143,6 +143,30 @@ async fn delete_worker_folder(
         {
             return false;
         }
+    } else if task.lifecycle.submission_started_at.is_some() {
+        let Ok(health) = client.health().await else {
+            return false;
+        };
+        if !(health.is_healthy() && health.protocol_supported() && health.protocol() >= 2) {
+            return false;
+        }
+        match client
+            .job_by_submission_key(attempt.attempt.submission_key)
+            .await
+        {
+            Err(VidenoaClientError::NotFound) => {}
+            Ok(receipt) => {
+                let mut matched_attempt = attempt.clone();
+                matched_attempt.attempt.remote_job_id = Some(receipt.id);
+                if terminal_job(&client, task, &matched_attempt, receipt.id)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
     }
     let Ok(workspace) = FileApiPath::parse(&task.id.to_string()) else {
         return false;

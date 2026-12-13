@@ -159,7 +159,9 @@ async fn prepare_listener(
     }
     // The new listener is bound before the old one is released so a failed bind
     // leaves the Controller reachable. Moving to an overlapping host on the same
-    // port (for example 127.0.0.1 to 0.0.0.0) therefore cannot be hot-applied.
+    // port (for example 127.0.0.1 to 0.0.0.0) therefore cannot be hot-applied on
+    // Unix. Windows lets that wildcard bind coexist with the held address, so it
+    // hot-applies there; the reverse direction is rejected on both.
     let same_port = current.server.port == request.server.port;
     PreparedListener::bind(SocketAddr::new(request.server.host, request.server.port))
         .await
@@ -224,8 +226,10 @@ async fn validate_path_transition(
     state: &OperationsState,
     request: &SettingsUpdateRequest,
 ) -> Result<(), OperationsError> {
-    let changing = request.paths.data_root != state.config.paths.data_root
-        || request.paths.cache_root != state.config.paths.temp_root;
+    let next_data_root: std::path::PathBuf = request.paths.data_root.components().collect();
+    let next_cache_root: std::path::PathBuf = request.paths.cache_root.components().collect();
+    let changing = next_data_root != state.config.paths.data_root
+        || next_cache_root != state.config.paths.temp_root;
     if !changing {
         return Ok(());
     }
@@ -255,5 +259,20 @@ async fn validate_path_transition(
             "wait for active tasks to finish or cancel them before changing paths",
         ));
     }
+    crate::config::validate_root_transition(
+        &state.config.paths.data_root,
+        &state.config.paths.temp_root,
+        &next_data_root,
+        &next_cache_root,
+    )
+    .map_err(|error| match error {
+        crate::config::ConfigError::InvalidRoot { field, reason, .. } => {
+            OperationsError::InvalidField(field, reason)
+        }
+        crate::config::ConfigError::Io { .. } => {
+            OperationsError::InvalidField("paths", "configured path is not accessible")
+        }
+        _ => OperationsError::Internal,
+    })?;
     Ok(())
 }

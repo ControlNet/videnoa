@@ -1,9 +1,26 @@
-import ky from "ky"
+import ky, { TimeoutError } from "ky"
 import type { ZodType } from "zod"
 
 import { apiErrorSchema, type FieldErrorCode, type ServerApiErrorCode } from "./schemas"
 
 export type ApiErrorCode = ServerApiErrorCode | "http_error" | "malformed_response" | "network_failure"
+
+const defaultErrorMessages: Readonly<Record<ApiErrorCode, string>> = {
+  network_failure: "Controller could not be reached.",
+  malformed_response: "Controller returned an invalid response.",
+  http_error: "Controller returned an unexpected error.",
+  unauthorized: "The Controller session expired. Sign in again.",
+  forbidden: "Controller rejected the request.",
+  invalid_request: "Controller rejected the request values.",
+  not_found: "The requested item could not be found.",
+  conflict: "The state changed on the Controller. Refresh and try again.",
+  rate_limited: "Too many requests. Try again shortly.",
+  remote_state_ambiguous: "Remote state is ambiguous. Verify the worker manually before retrying.",
+  publication_ambiguous: "Publication state is ambiguous. Inspect the output paths before retrying.",
+  unavailable: "Controller is temporarily unavailable. Try again shortly.",
+  internal: "Controller encountered an internal error.",
+  internal_error: "Controller encountered an internal error.",
+}
 
 export class ApiClientError extends Error {
   readonly name = "ApiClientError"
@@ -12,7 +29,13 @@ export class ApiClientError extends Error {
   readonly retryable: boolean
   readonly fieldErrors: readonly ApiFieldError[]
 
-  constructor(code: ApiErrorCode, status: number | null = null, message: string = code, retryable = false, fieldErrors: readonly ApiFieldError[] = []) {
+  constructor(
+    code: ApiErrorCode,
+    status: number | null = null,
+    message: string = defaultErrorMessages[code],
+    retryable = false,
+    fieldErrors: readonly ApiFieldError[] = [],
+  ) {
     super(message)
     this.code = code
     this.status = status
@@ -79,7 +102,7 @@ export function createApiClient(options: ClientOptions): ApiClient {
         ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
       })
     } catch (error) {
-      if (error instanceof TypeError || error instanceof DOMException) {
+      if (error instanceof TypeError || error instanceof DOMException || error instanceof TimeoutError) {
         throw new ApiClientError("network_failure", null)
       }
       throw error
@@ -122,8 +145,10 @@ export function createApiClient(options: ClientOptions): ApiClient {
     return proofRefresh
   }
 
-  function isStaleProofRejection(method: string, response: Response, error: ApiClientError) {
-    return method !== "GET" && response.status === 403 && error.code === "forbidden"
+  // Only a mutation that carried a proof can have been rejected for a stale one;
+  // setup and login never carry one, so their 403 must reach the caller as is.
+  function isStaleProofRejection(sentProof: string | null, response: Response, error: ApiClientError) {
+    return sentProof !== null && response.status === 403 && error.code === "forbidden"
   }
 
   return {
@@ -133,11 +158,13 @@ export function createApiClient(options: ClientOptions): ApiClient {
     csrfProof: () => csrfProof,
     request: async <T>(path: string, requestOptions: RequestOptions<T>): Promise<T> => {
       const method = requestOptions.method ?? "GET"
+      const sentProof = method === "GET" ? null : csrfProof
       let response = await send(path, method, requestOptions)
 
       if (!response.ok) {
         const error = await failure(response)
-        if (!isStaleProofRejection(method, response, error) || (await refreshProof()) === null) throw error
+        if (!isStaleProofRejection(sentProof, response, error)) throw error
+        if ((csrfProof === null || csrfProof === sentProof) && (await refreshProof()) === null) throw error
         response = await send(path, method, requestOptions)
         if (!response.ok) throw await failure(response)
       }
@@ -155,6 +182,7 @@ async function readJson(response: Response): Promise<unknown> {
     return await response.json()
   } catch (error) {
     if (error instanceof SyntaxError) throw new ApiClientError("malformed_response", response.status)
+    if (error instanceof TypeError || error instanceof DOMException) throw new ApiClientError("network_failure", null)
     throw error
   }
 }

@@ -274,6 +274,7 @@
   color: var(--color-text-quiet);
 }
 
+.field-check-wrap,
 .field-check-group {
   display: flex;
   flex-direction: column;
@@ -290,6 +291,14 @@
   color: var(--color-text-quiet);
   font-size: var(--type-chip);
   font-weight: 500;
+  line-height: 1.5;
+}
+
+.field-check-error {
+  padding-inline-start: calc(1rem + var(--space-2));
+  color: var(--color-danger);
+  font-size: var(--type-chip);
+  font-weight: 600;
   line-height: 1.5;
 }
 

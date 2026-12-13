@@ -410,6 +410,236 @@ describe('updateNodeParams dynamic WorkflowIO ports', () => {
   });
 });
 
+describe('refreshDerivedParams', () => {
+  it('updates a node without touching undo or redo', () => {
+    useWorkflowStore.setState({ nodes: [makeNode('wf', 'Workflow', { workflow_path: 'a.json' })], edges: [] });
+    useWorkflowStore.getState().updateNodeParams('wf', { workflow_path: 'b.json' });
+    useWorkflowStore.getState().undo();
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', { interface_inputs: '[]' });
+
+    const state = useWorkflowStore.getState();
+    expect(state.nodes[0]?.data.params).toEqual({ workflow_path: 'a.json', interface_inputs: '[]' });
+    expect(state.past).toHaveLength(0);
+    expect(state.future).toHaveLength(1);
+  });
+
+  it('keeps the same state when nothing changed', () => {
+    useWorkflowStore.setState({ nodes: [makeNode('wf', 'Workflow', { interface_inputs: '[]' })], edges: [] });
+    const before = useWorkflowStore.getState().nodes;
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', { interface_inputs: '[]' });
+
+    expect(useWorkflowStore.getState().nodes).toBe(before);
+  });
+
+  it('prunes edges on removed Workflow interface inputs and outputs', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'x' }),
+      makeNode('wf', 'Workflow', {
+        workflow_path: 'sub.json',
+        interface_inputs: JSON.stringify([
+          { name: 'keep_in', port_type: 'Str' },
+          { name: 'drop_in', port_type: 'Str' },
+        ]),
+        interface_outputs: JSON.stringify([
+          { name: 'keep_out', port_type: 'Str' },
+          { name: 'drop_out', port_type: 'Str' },
+        ]),
+      }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-path', 'src', 'wf', 'value', 'workflow_path'),
+      makeEdge('e-keep-in', 'src', 'wf', 'value', 'keep_in'),
+      makeEdge('e-drop-in', 'src', 'wf', 'value', 'drop_in'),
+      makeEdge('e-keep-out', 'wf', 'dst', 'keep_out', 'value'),
+      makeEdge('e-drop-out', 'wf', 'dst', 'drop_out', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().refreshDerivedParams('wf', {
+      interface_inputs: JSON.stringify([{ name: 'keep_in', port_type: 'Str' }]),
+      interface_outputs: JSON.stringify([{ name: 'keep_out', port_type: 'Str' }]),
+    });
+
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-path',
+      'e-keep-in',
+      'e-keep-out',
+    ]);
+  });
+});
+
+describe('updateNodeParams StringTemplate and Workflow port pruning', () => {
+  it('keeps StringTemplate edges while the num_input field is cleared', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'hello' }),
+      makeNode('tpl', 'StringTemplate', { num_input: 3, template: '{str0}-{str1}-{str2}', strict: true }),
+    ];
+    const edges = [
+      makeEdge('e-str0', 'src', 'tpl', 'value', 'str0'),
+      makeEdge('e-str1', 'src', 'tpl', 'value', 'str1'),
+      makeEdge('e-str2', 'src', 'tpl', 'value', 'str2'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: undefined });
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: 5 });
+
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-str0',
+      'e-str1',
+      'e-str2',
+    ]);
+  });
+
+  it('prunes StringTemplate edges on removed dynamic inputs when num_input shrinks and restores on undo', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'hello' }),
+      makeNode('tpl', 'StringTemplate', { num_input: 3, template: '{str0}-{str1}-{str2}', strict: true }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-template', 'src', 'tpl', 'value', 'template'),
+      makeEdge('e-str0', 'src', 'tpl', 'value', 'str0'),
+      makeEdge('e-str1', 'src', 'tpl', 'value', 'str1'),
+      makeEdge('e-str2', 'src', 'tpl', 'value', 'str2'),
+      makeEdge('e-out', 'tpl', 'dst', 'value', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('tpl', { num_input: 1 });
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-template',
+      'e-str0',
+      'e-out',
+    ]);
+
+    useWorkflowStore.getState().undo();
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-template',
+      'e-str0',
+      'e-str1',
+      'e-str2',
+      'e-out',
+    ]);
+  });
+
+  it('prunes Workflow edges when interface params are updated or workflow_path is cleared', () => {
+    const nodes = [
+      makeNode('src', 'Constant', { type: 'Str', value: 'x' }),
+      makeNode('wf', 'Workflow', {
+        workflow_path: 'sub.json',
+        interface_inputs: JSON.stringify([
+          { name: 'a', port_type: 'Str' },
+          { name: 'b', port_type: 'Str' },
+        ]),
+        interface_outputs: JSON.stringify([
+          { name: 'out_a', port_type: 'Str' },
+          { name: 'out_b', port_type: 'Str' },
+        ]),
+      }),
+      makeNode('dst', 'Print'),
+    ];
+    const edges = [
+      makeEdge('e-in-a', 'src', 'wf', 'value', 'a'),
+      makeEdge('e-in-b', 'src', 'wf', 'value', 'b'),
+      makeEdge('e-out-a', 'wf', 'dst', 'out_a', 'value'),
+      makeEdge('e-out-b', 'wf', 'dst', 'out_b', 'value'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf', {
+      interface_inputs: JSON.stringify([{ name: 'a', port_type: 'Str' }]),
+      interface_outputs: JSON.stringify([{ name: 'out_a', port_type: 'Str' }]),
+    });
+    expect(useWorkflowStore.getState().edges.map((edge) => edge.id)).toEqual([
+      'e-in-a',
+      'e-out-a',
+    ]);
+
+    useWorkflowStore.getState().updateNodeParams('wf', { workflow_path: '' });
+    expect(useWorkflowStore.getState().edges).toEqual([]);
+  });
+});
+
+describe('updateNodeParams dynamic WorkflowIO port removal', () => {
+  it('drops only the removed WorkflowInput port edges and leaves the others on their ports', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([
+          { name: 'a', port_type: 'Path' },
+          { name: 'b', port_type: 'Path' },
+        ]),
+      }),
+      makeNode('x', 'VideoOutput'),
+      makeNode('y', 'VideoOutput'),
+    ];
+    const edges = [
+      makeEdge('e-a', 'wf-input', 'x', 'a', 'source_path'),
+      makeEdge('e-b', 'wf-input', 'y', 'b', 'source_path'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([{ name: 'b', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.target, edge.sourceHandle])).toEqual([['e-b', 'y', 'b']]);
+  });
+
+  it('drops only the removed WorkflowOutput port edges', () => {
+    const nodes = [
+      makeNode('video-input', 'VideoInput'),
+      makeNode('wf-output', 'WorkflowOutput', {
+        ports: JSON.stringify([
+          { name: 'first', port_type: 'Path' },
+          { name: 'second', port_type: 'Path' },
+        ]),
+      }),
+    ];
+    const edges = [
+      makeEdge('e-first', 'video-input', 'wf-output', 'source_path', 'first'),
+      makeEdge('e-second', 'video-input', 'wf-output', 'source_path', 'second'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-output', {
+      ports: JSON.stringify([{ name: 'second', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.targetHandle])).toEqual([['e-second', 'second']]);
+  });
+
+  it('drops the edges of a removed last port', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([
+          { name: 'a', port_type: 'Path' },
+          { name: 'b', port_type: 'Path' },
+        ]),
+      }),
+      makeNode('x', 'VideoOutput'),
+      makeNode('y', 'VideoOutput'),
+    ];
+    const edges = [
+      makeEdge('e-a', 'wf-input', 'x', 'a', 'source_path'),
+      makeEdge('e-b', 'wf-input', 'y', 'b', 'source_path'),
+    ];
+    useWorkflowStore.setState({ nodes, edges });
+
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([{ name: 'a', port_type: 'Path' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    expect(state.edges.map((edge) => [edge.id, edge.sourceHandle])).toEqual([['e-a', 'a']]);
+  });
+});
+
 describe('undo / redo', () => {
   it('undoes addNode and redoes it', () => {
     const { addNode, undo, redo } = useWorkflowStore.getState();
@@ -476,6 +706,32 @@ describe('loadWorkflow', () => {
     const srNode = nodes.find((n) => n.id === 'sr');
     expect(srNode?.data.nodeType).toBe('SuperResolution');
     expect(srNode?.data.params.scale).toBe(2);
+  });
+});
+
+describe('addEdge', () => {
+  it('replaces the connection already on the target input', () => {
+    const { addNode, addEdge, undo } = useWorkflowStore.getState();
+    addNode(makeNode('a', 'Constant'));
+    addNode(makeNode('b', 'Constant'));
+    addNode(makeNode('out', 'Print'));
+    addEdge(makeEdge('e1', 'a', 'out', 'value', 'value'));
+    addEdge(makeEdge('e2', 'b', 'out', 'value', 'value'));
+
+    expect(useWorkflowStore.getState().edges.map((e) => e.id)).toEqual(['e2']);
+
+    undo();
+    expect(useWorkflowStore.getState().edges.map((e) => e.id)).toEqual(['e1']);
+  });
+
+  it('keeps connections into other inputs of the same node', () => {
+    const { addNode, addEdge } = useWorkflowStore.getState();
+    addNode(makeNode('a', 'Constant'));
+    addNode(makeNode('t', 'StringTemplate'));
+    addEdge(makeEdge('e1', 'a', 't', 'value', 'str0'));
+    addEdge(makeEdge('e2', 'a', 't', 'value', 'str1'));
+
+    expect(useWorkflowStore.getState().edges.map((e) => e.id)).toEqual(['e1', 'e2']);
   });
 });
 

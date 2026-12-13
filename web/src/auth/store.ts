@@ -14,16 +14,23 @@ interface AuthState {
   refresh: () => Promise<void>;
   accept: (session: Session) => void;
 }
+// Bumped by every accept and refresh, so a session check that resolves after a
+// newer one (or after a sign-in) is ignored instead of overwriting it.
+let authEpoch = 0;
 export const useAuthStore = create<AuthState>((set) => ({
   session: null,
   error: null,
-  accept: (session) => { setCsrfToken(session.csrf_token ?? null); set({ session, error: null }); },
+  accept: (session) => { authEpoch += 1; setCsrfToken(session.csrf_token ?? null); set({ session, error: null }); },
   refresh: async () => {
+    authEpoch += 1;
+    const epoch = authEpoch;
     try {
       const session = await authRequest('/api/auth/session');
+      if (epoch !== authEpoch) return;
       setCsrfToken(session.csrf_token ?? null);
       set({ session, error: null });
     } catch (error) {
+      if (epoch !== authEpoch) return;
       set({ session: null, error: error instanceof Error ? error.message : 'Unable to check access status' });
     }
   },

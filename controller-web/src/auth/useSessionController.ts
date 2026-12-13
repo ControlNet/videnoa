@@ -60,7 +60,7 @@ export function useSessionController(): SessionController {
       const session = await apiClient.request("api/auth/session", { schema: sessionSchema })
       return { kind: "authenticated", session }
     } catch (error) {
-      if (!(error instanceof ApiClientError)) throw error
+      if (!(error instanceof ApiClientError)) return { kind: "bootstrap_error", message: unexpectedFailure }
       if (error.code === "unauthorized") {
         return { kind: "unauthenticated", notice: null }
       }
@@ -74,7 +74,7 @@ export function useSessionController(): SessionController {
       if (!setupStatus.initialized) return { kind: "setup_required" }
       return checkSession()
     } catch (error) {
-      if (!(error instanceof ApiClientError)) throw error
+      if (!(error instanceof ApiClientError)) return { kind: "bootstrap_error", message: unexpectedFailure }
       return { kind: "bootstrap_error", message: messageFor(error) }
     }
   }, [apiClient, checkSession])
@@ -94,7 +94,7 @@ export function useSessionController(): SessionController {
         setState({ kind: "authenticated", session: response.session })
         return { ok: true }
       } catch (error) {
-        if (!(error instanceof ApiClientError)) throw error
+        if (!(error instanceof ApiClientError)) return { ok: false, message: unexpectedFailure }
         if (error.status === 409) {
           const nextState = await checkBootstrap()
           switch (nextState.kind) {
@@ -142,7 +142,7 @@ export function useSessionController(): SessionController {
             message: messageFor(error),
           }
         }
-        throw error
+        return { ok: false, kind: "recovery", message: unexpectedFailure }
       }
     },
     [apiClient],
@@ -177,6 +177,9 @@ export function useSessionController(): SessionController {
     state,
   }
 }
+
+// An error the API client did not classify; reported so no screen waits forever.
+const unexpectedFailure = "Controller request failed unexpectedly. Try again."
 
 function messageFor(error: ApiClientError): string {
   switch (error.code) {

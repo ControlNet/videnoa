@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { TaskCreateRequest } from "../api/taskSchemas"
-import { beginSubmission, markSubmissionAmbiguous } from "./submissionIntent"
+import { beginSubmission, markSubmissionAmbiguous, matchesAmbiguousSubmission } from "./submissionIntent"
 
 const request = {
   input_path: "/nas/input/exact.mkv",
@@ -54,5 +54,15 @@ describe("manual task submission intent", () => {
     // Then: the changed intent cannot collide with the earlier body.
     expect(changed.key).not.toBe(ambiguous.key)
     expect(randomUUID).toHaveBeenCalledTimes(2)
+  })
+
+  it("matches an ambiguous submission only for the identical canonical payload", () => {
+    const first = beginSubmission(null, request, () => "550e8400-e29b-41d4-a716-446655440001")
+    const ambiguous = markSubmissionAmbiguous(first)
+
+    expect(matchesAmbiguousSubmission(first, { ...request })).toBe(false)
+    expect(matchesAmbiguousSubmission(ambiguous, { ...request })).toBe(true)
+    expect(matchesAmbiguousSubmission(ambiguous, { ...request, output_path: "/nas/output/new.mp4" })).toBe(false)
+    expect(matchesAmbiguousSubmission(ambiguous, null)).toBe(false)
   })
 })

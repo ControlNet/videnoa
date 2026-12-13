@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[path = "config/atomic_file.rs"]
@@ -33,6 +33,41 @@ pub use serving::{
     listener_channel, serve_reconfigurable, ListenerHandle, ListenerReceiver, PreparedListener,
 };
 
+/// Validates pending `data_root` and `cache_root` transitions using the same
+/// acceptance checks startup applies, without creating directories or modifying
+/// permissions.
+pub(crate) fn validate_root_transition(
+    active_data_root: &Path,
+    active_cache_root: &Path,
+    next_data_root: &Path,
+    next_cache_root: &Path,
+) -> Result<(), ConfigError> {
+    let data_changing = !crate::paths::paths_equal(next_data_root, active_data_root);
+    if data_changing {
+        root_locator::validate_migration_destination(active_data_root, next_data_root)?;
+    }
+    let cache_changing = !crate::paths::paths_equal(next_cache_root, active_cache_root);
+    if cache_changing {
+        let mut owned_roots = root_locator::retained_sources(active_data_root)?;
+        owned_roots.push(active_data_root.to_path_buf());
+        root_locator::validate_cache_root_destination(
+            next_cache_root,
+            next_data_root,
+            &owned_roots,
+        )?;
+    } else if data_changing
+        && !crate::paths::paths_equal(next_cache_root, next_data_root)
+        && crate::paths::path_contains(next_cache_root, next_data_root)
+    {
+        return Err(ConfigError::InvalidRoot {
+            field: "paths.cache_root",
+            path: next_cache_root.to_path_buf(),
+            reason: "cache root must not contain data root",
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ServerOverride {
     pub host: Option<IpAddr>,
@@ -42,6 +77,10 @@ pub struct ServerOverride {
 const DEFAULT_MAX_ATTEMPTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(4);
 const SESSION_ABSOLUTE_SECONDS: u64 = 30 * 24 * 60 * 60;
 const SESSION_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Longest configured duration (sessions, timeouts, retry delays), one
+/// hundred years. It is no policy limit; it keeps every deadline inside the
+/// dates chrono can represent.
+pub const MAX_DURATION_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 const TRANSFER_TIMEOUT_SECONDS: u64 = 5 * 60;
 const RETRY_MAXIMUM_SECONDS: u64 = 60;
 

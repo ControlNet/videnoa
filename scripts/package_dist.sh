@@ -21,7 +21,8 @@ Package Videnoa distribution folder.
 This script will:
 1) clone ControlNet/videnoa
 2) run cargo build --release --locked -p videnoa-app -p videnoa-desktop
-3) download platform assets from GitHub release (lib/bin/models)
+3) download platform assets from GitHub release (lib/bin/models) and
+   check them against scripts/misc_assets.sha256
 4) assemble a distribution folder named "videnoa"
 
 Usage:
@@ -98,19 +99,31 @@ build_frontend_assets() {
 download_release_asset() {
   local asset_name="$1"
   local output_file="$2"
+  local expected_sha256="$3"
   local max_attempts=4
   local attempt
+  local actual_sha256
   local release_url
   release_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${asset_name}"
 
+  [[ "$expected_sha256" =~ ^[0-9a-f]{64}$ ]] \
+    || die "no pinned SHA-256 for asset: ${asset_name}"
+
   log "downloading asset: ${asset_name}"
+  # A reused --work-dir may hold an older copy; resume only within this download.
+  rm -f "$output_file"
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     if wget -q --continue --tries=8 --retry-connrefused \
       --retry-on-http-error=429,500,502,503,504 --waitretry=3 \
       --timeout=120 --read-timeout=120 -O "$output_file" "$release_url"; then
       [[ -s "$output_file" ]] \
         || die "downloaded asset is empty: ${asset_name}"
-      return
+      actual_sha256="$(sha256sum "$output_file" | cut -d ' ' -f 1)"
+      if [[ "$actual_sha256" == "$expected_sha256" ]]; then
+        return
+      fi
+      warn "checksum mismatch for ${asset_name}: expected ${expected_sha256}, got ${actual_sha256}"
+      rm -f "$output_file"
     fi
 
     if ((attempt < max_attempts)); then
@@ -120,6 +133,10 @@ download_release_asset() {
   done
 
   die "failed to download asset '${asset_name}' from ${release_url} after ${max_attempts} attempts"
+}
+
+pinned_sha256() {
+  awk -v name="$1" '$2 == name { print $1 }' "$MISC_DIGESTS"
 }
 
 validate_source_tree() {
@@ -197,7 +214,10 @@ extract_zip_into_dir() {
   local temp_extract
   temp_extract="$(mktemp -d -t videnoa-unzip-XXXXXX)"
 
-  unzip -q "$zip_file" -d "$temp_extract"
+  unzip -q "$zip_file" -d "$temp_extract" || {
+    rm -rf "$temp_extract"
+    die "failed to extract archive: $zip_file"
+  }
   mkdir -p "$dest_dir"
 
   if [[ -d "$temp_extract/$expected_root" ]]; then
@@ -293,6 +313,74 @@ validate_linux_runtime_libs() {
   fi
 }
 
+resolve_path_for_containment() {
+  local input="$1"
+  local abs_path
+  if [[ "$input" == /* ]]; then
+    abs_path="$input"
+  else
+    abs_path="$PWD/$input"
+  fi
+
+  while [[ "$abs_path" != "/" && "$abs_path" == */ ]]; do
+    abs_path="${abs_path%/}"
+  done
+
+  local probe="$abs_path"
+  local -a suffix_parts=()
+  while [[ ! -d "$probe" && "$probe" != "/" ]]; do
+    local base="${probe##*/}"
+    local parent="${probe%/*}"
+    [[ -n "$parent" ]] || parent="/"
+    suffix_parts=("$base" "${suffix_parts[@]}")
+    probe="$parent"
+  done
+
+  local resolved
+  resolved="$(cd -P "$probe" && pwd -P)"
+
+  # Components are resolved one by one: once mkdir -p creates a missing
+  # component, a later "<symlink>/.." follows the symlink, so any existing
+  # directory must be resolved physically rather than textually.
+  local part
+  for part in "${suffix_parts[@]+"${suffix_parts[@]}"}"; do
+    if [[ -n "$part" && "$part" != "." && -d "$resolved/$part" ]]; then
+      resolved="$(cd -P "$resolved/$part" && pwd -P)"
+      continue
+    fi
+    case "$part" in
+      ""|".")
+        ;;
+      "..")
+        if [[ "$resolved" != "/" ]]; then
+          resolved="${resolved%/*}"
+          [[ -n "$resolved" ]] || resolved="/"
+        fi
+        ;;
+      *)
+        if [[ "$resolved" == "/" ]]; then
+          resolved="/$part"
+        else
+          resolved="$resolved/$part"
+        fi
+        ;;
+    esac
+  done
+
+  printf '%s\n' "$resolved"
+}
+
+assert_work_dir_outside_source_dir() {
+  local work_dir="$1"
+  local resolved_source="$2"
+  local resolved_work
+  resolved_work="$(resolve_path_for_containment "$work_dir")"
+
+  if [[ "$resolved_source" == "/" || "$resolved_work" == "$resolved_source" || "$resolved_work" == "$resolved_source/"* ]]; then
+    die "--work-dir must not resolve inside --source-dir: $work_dir (resolved: $resolved_work, source: $resolved_source)"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
@@ -352,6 +440,11 @@ require_cmd npm
 require_cmd wget
 require_cmd unzip
 require_cmd mktemp
+require_cmd sha256sum
+require_cmd tar
+
+readonly MISC_DIGESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/misc_assets.sha256"
+[[ -f "$MISC_DIGESTS" ]] || die "missing pinned asset digests: $MISC_DIGESTS"
 
 if [[ "$PLATFORM" == "auto" ]]; then
   PLATFORM="$(detect_platform)"
@@ -381,6 +474,18 @@ case "$PLATFORM" in
     ;;
 esac
 
+local_source=""
+if [[ -n "$SOURCE_DIR" ]]; then
+  [[ -d "$SOURCE_DIR" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
+  local_source="$(cd -P "$SOURCE_DIR" && pwd -P)"
+  [[ -d "$local_source" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
+  [[ -f "$local_source/Cargo.toml" ]] || die "--source-dir does not look like videnoa repository root: $SOURCE_DIR"
+
+  if [[ -n "$WORK_DIR" ]]; then
+    assert_work_dir_outside_source_dir "$WORK_DIR" "$local_source"
+  fi
+fi
+
 mkdir -p "$OUTPUT_DIR"
 
 if [[ -z "$WORK_DIR" ]]; then
@@ -406,15 +511,22 @@ fi
 mkdir -p "$DOWNLOAD_DIR"
 rm -rf "$CLONE_DIR"
 
-if [[ -n "$SOURCE_DIR" ]]; then
-  [[ -d "$SOURCE_DIR" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
-  local_source="$(cd "$SOURCE_DIR" && pwd -P)"
-  [[ -d "$local_source" ]] || die "--source-dir is not a directory: $SOURCE_DIR"
-  [[ -f "$local_source/Cargo.toml" ]] || die "--source-dir does not look like videnoa repository root: $SOURCE_DIR"
-
+if [[ -n "$local_source" ]]; then
   log "copying source tree from local checkout: $local_source"
   mkdir -p "$CLONE_DIR"
-  cp -a "$local_source"/. "$CLONE_DIR"/
+  tar -C "$local_source" \
+    --exclude='./target' \
+    --exclude='./data' \
+    --exclude='./lib' \
+    --exclude='./models' \
+    --exclude='./trt_cache' \
+    --exclude='./ort-dist' \
+    --exclude='./bin' \
+    --exclude='*/node_modules' \
+    --exclude='./node_modules' \
+    --exclude='*/dist' \
+    --exclude='./dist' \
+    -cf - . | tar -C "$CLONE_DIR" -xf -
 else
   log "cloning repository: https://github.com/${REPO}.git"
   git clone --depth 1 "https://github.com/${REPO}.git" "$CLONE_DIR"
@@ -427,17 +539,15 @@ build_frontend_assets "$CLONE_DIR"
 log "building release Worker and desktop binaries"
 (
   cd "$CLONE_DIR"
-  cargo build --release --locked -p videnoa-app -p videnoa-desktop
+  # web/dist was just built above; embed it instead of letting build.rs rebuild it.
+  VIDENOA_WEB_PREBUILT=1 cargo build --release --locked -p videnoa-app -p videnoa-desktop
 )
 
 log "downloading release assets from tag '$RELEASE_TAG'"
-download_release_asset "$BIN_ASSET" "$DOWNLOAD_DIR/$BIN_ASSET"
-download_release_asset "$LIB_PART_1" "$DOWNLOAD_DIR/$LIB_PART_1"
-download_release_asset "$LIB_PART_2" "$DOWNLOAD_DIR/$LIB_PART_2"
-download_release_asset "models.zip" "$DOWNLOAD_DIR/models.zip"
-if [[ -n "$CUDNN_ASSET" ]]; then
-  download_release_asset "$CUDNN_ASSET" "$DOWNLOAD_DIR/$CUDNN_ASSET"
-fi
+for asset in "$BIN_ASSET" "$LIB_PART_1" "$LIB_PART_2" "models.zip" $CUDNN_ASSET; do
+  asset_sha256="$(pinned_sha256 "$asset")"
+  download_release_asset "$asset" "$DOWNLOAD_DIR/$asset" "$asset_sha256"
+done
 
 log "merging split lib archive"
 MERGED_LIB_ZIP="$DOWNLOAD_DIR/lib_${PLATFORM}.zip"

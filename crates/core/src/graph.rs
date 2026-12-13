@@ -130,9 +130,46 @@ impl PipelineGraph {
     }
 
     pub fn validate(&self, registry: &NodeRegistry) -> Result<()> {
+        self.validate_own_nodes(registry)?;
+
+        for node in self.nodes().filter(|node| node.node_type == "Workflow") {
+            validate_nested_workflow(&node.params, registry)
+                .with_context(|| format!("node '{}' of type 'Workflow'", node.id))?;
+        }
+
+        Ok(())
+    }
+
+    /// Everything [`validate`](Self::validate) checks except the workflows
+    /// that `Workflow` nodes run, which the nested check walks itself.
+    pub(crate) fn validate_own_nodes(&self, registry: &NodeRegistry) -> Result<()> {
         self.execution_order()?;
 
         let definitions = self.collect_port_definitions(registry)?;
+
+        // The executor keeps one value per input port, so a second connection
+        // would silently replace the first in whatever order they were saved.
+        // VideoFrames fan-in is reported by `validate_video_workflow`.
+        let mut fan_in: HashMap<(NodeIndex, &str), usize> = HashMap::new();
+        for edge in self
+            .graph
+            .edge_references()
+            .filter(|edge| edge.weight().port_type != PortType::VideoFrames)
+        {
+            *fan_in
+                .entry((edge.target(), edge.weight().target_port.as_str()))
+                .or_default() += 1;
+        }
+        let mut crowded: Vec<_> = fan_in.into_iter().filter(|(_, count)| *count > 1).collect();
+        crowded.sort_by_key(|((idx, port), _)| (self.node(*idx).id.clone(), port.to_string()));
+        if let Some(((idx, port), count)) = crowded.first() {
+            bail!(
+                "input port '{}:{}' has {} connections; an input takes at most one",
+                self.node(*idx).id,
+                port,
+                count
+            );
+        }
 
         for edge in self.graph.edge_references() {
             let source_idx = edge.source();
@@ -215,11 +252,6 @@ impl PipelineGraph {
                 continue;
             }
             self.check_required_inputs(*idx, input_ports)?;
-        }
-
-        for node in self.nodes().filter(|node| node.node_type == "Workflow") {
-            validate_nested_workflow(&node.params)
-                .with_context(|| format!("node '{}' of type 'Workflow'", node.id))?;
         }
 
         Ok(())
@@ -585,6 +617,30 @@ mod tests {
     }
 
     #[test]
+    fn two_connections_into_one_input_port_are_rejected() {
+        let registry = build_default_registry();
+        let graph: PipelineGraph = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id": "a", "node_type": "Constant", "params": {"type": "Str", "value": "first"}},
+                {"id": "b", "node_type": "Constant", "params": {"type": "Str", "value": "second"}},
+                {"id": "out", "node_type": "WorkflowOutput",
+                 "params": {"ports": [{"name": "value", "port_type": "Str"}]}}
+            ],
+            "connections": [
+                {"from_node": "a", "from_port": "value", "to_node": "out", "to_port": "value", "port_type": "Str"},
+                {"from_node": "b", "from_port": "value", "to_node": "out", "to_port": "value", "port_type": "Str"}
+            ]
+        }))
+        .unwrap();
+
+        let error = graph.validate(&registry).unwrap_err().to_string();
+        assert!(
+            error.contains("input port 'out:value' has 2 connections"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn test_duplicate_node_id_rejected() {
         let mut graph = PipelineGraph::new();
         graph
@@ -793,6 +849,45 @@ mod tests {
         graph
             .validate(&registry)
             .expect("validation should use params.type=Str for Constant output port definition");
+    }
+
+    #[test]
+    fn test_validate_print_uses_params_value_type() {
+        let registry = build_default_registry();
+
+        let mut graph = PipelineGraph::new();
+        graph
+            .add_node(NodeInstance {
+                id: "constant".to_string(),
+                node_type: "Constant".to_string(),
+                params: HashMap::from([
+                    ("type".to_string(), serde_json::json!("Path")),
+                    ("value".to_string(), serde_json::json!("/tmp/a.mkv")),
+                ]),
+            })
+            .expect("constant node should be added");
+        graph
+            .add_node(NodeInstance {
+                id: "print".to_string(),
+                node_type: "Print".to_string(),
+                params: HashMap::from([("value_type".to_string(), serde_json::json!("Path"))]),
+            })
+            .expect("print node should be added");
+        graph
+            .add_connection(
+                "constant",
+                PortConnection {
+                    source_port: "value".to_string(),
+                    target_port: "value".to_string(),
+                    port_type: PortType::Path,
+                },
+                "print",
+            )
+            .expect("connection should be added");
+
+        graph
+            .validate(&registry)
+            .expect("validation should use params.value_type=Path for the Print ports");
     }
 
     #[test]

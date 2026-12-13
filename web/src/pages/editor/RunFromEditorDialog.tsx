@@ -8,6 +8,7 @@ import {
 	buildDefaults,
 	convertParam,
 	getDefaultValue,
+	InvalidParamError,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { Button } from "@/components/ui/button";
@@ -40,16 +41,13 @@ export function RunFromEditorDialog({
 		{},
 	);
 	const [submitting, setSubmitting] = useState(false);
-
-	const handleOpenChange = useCallback(
-		(nextOpen: boolean) => {
-			if (nextOpen) {
-				setParamValues(buildDefaults(inputs));
-			}
-			onOpenChange(nextOpen);
-		},
-		[inputs, onOpenChange],
-	);
+	// The toolbar opens this dialog through `open`, which never calls
+	// `onOpenChange(true)`, so reset the values whenever `open` turns true.
+	const [wasOpen, setWasOpen] = useState(false);
+	if (open !== wasOpen) {
+		setWasOpen(open);
+		if (open) setParamValues(buildDefaults(inputs));
+	}
 
 	const handleParamChange = useCallback((name: string, value: ParamValue) => {
 		setParamValues((prev) => ({ ...prev, [name]: value }));
@@ -93,7 +91,14 @@ export function RunFromEditorDialog({
 			void navigate("/jobs");
 		} catch (err: unknown) {
 			toast.error(
-				formatErrorWithPrefix(t("runDialog.errors.submitPrefix"), err),
+				err instanceof InvalidParamError
+					? t(
+							err.portType === "Int"
+								? "runDialog.errors.invalidInt"
+								: "runDialog.errors.invalidFloat",
+							{ name: err.portName },
+						)
+					: formatErrorWithPrefix(t("runDialog.errors.submitPrefix"), err),
 			);
 		} finally {
 			setSubmitting(false);
@@ -101,7 +106,7 @@ export function RunFromEditorDialog({
 	}, [inputs, navigate, onOpenChange, paramValues, t]);
 
 	return (
-		<Dialog open={open} onOpenChange={handleOpenChange}>
+		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent className="max-w-md">
 				<DialogHeader>
 					<DialogTitle>{t("runDialog.title")}</DialogTitle>

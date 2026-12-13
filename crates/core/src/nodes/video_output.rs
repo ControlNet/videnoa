@@ -27,11 +27,12 @@ use tempfile::TempPath;
 use tracing::{debug, info, warn};
 
 use crate::frame_pool::FramePool;
-use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::node::{ExecutionContext, Node, PortDefinition, StagedOutputHook};
 use crate::nodes::resize::ResizeAlgorithm;
-use crate::streaming_executor::FrameSink;
+use crate::streaming_executor::{FrameSink, SinkFinish};
 use crate::subprocess::{
-    describe_stderr, output_with_timeout, wait_or_kill, StderrTail, STDERR_TAIL_BYTES,
+    describe_stderr, output_with_timeout, positional_path, read_to_end_on_thread, wait_or_kill,
+    wait_unless, StderrTail, STDERR_TAIL_BYTES,
 };
 use crate::types::{Frame, PortData, PortType};
 
@@ -44,6 +45,35 @@ const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest `mkvmerge --identify` may take on the source (it may sit on slow
 /// network storage).
 const MKVMERGE_IDENTIFY_TIMEOUT: Duration = Duration::from_secs(120);
+/// The random part of a staged output name.
+pub(crate) const STAGED_RANDOM_LEN: usize = 6;
+/// The longest file name, in bytes, on ext4, btrfs and XFS. NTFS allows 255
+/// UTF-16 units, which a 255-byte UTF-8 name never exceeds.
+const FILE_NAME_MAX: usize = 255;
+
+/// The output stem as written into a staged name
+/// `.<stem>[.<owner>].<random>.videnoa-<role>[.<ext>]`, shortened at a
+/// character boundary so that the whole name fits in [`FILE_NAME_MAX`] bytes.
+/// The restart sweep recomputes it from the name's role and extension.
+pub(crate) fn staged_stem<'a>(
+    stem: &'a str,
+    owner: Option<&str>,
+    role: &str,
+    extension: &str,
+) -> &'a str {
+    let owner_len = owner.map_or(0, |owner| owner.len() + 1);
+    let extension_len = if extension.is_empty() {
+        0
+    } else {
+        extension.len() + 1
+    };
+    let fixed = 2 + owner_len + STAGED_RANDOM_LEN + ".videnoa-".len() + role.len() + extension_len;
+    let mut end = FILE_NAME_MAX.saturating_sub(fixed).min(stem.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    &stem[..end]
+}
 
 /// The encoder settings an NVENC probe exercises.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -103,6 +133,15 @@ pub struct EncoderConfig {
     pub x265_preset: Option<String>,
     /// Resamples applied in order to the piped frames before encoding.
     pub output_scales: Vec<OutputScale>,
+    /// The job whose staged files these are. It is part of their names, so a
+    /// restart removes only the files of the jobs it interrupted.
+    pub staging_owner: Option<String>,
+    /// Optional hook to durably register staged output paths before/as
+    /// temporary staged files are created on disk.
+    pub staged_output_hook: Option<StagedOutputHook>,
+    /// Container start offset in seconds (`format.start_time` from ffprobe),
+    /// used to align re-encoded video with copied Matroska tracks in mkvmerge.
+    pub source_start_time: Option<f64>,
 }
 
 impl EncoderConfig {
@@ -146,23 +185,33 @@ impl EncoderConfig {
     /// encodes (and `x.mkv` next to `x.mka`) apart; the file is removed when
     /// the returned path is dropped.
     fn reserve_temp_beside_output(&self, role: &str, extension: &str) -> Result<TempPath> {
-        let stem = self
+        if let Some(hook) = &self.staged_output_hook {
+            hook.record(&self.output_path)?;
+        }
+        let full_stem = self
             .output_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let stem = staged_stem(&full_stem, self.staging_owner.as_deref(), role, extension);
         let dir = match self.output_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        let prefix = format!(".{stem}.");
+        let prefix = match &self.staging_owner {
+            Some(owner) => format!(".{stem}.{owner}."),
+            None => format!(".{stem}."),
+        };
         let suffix = if extension.is_empty() {
             format!(".videnoa-{role}")
         } else {
             format!(".videnoa-{role}.{extension}")
         };
         let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix).suffix(&suffix);
+        builder
+            .prefix(&prefix)
+            .suffix(&suffix)
+            .rand_bytes(STAGED_RANDOM_LEN);
         // The mux file becomes the output: give it the umask-based mode of
         // any new file rather than a temp file's owner-only one.
         #[cfg(unix)]
@@ -170,6 +219,9 @@ impl EncoderConfig {
         let file = builder
             .tempfile_in(dir)
             .with_context(|| format!("failed to create a temporary file in {}", dir.display()))?;
+        if let Some(hook) = &self.staged_output_hook {
+            hook.record(file.path())?;
+        }
         Ok(file.into_temp_path())
     }
 
@@ -178,17 +230,43 @@ impl EncoderConfig {
     /// of the source. Global tags come from the source only; mkvmerge writes
     /// the track statistics.
     pub fn build_mkvmerge_args(&self, video_only: &Path, merged: &Path) -> Vec<String> {
-        vec![
+        let sync_offset_ms = self
+            .source_start_time
+            .and_then(start_time_seconds_to_ms)
+            .unwrap_or(0);
+        self.build_mkvmerge_args_with_sync(video_only, merged, sync_offset_ms)
+    }
+
+    fn build_mkvmerge_args_with_sync(
+        &self,
+        video_only: &Path,
+        merged: &Path,
+        sync_offset_ms: i64,
+    ) -> Vec<String> {
+        let mut args = vec![
             "--quiet".into(),
             "--output".into(),
             merged.to_string_lossy().into_owned(),
             "--no-global-tags".into(),
             "--default-track-flag".into(),
             "0:yes".into(),
-            video_only.to_string_lossy().into_owned(),
-            "--no-video".into(),
-            self.source_path.to_string_lossy().into_owned(),
-        ]
+        ];
+        if sync_offset_ms > 0 {
+            args.extend(["--sync".into(), format!("0:{sync_offset_ms}")]);
+        }
+        args.push(positional_path(video_only).to_string_lossy().into_owned());
+        args.push("--no-video".into());
+        if sync_offset_ms < 0 {
+            // Shift copied tracks forward instead of shifting video negatively,
+            // which would drop leading frames from the re-encoded video.
+            args.extend(["--sync".into(), format!("-1:{}", -sync_offset_ms)]);
+        }
+        args.push(
+            positional_path(&self.source_path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        args
     }
 
     fn nvenc_profile(&self) -> &'static str {
@@ -374,6 +452,9 @@ impl EncoderConfig {
         let mut args: Vec<String> = vec![
             "-nostdin".into(),
             "-y".into(),
+            // Progress records end in `\r`, never `\n`, so they would pile up
+            // as one ever-growing line in the stderr tail.
+            "-nostats".into(),
             "-f".into(),
             "rawvideo".into(),
             "-pix_fmt".into(),
@@ -446,7 +527,7 @@ impl EncoderConfig {
         }
 
         if !copy_source_streams {
-            args.push(target.to_string_lossy().into_owned());
+            args.push(positional_path(target).to_string_lossy().into_owned());
             return args;
         }
 
@@ -454,7 +535,7 @@ impl EncoderConfig {
             args.extend(["-default_mode".into(), "passthrough".into()]);
         }
 
-        args.push(target.to_string_lossy().into_owned());
+        args.push(positional_path(target).to_string_lossy().into_owned());
 
         args
     }
@@ -492,6 +573,7 @@ enum MuxPlan {
     Mkvmerge {
         video_only: TempPath,
         command: Box<Command>,
+        sync_offset_ms: i64,
     },
     /// Nothing is left to publish.
     Done,
@@ -523,7 +605,7 @@ impl MuxPlan {
         let mut identify = mkvmerge();
         identify
             .args(["--identify", "--identification-format", "json"])
-            .arg(&config.source_path);
+            .arg(&*positional_path(&config.source_path));
         let output = output_with_timeout(&mut identify, None, MKVMERGE_IDENTIFY_TIMEOUT).map_err(
             |error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
@@ -546,10 +628,14 @@ impl MuxPlan {
             )
         })?;
 
-        if mkvmerge_can_read(&output.stdout)? {
+        let identification = parse_mkvmerge_identification(&output.stdout)?;
+        if identification.can_read {
+            let sync_offset_ms =
+                resolve_mkvmerge_sync_ms(config.source_start_time, &identification);
             Ok(Self::Mkvmerge {
                 video_only: config.reserve_temp_beside_output("video", "mkv")?,
                 command: Box::new(mkvmerge()),
+                sync_offset_ms,
             })
         } else {
             warn!(
@@ -562,14 +648,73 @@ impl MuxPlan {
     }
 }
 
-/// Whether `mkvmerge --identify --identification-format json` output says it
-/// can read the file.
-fn mkvmerge_can_read(identification: &[u8]) -> Result<bool> {
+fn start_time_seconds_to_ms(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let ms = (seconds * 1_000.0).round();
+    if !ms.is_finite() || ms.abs() >= i64::MAX as f64 {
+        return None;
+    }
+    Some(ms as i64)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MkvmergeIdentification {
+    can_read: bool,
+    container_type: Option<String>,
+    min_track_timestamp_ms: Option<i64>,
+}
+
+fn parse_mkvmerge_identification(identification: &[u8]) -> Result<MkvmergeIdentification> {
     let report: serde_json::Value = serde_json::from_slice(identification)
         .context("failed to parse mkvmerge identification JSON")?;
     let container = &report["container"];
-    Ok(container["recognized"].as_bool() == Some(true)
-        && container["supported"].as_bool() == Some(true))
+    let can_read = container["recognized"].as_bool() == Some(true)
+        && container["supported"].as_bool() == Some(true);
+    let container_type = container["type"].as_str().map(str::to_owned);
+    let min_track_timestamp_ms = report["tracks"]
+        .as_array()
+        .and_then(|tracks| {
+            tracks
+                .iter()
+                .filter_map(|track| track["properties"]["minimum_timestamp"].as_i64())
+                .min()
+        })
+        .map(|ns| (ns as f64 / 1_000_000.0).round() as i64);
+    Ok(MkvmergeIdentification {
+        can_read,
+        container_type,
+        min_track_timestamp_ms,
+    })
+}
+
+/// Whether `mkvmerge --identify --identification-format json` output says it
+/// can read the file.
+#[cfg(test)]
+fn mkvmerge_can_read(identification: &[u8]) -> Result<bool> {
+    Ok(parse_mkvmerge_identification(identification)?.can_read)
+}
+
+/// Computes the `--sync` offset in milliseconds for mkvmerge.
+///
+/// Matroska/WebM readers preserve source track timestamps, so video encoded
+/// starting at 0 needs the source's start offset (`format.start_time`, or
+/// mkvmerge's reported minimum track timestamp when unset). Other containers
+/// (such as MP4 and MPEG-TS) are already normalized to 0 by mkvmerge, so
+/// adding `format.start_time` there would desync or drop copied tracks.
+fn resolve_mkvmerge_sync_ms(
+    source_start_time: Option<f64>,
+    identification: &MkvmergeIdentification,
+) -> i64 {
+    let config_ms = source_start_time.and_then(start_time_seconds_to_ms);
+    match identification.container_type.as_deref() {
+        Some("Matroska") => config_ms
+            .or(identification.min_track_timestamp_ms)
+            .unwrap_or(0),
+        Some(_) => 0,
+        None => config_ms.unwrap_or(0),
+    }
 }
 
 /// Runs mkvmerge (`command`) into a temporary file and moves it to the
@@ -580,8 +725,9 @@ fn mux_with_mkvmerge(
     command: &mut Command,
     config: &EncoderConfig,
     video_only: TempPath,
+    sync_offset_ms: i64,
     cancelled: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<SinkFinish> {
     let output_path = &config.output_path;
     let extension = output_path
         .extension()
@@ -595,35 +741,58 @@ fn mux_with_mkvmerge(
     };
 
     info!(output = %output_path.display(), "mkvmerge: adding the source's other streams");
-    let result = match command
-        .args(config.build_mkvmerge_args(&video_only, &merged))
+    let mut child = match command
+        .args(config.build_mkvmerge_args_with_sync(&video_only, &merged, sync_offset_ms))
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(result) => result,
+        Ok(child) => child,
         Err(error) => bail!(
             "failed to run mkvmerge: {error}; the encoded video {}",
+            keep_encoded_video(video_only)
+        ),
+    };
+    // Both pipes are drained while mkvmerge runs, so its progress output
+    // cannot fill a pipe and stall it.
+    let stdout = read_to_end_on_thread(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_to_end_on_thread(child.stderr.take().expect("stderr is piped"));
+    // A mux from slow storage can take minutes: a cancel stops it.
+    let waited = wait_unless(&mut child, cancelled);
+    let read = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader.join().ok().and_then(Result::ok).unwrap_or_default()
+    };
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let status = match waited {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            info!(output = %output_path.display(), "job cancelled; mkvmerge stopped");
+            return Ok(SinkFinish::Discarded);
+        }
+        Err(error) => bail!(
+            "failed to wait for mkvmerge: {error}; the encoded video {}",
             keep_encoded_video(video_only)
         ),
     };
     // mkvmerge reports warnings and errors on stdout.
     let report = format!(
         "{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
     let report = report.trim();
     let tail =
         &report[report.floor_char_boundary(report.len().saturating_sub(STDERR_TAIL_BYTES))..];
 
-    match result.status.code() {
+    match status.code() {
         Some(0) => {}
         Some(1) => {
             warn!(output = %output_path.display(), report = %tail, "mkvmerge finished with warnings")
         }
         _ => bail!(
             "mkvmerge exited with {}; the encoded video {}; output: {}",
-            result.status,
+            status,
             keep_encoded_video(video_only),
             if tail.is_empty() { "(none)" } else { tail }
         ),
@@ -631,7 +800,7 @@ fn mux_with_mkvmerge(
 
     if cancelled() {
         info!(output = %output_path.display(), "job cancelled; discarding the muxed output");
-        return Ok(());
+        return Ok(SinkFinish::Discarded);
     }
     if let Err(error) = merged.persist(output_path) {
         bail!(
@@ -643,15 +812,39 @@ fn mux_with_mkvmerge(
     if let Err(error) = video_only.close() {
         warn!(%error, "failed to remove the video-only file");
     }
-    Ok(())
+    Ok(SinkFinish::Published)
 }
 
-/// Keeps the encoded video after a failed mux and says where it is.
+/// Keeps the encoded video after a failed mux or publish and says where it
+/// is. It is renamed from its staged "video" or "direct" role to "kept",
+/// which the restart sweep (`server/staged_outputs.rs`) never removes.
 fn keep_encoded_video(video_only: TempPath) -> String {
-    match video_only.keep() {
-        Ok(path) => format!("is kept at {}", path.display()),
-        Err(error) => format!("could not be kept ({error})"),
+    let path = match video_only.keep() {
+        Ok(path) => path,
+        Err(error) => return format!("could not be kept ({error})"),
+    };
+    let kept = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| path.with_file_name(kept_file_name(name)));
+    match kept {
+        Some(kept) if std::fs::rename(&path, &kept).is_ok() => {
+            format!("is kept at {}", kept.display())
+        }
+        _ => format!("is kept at {}", path.display()),
     }
+}
+
+/// Renames the staged role (a Direct encode or a video-only file) in `name`
+/// to the "kept" role, which the restart sweep never removes.
+fn kept_file_name(name: &str) -> String {
+    [".videnoa-video", ".videnoa-direct"]
+        .into_iter()
+        .find(|role| name.contains(role))
+        .map_or_else(
+            || name.to_string(),
+            |role| name.replacen(role, ".videnoa-kept", 1),
+        )
 }
 
 /// How long a failed encoder may take to exit before it is killed so its
@@ -754,15 +947,36 @@ impl VideoEncoder {
 
     pub fn finish(&mut self) -> Result<()> {
         self.finish_unless_cancelled(&AtomicBool::new(false))
+            .map(|_| ())
     }
 
     /// Finishes the encode and publishes the output, unless `cancelled` is
     /// set by the time it would be published: then the encode is discarded
     /// and the output path is left as it was.
-    pub fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    pub fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
+        self.finish_unless_cancelled_with(cancelled, || crate::runtime::command_for("mkvpropedit"))
+    }
+
+    fn finish_unless_cancelled_with(
+        &mut self,
+        cancelled: &AtomicBool,
+        mkvpropedit: impl Fn() -> Command,
+    ) -> Result<SinkFinish> {
         drop(self.stdin.take());
 
-        let status = self.child.wait().context("failed to wait for ffmpeg")?;
+        let is_cancelled = || cancelled.load(Ordering::SeqCst);
+        let output_path = &self.config.output_path;
+        let status = match wait_unless(&mut self.child, &is_cancelled)
+            .context("failed to wait for ffmpeg")?
+        {
+            Some(status) => status,
+            None => {
+                self.mux = MuxPlan::Done;
+                let _ = self.stderr.join();
+                info!(output = %output_path.display(), "job cancelled; ffmpeg encoder stopped");
+                return Ok(SinkFinish::Discarded);
+            }
+        };
         let stderr = self.stderr.join();
 
         if !status.success() {
@@ -774,15 +988,17 @@ impl VideoEncoder {
 
         debug!("FFmpeg encoder finished successfully");
 
-        let is_cancelled = || cancelled.load(Ordering::SeqCst);
-        let output_path = &self.config.output_path;
         match std::mem::replace(&mut self.mux, MuxPlan::Done) {
             MuxPlan::Direct { staged } => {
-                // Post-process MKV files: regenerate track statistics tags.
-                add_mkv_statistics_tags(&staged);
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; discarding the encode");
-                    return Ok(());
+                    return Ok(SinkFinish::Discarded);
+                }
+                // Post-process MKV files: regenerate track statistics tags.
+                add_mkv_statistics_tags_with(&staged, mkvpropedit);
+                if is_cancelled() {
+                    info!(output = %output_path.display(), "job cancelled; discarding the encode");
+                    return Ok(SinkFinish::Discarded);
                 }
                 if let Err(error) = staged.persist(output_path) {
                     bail!(
@@ -797,17 +1013,24 @@ impl VideoEncoder {
             MuxPlan::Mkvmerge {
                 video_only,
                 mut command,
+                sync_offset_ms,
             } => {
                 if is_cancelled() {
                     info!(output = %output_path.display(), "job cancelled; skipping the mux");
-                    return Ok(());
+                    return Ok(SinkFinish::Discarded);
                 }
-                mux_with_mkvmerge(&mut command, &self.config, video_only, &is_cancelled)?
+                return mux_with_mkvmerge(
+                    &mut command,
+                    &self.config,
+                    video_only,
+                    sync_offset_ms,
+                    &is_cancelled,
+                );
             }
             MuxPlan::Done => {}
         }
 
-        Ok(())
+        Ok(SinkFinish::Published)
     }
 }
 
@@ -899,7 +1122,7 @@ impl FrameSink for VideoEncoder {
         VideoEncoder::finish(self)
     }
 
-    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
         VideoEncoder::finish_unless_cancelled(self, cancelled)
     }
 
@@ -1071,7 +1294,7 @@ impl Node for VideoOutputNode {
     fn execute(
         &mut self,
         inputs: &HashMap<String, PortData>,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
         let source_path = match inputs.get("source_path") {
             Some(PortData::Path(p)) => p.clone(),
@@ -1104,6 +1327,8 @@ impl Node for VideoOutputNode {
         if !source_path.exists() {
             bail!("source file does not exist: {}", source_path.display());
         }
+
+        ctx.record_staged_output(&output_path)?;
 
         debug!(
             source = %source_path.display(),
@@ -1169,7 +1394,12 @@ pub(crate) fn compatible_pixel_format<'a>(codec: &str, requested: &'a str) -> &'
 ///
 /// Degrades gracefully: logs a warning if mkvpropedit is not installed or
 /// the output is not an MKV file.
+#[cfg(test)]
 fn add_mkv_statistics_tags(output_path: &Path) {
+    add_mkv_statistics_tags_with(output_path, || crate::runtime::command_for("mkvpropedit"));
+}
+
+fn add_mkv_statistics_tags_with(output_path: &Path, mkvpropedit: impl Fn() -> Command) {
     let ext = output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1178,8 +1408,8 @@ fn add_mkv_statistics_tags(output_path: &Path) {
         return;
     }
 
-    match crate::runtime::command_for("mkvpropedit")
-        .arg(output_path)
+    match mkvpropedit()
+        .arg(&*positional_path(output_path))
         .arg("--add-track-statistics-tags")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1291,6 +1521,12 @@ mod tests {
     use crate::types::Frame;
     use std::path::PathBuf;
 
+    /// Where `keep_encoded_video` moves a staged video-only file.
+    fn kept_path(video_only: &Path) -> PathBuf {
+        let name = video_only.file_name().unwrap().to_string_lossy();
+        video_only.with_file_name(kept_file_name(&name))
+    }
+
     fn default_config() -> EncoderConfig {
         EncoderConfig {
             source_path: test_source_path(),
@@ -1306,6 +1542,9 @@ mod tests {
             nvenc_preset: None,
             x265_preset: None,
             output_scales: Vec::new(),
+            staging_owner: None,
+            staged_output_hook: None,
+            source_start_time: None,
         }
     }
 
@@ -1364,6 +1603,8 @@ mod tests {
 
         assert_eq!(args[0], "-nostdin");
         assert_eq!(args[1], "-y");
+        // FFmpeg's `\r`-separated progress would pile up in the stderr tail.
+        assert!(args.contains(&"-nostats".to_string()));
 
         assert!(args.contains(&"-f".to_string()));
         assert!(args.contains(&"rawvideo".to_string()));
@@ -2036,6 +2277,77 @@ mod tests {
     }
 
     #[test]
+    fn staged_names_of_long_outputs_stay_within_the_file_name_limit() {
+        // Given: a valid 244-byte output name and a job id as staging owner.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join(format!("{}.mkv", "あ".repeat(80)));
+        config.staging_owner = Some("0b6f1a52-3c1d-4f4e-9a57-2f9c1e7d8b10".to_string());
+
+        for role in ["direct", "video", "mux"] {
+            // When: it reserves each staged role.
+            let temp = config.reserve_temp_beside_output(role, "mkv").unwrap();
+
+            // Then: the name fits in 255 bytes and keeps a shortened stem.
+            let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+            assert!(name.starts_with(".ああ"), "{name}");
+            assert!(name.ends_with(&format!(".videnoa-{role}.mkv")), "{name}");
+        }
+    }
+
+    #[test]
+    fn staged_names_carry_the_owning_job_and_a_kept_encode_leaves_the_staged_roles() {
+        // Given: an encoder writing for job "job-7".
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode 01.mkv");
+        config.staging_owner = Some("job-7".to_string());
+
+        // When: it reserves its video-only file and then keeps it after a
+        // failed mux.
+        let video_only = config.reserve_temp_beside_output("video", "mkv").unwrap();
+        let name = video_only
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let message = keep_encoded_video(video_only);
+
+        // Then: the staged name names the job, and the kept encode is renamed
+        // to the "kept" role, which the restart sweep never removes.
+        assert!(name.starts_with(".Episode 01.job-7."), "{name}");
+        let kept_name = name.replace(".videnoa-video.", ".videnoa-kept.");
+        let kept = dir.path().join(&kept_name);
+        assert!(kept.is_file(), "{} must exist", kept.display());
+        assert!(!dir.path().join(&name).exists(), "{name} must be renamed");
+        assert_eq!(message, format!("is kept at {}", kept.display()));
+    }
+
+    #[test]
+    fn a_kept_direct_encode_leaves_the_staged_roles() {
+        // Given: a Direct encode staged for job "job-7" whose publish failed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode 01.mp4");
+        config.staging_owner = Some("job-7".to_string());
+        let direct = config.reserve_temp_beside_output("direct", "mp4").unwrap();
+        let name = direct.file_name().unwrap().to_string_lossy().into_owned();
+
+        // When: the encode is kept.
+        let message = keep_encoded_video(direct);
+
+        // Then: it is renamed to the "kept" role, which the restart sweep
+        // never removes.
+        let kept_name = name.replace(".videnoa-direct.", ".videnoa-kept.");
+        assert_ne!(kept_name, name);
+        let kept = dir.path().join(&kept_name);
+        assert!(kept.is_file(), "{} must exist", kept.display());
+        assert!(!dir.path().join(&name).exists(), "{name} must be renamed");
+        assert_eq!(message, format!("is kept at {}", kept.display()));
+    }
+
+    #[test]
     fn mkvmerge_args_put_the_encoded_video_first_and_drop_the_source_video() {
         let config = default_config();
         let video_only = std::env::temp_dir().join(".output.x.videnoa-video.mkv");
@@ -2060,6 +2372,220 @@ mod tests {
                 &source,
             ]
         );
+    }
+
+    #[test]
+    fn mkvmerge_args_include_sync_for_nonzero_source_start_time() {
+        let video_only = std::env::temp_dir().join(".output.x.videnoa-video.mkv");
+        let merged = std::env::temp_dir().join(".output.y.videnoa-mux.mkv");
+        let output = merged.to_string_lossy().into_owned();
+        let video = video_only.to_string_lossy().into_owned();
+        let source = test_source_path().to_string_lossy().into_owned();
+
+        // Positive offset: shift re-encoded video forward to match source tracks.
+        let mut positive = default_config();
+        positive.source_start_time = Some(5.0);
+        assert_eq!(
+            positive.build_mkvmerge_args(&video_only, &merged),
+            [
+                "--quiet",
+                "--output",
+                &output,
+                "--no-global-tags",
+                "--default-track-flag",
+                "0:yes",
+                "--sync",
+                "0:5000",
+                &video,
+                "--no-video",
+                &source,
+            ]
+        );
+
+        // Negative offset: shift copied source tracks forward rather than dropping video frames.
+        let mut negative = default_config();
+        negative.source_start_time = Some(-0.025);
+        assert_eq!(
+            negative.build_mkvmerge_args(&video_only, &merged),
+            [
+                "--quiet",
+                "--output",
+                &output,
+                "--no-global-tags",
+                "--default-track-flag",
+                "0:yes",
+                &video,
+                "--no-video",
+                "--sync",
+                "-1:25",
+                &source,
+            ]
+        );
+
+        // Zero, sub-millisecond, or non-finite offsets omit --sync.
+        for start in [Some(0.0), Some(0.0004), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut config = default_config();
+            config.source_start_time = start;
+            let args = config.build_mkvmerge_args(&video_only, &merged);
+            assert!(!args.contains(&"--sync".to_string()), "{start:?}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn mkvmerge_sync_applies_to_matroska_and_skips_normalized_containers() {
+        let mkv = parse_mkvmerge_identification(
+            br#"{
+                "container": {"recognized": true, "supported": true, "type": "Matroska"},
+                "tracks": [
+                    {"id": 0, "type": "video", "properties": {"minimum_timestamp": 5500000000}},
+                    {"id": 1, "type": "audio", "properties": {"minimum_timestamp": 5000000000}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_mkvmerge_sync_ms(Some(5.0), &mkv), 5000);
+        // Direct callers without format.start_time fall back to minimum_timestamp.
+        assert_eq!(resolve_mkvmerge_sync_ms(None, &mkv), 5000);
+
+        // Containers whose timestamps mkvmerge resets to 0 must not receive --sync.
+        for container_type in ["MP4/QuickTime", "MPEG transport stream", "Flash Video"] {
+            let json = format!(
+                r#"{{"container": {{"recognized": true, "supported": true, "type": "{container_type}"}}}}"#
+            );
+            let parsed = parse_mkvmerge_identification(json.as_bytes()).unwrap();
+            assert_eq!(
+                resolve_mkvmerge_sync_ms(Some(6.377), &parsed),
+                0,
+                "{container_type}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkvmerge_plan_passes_resolved_sync_offset_to_mkvmerge_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let mkvmerge = fake_ffmpeg(
+            dir.path(),
+            "mkvmerge-sync",
+            &format!(
+                r#"if [ "$1" = --identify ]; then
+  printf '{{"container": {{"recognized": true, "supported": true, "type": "Matroska"}}}}'
+  exit 0
+fi
+printf '%s\n' "$@" > '{args}'
+while [ $# -gt 0 ]; do [ "$1" = --output ] && out="$2"; shift; done
+printf merged > "$out""#,
+                args = args_file.display(),
+            ),
+        );
+        let ffmpeg = fake_ffmpeg(
+            dir.path(),
+            "ffmpeg",
+            r#"for arg in "$@"; do out="$arg"; done; cat > "$out""#,
+        );
+
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode - AI.mkv");
+        config.width = 4;
+        config.height = 2;
+        config.source_start_time = Some(5.0);
+
+        let plan = MuxPlan::for_config_with(&config, &mkvmerge).unwrap();
+        let mut encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
+        encoder
+            .write_frame(&vec![7_u8; config.frame_size()])
+            .unwrap();
+        encoder.finish().unwrap();
+
+        let args: Vec<String> = std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--sync" && window[1] == "0:5000"),
+            "expected --sync 0:5000 in mkvmerge args: {args:?}"
+        );
+    }
+
+    #[test]
+    fn tool_arguments_keep_option_like_relative_paths_as_paths() {
+        // Given: an operator-typed source and an output folder whose names
+        // start like options.
+        let mut config = default_config();
+        config.source_path = PathBuf::from("@episode.mkv");
+        let video_only = Path::new("-out/.episode.x.videnoa-video.mkv");
+        let merged = Path::new("-out/.episode.y.videnoa-mux.mkv");
+
+        // When: the mkvmerge and FFmpeg arguments are built.
+        let mkvmerge = config.build_mkvmerge_args(video_only, merged);
+        let ffmpeg = config.build_staged_ffmpeg_args(video_only);
+
+        // Then: every positional path is anchored at the working directory
+        // (joined with the platform separator, so `.\` on Windows).
+        let anchored = |path: &str| Path::new(".").join(path).to_string_lossy().into_owned();
+        assert!(mkvmerge.contains(&anchored("@episode.mkv")), "{mkvmerge:?}");
+        assert!(
+            mkvmerge.contains(&anchored("-out/.episode.x.videnoa-video.mkv")),
+            "{mkvmerge:?}"
+        );
+        assert_eq!(
+            ffmpeg.last(),
+            Some(&anchored("-out/.episode.x.videnoa-video.mkv"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkvmerge_identifies_an_option_like_source_by_its_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkvmerge = fake_ffmpeg(
+            dir.path(),
+            "mkvmerge-path-check",
+            r#"case "$4" in
+                 ./@*) printf '{"container": {"recognized": true, "supported": true}}' ;;
+                 *) echo "unexpected source argument $4" >&2; exit 2 ;;
+               esac"#,
+        );
+        let mut config = default_config();
+        config.source_path = PathBuf::from("@episode.mkv");
+        config.output_path = dir.path().join("out.mkv");
+
+        let plan = MuxPlan::for_config_with(&config, &mkvmerge).unwrap();
+
+        assert!(matches!(plan, MuxPlan::Mkvmerge { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_stops_a_running_mkvmerge() {
+        // Given: an mkvmerge that would take 30 s, and a job cancelled
+        // shortly after the mux starts.
+        let dir = tempfile::tempdir().unwrap();
+        let mkvmerge = fake_ffmpeg(dir.path(), "mkvmerge-slow", "exec sleep 30");
+        let mut config = default_config();
+        config.output_path = dir.path().join("out.mkv");
+        let video_only = config.reserve_temp_beside_output("video", "mkv").unwrap();
+        let video_only_path = video_only.to_path_buf();
+        let started = std::time::Instant::now();
+        let cancelled = || started.elapsed() > Duration::from_millis(200);
+
+        // When: the mux runs.
+        let outcome =
+            mux_with_mkvmerge(&mut mkvmerge(), &config, video_only, 0, &cancelled).unwrap();
+
+        // Then: mkvmerge is stopped promptly and nothing is published.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the mux ran for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(!config.output_path.exists());
+        assert!(!video_only_path.exists(), "the discarded encode is removed");
     }
 
     #[test]
@@ -2190,6 +2716,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         let plan = MuxPlan::Mkvmerge {
             video_only,
             command: Box::new(mkvmerge()),
+            sync_offset_ms: 0,
         };
         let encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
         (config, encoder, video_only_path)
@@ -2262,18 +2789,13 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             std::fs::read(&config.output_path).unwrap(),
             b"earlier output"
         );
-        let video_only_name = video_only.file_name().unwrap().to_string_lossy();
-        assert_eq!(temp_files_in(dir.path()), [video_only_name.as_ref()]);
+        let kept = kept_path(&video_only);
+        let kept_name = kept.file_name().unwrap().to_string_lossy();
+        assert_eq!(temp_files_in(dir.path()), [kept_name.as_ref()]);
         assert!(message.contains("Error: disk full"), "{message}");
         assert!(message.contains("exit status: 2"), "{message}");
-        assert!(
-            message.contains(&*video_only.to_string_lossy()),
-            "{message}"
-        );
-        assert_eq!(
-            std::fs::read(&video_only).unwrap().len(),
-            config.frame_size()
-        );
+        assert!(message.contains(&*kept.to_string_lossy()), "{message}");
+        assert_eq!(std::fs::read(&kept).unwrap().len(), config.frame_size());
     }
 
     #[cfg(unix)]
@@ -2290,6 +2812,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         let plan = MuxPlan::Mkvmerge {
             video_only,
             command: Box::new(std::process::Command::new(dir.path().join("missing"))),
+            sync_offset_ms: 0,
         };
         let ffmpeg = fake_ffmpeg(
             dir.path(),
@@ -2306,15 +2829,10 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         drop(encoder);
 
         // Then: the encoded video survives and the error says where it is.
+        let kept = kept_path(&video_only_path);
         assert!(message.contains("failed to run mkvmerge"), "{message}");
-        assert!(
-            message.contains(&*video_only_path.to_string_lossy()),
-            "{message}"
-        );
-        assert_eq!(
-            std::fs::read(&video_only_path).unwrap().len(),
-            config.frame_size()
-        );
+        assert!(message.contains(&*kept.to_string_lossy()), "{message}");
+        assert_eq!(std::fs::read(&kept).unwrap().len(), config.frame_size());
     }
 
     #[test]
@@ -2450,6 +2968,73 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             std::fs::read(&config.output_path).unwrap(),
             b"earlier output"
         );
+        assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mkv_cancelled_before_finish_skips_mkvpropedit_and_discards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, mut encoder) = direct_encoder(dir.path(), "Episode - AI.mkv");
+        encoder
+            .write_frame(&vec![9_u8; config.frame_size()])
+            .unwrap();
+
+        let marker = dir.path().join("mkvpropedit-ran");
+        let mkvpropedit = fake_ffmpeg(
+            dir.path(),
+            "mkvpropedit",
+            &format!("touch '{}'", marker.display()),
+        );
+        let cancelled = AtomicBool::new(true);
+
+        let outcome = encoder
+            .finish_unless_cancelled_with(&cancelled, mkvpropedit)
+            .unwrap();
+
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(!marker.exists(), "mkvpropedit must not run when cancelled");
+        assert!(!config.output_path.exists());
+        assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_during_ffmpeg_finalize_stops_child_without_waiting_for_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = default_config();
+        config.output_path = dir.path().join("Episode - AI.mp4");
+        config.width = 4;
+        config.height = 2;
+        let ffmpeg = fake_ffmpeg(
+            dir.path(),
+            "ffmpeg",
+            r#"for arg in "$@"; do out="$arg"; done; cat > "$out"; exec sleep 5"#,
+        );
+        let plan = MuxPlan::direct(&config).unwrap();
+        let mut encoder = VideoEncoder::spawn_with(&config, ffmpeg(), plan).unwrap();
+        encoder
+            .write_frame(&vec![9_u8; config.frame_size()])
+            .unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancelled);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = encoder.finish_unless_cancelled(&cancelled).unwrap();
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+
+        assert_eq!(outcome, SinkFinish::Discarded);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "finish_unless_cancelled waited {elapsed:?} instead of stopping FFmpeg on cancel"
+        );
+        assert!(!config.output_path.exists());
         assert_eq!(temp_files_in(dir.path()), Vec::<String>::new());
     }
 
@@ -2719,6 +3304,9 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             nvenc_preset: None,
             x265_preset: None,
             output_scales: Vec::new(),
+            staging_owner: None,
+            staged_output_hook: None,
+            source_start_time: info.format_start_time,
         };
 
         let mut encoder = VideoEncoder::new(&config).unwrap();
@@ -2798,6 +3386,9 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
                 nvenc_preset: None,
                 x265_preset: None,
                 output_scales: Vec::new(),
+                staging_owner: None,
+                staged_output_hook: None,
+                source_start_time: None,
             };
             let mut encoder = VideoEncoder::new(&config).unwrap();
             let rgb = quadrant_frame(width as usize, height as usize);
@@ -2892,6 +3483,9 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             nvenc_preset: None,
             x265_preset: Some("ultrafast".to_string()),
             output_scales: Vec::new(),
+            staging_owner: None,
+            staged_output_hook: None,
+            source_start_time: None,
         };
         let mut encoder = VideoEncoder::new(&config).unwrap();
         std::thread::sleep(Duration::from_secs(3));
@@ -2969,6 +3563,142 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
     }
 
     #[test]
+    #[ignore = "requires ffmpeg, ffprobe and mkvmerge; run with the repository bin/ on PATH"]
+    fn mkv_output_preserves_source_start_offset_alignment() {
+        use crate::nodes::video_input::{extract_metadata, run_ffprobe, VideoDecoder};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Matroska source whose video and audio start at 5.0 s.
+        let mkv_source = dir.path().join("offset_5s.mkv");
+        let status = crate::runtime::command_for("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:duration=2",
+                "-vf",
+                "setpts=PTS+5/TB",
+                "-af",
+                "asetpts=PTS+5/TB",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-copyts",
+            ])
+            .arg(&mkv_source)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create 5s-offset MKV source");
+
+        // 2. MPEG-TS source whose start offset is normalized by mkvmerge itself.
+        let ts_source = dir.path().join("offset_5s.ts");
+        let status = crate::runtime::command_for("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:duration=2",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-output_ts_offset",
+                "5.0",
+            ])
+            .arg(&ts_source)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create 5s-offset TS source");
+
+        for (label, source_path, pass_start_time) in [
+            ("mkv-with-format-start-time", &mkv_source, true),
+            ("mkv-from-identify-fallback", &mkv_source, false),
+            ("ts-with-format-start-time", &ts_source, true),
+        ] {
+            let probe = run_ffprobe(source_path).unwrap();
+            let (info, _) = extract_metadata(&probe, source_path).unwrap();
+            let output_path = dir.path().join(format!("out_{label}.mkv"));
+            let config = EncoderConfig {
+                source_path: source_path.clone(),
+                output_path: output_path.clone(),
+                codec: "libx264".to_string(),
+                crf: 30,
+                pixel_format: "yuv420p".to_string(),
+                width: info.width,
+                height: info.height,
+                fps: "24/1".to_string(),
+                bit_depth: info.bit_depth,
+                cq_value: None,
+                nvenc_preset: None,
+                x265_preset: Some("ultrafast".to_string()),
+                output_scales: Vec::new(),
+                staging_owner: None,
+                staged_output_hook: None,
+                source_start_time: pass_start_time.then_some(info.format_start_time).flatten(),
+            };
+            let decoder = VideoDecoder::new(source_path, &info, None).unwrap();
+            let mut encoder = VideoEncoder::new(&config).unwrap();
+            for frame in decoder {
+                let Frame::CpuRgb { data, .. } = frame.unwrap() else {
+                    panic!("expected CpuRgb frame");
+                };
+                encoder.write_frame(&data).unwrap();
+            }
+            encoder.finish().unwrap();
+
+            let probed = probe_json(
+                &output_path,
+                &[
+                    "-count_packets",
+                    "-show_entries",
+                    "stream=codec_type,start_time,nb_read_packets",
+                ],
+            );
+            let streams = probed["streams"].as_array().unwrap();
+            let video = streams
+                .iter()
+                .find(|s| s["codec_type"].as_str() == Some("video"))
+                .unwrap();
+            let audio = streams
+                .iter()
+                .find(|s| s["codec_type"].as_str() == Some("audio"))
+                .unwrap();
+            let video_start: f64 = video["start_time"].as_str().unwrap().parse().unwrap();
+            let audio_start: f64 = audio["start_time"].as_str().unwrap().parse().unwrap();
+            let audio_packets: u64 = audio["nb_read_packets"].as_str().unwrap().parse().unwrap();
+
+            assert!(
+                audio_packets > 50,
+                "{label}: expected copied audio packets, got {audio_packets}"
+            );
+            assert!(
+                (audio_start - video_start).abs() < 0.05,
+                "{label}: video starts at {video_start:.3}s while audio starts at {audio_start:.3}s"
+            );
+        }
+    }
+
+    #[test]
     fn test_add_mkv_statistics_tags_skips_non_mkv() {
         let tmp = tempfile::NamedTempFile::with_suffix(".mp4").unwrap();
         add_mkv_statistics_tags(tmp.path());
@@ -2978,6 +3708,51 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
     fn test_add_mkv_statistics_tags_handles_missing_tool() {
         let tmp = tempfile::NamedTempFile::with_suffix(".mkv").unwrap();
         add_mkv_statistics_tags(tmp.path());
+    }
+
+    #[test]
+    fn staged_output_hook_records_target_and_temp_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mkv");
+        std::fs::write(&source, b"synthetic source").unwrap();
+        let output = dir.path().join("computed").join("Episode 01.mkv");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+
+        let recorded: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&recorded);
+        let hook = StagedOutputHook::new(move |path| {
+            seen.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        });
+
+        let mut node = VideoOutputNode::new();
+        let ctx = ExecutionContext {
+            staged_output_hook: Some(hook.clone()),
+            ..ExecutionContext::default()
+        };
+        let inputs = HashMap::from([
+            ("source_path".to_string(), PortData::Path(source.clone())),
+            ("output_path".to_string(), PortData::Path(output.clone())),
+        ]);
+        node.execute(&inputs, &ctx).unwrap();
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            std::slice::from_ref(&output)
+        );
+
+        recorded.lock().unwrap().clear();
+        let mut config = default_config();
+        config.source_path = source;
+        config.output_path = output.clone();
+        config.staging_owner = Some("job-42".to_string());
+        config.staged_output_hook = Some(hook);
+
+        let staged = config.reserve_temp_beside_output("video", "mkv").unwrap();
+        let paths = recorded.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], output);
+        assert_eq!(paths[1], staged.to_path_buf());
+        assert!(staged.exists());
     }
 
     fn test_source_path() -> PathBuf {

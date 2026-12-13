@@ -14,22 +14,30 @@ impl StringTemplateNode {
         Self { num_input: 0 }
     }
 
-    pub fn from_params(params: &HashMap<String, serde_json::Value>) -> Self {
-        let num_input = params
-            .get("num_input")
-            .and_then(serde_json::Value::as_i64)
-            .map(|v| v.max(0) as usize)
-            .unwrap_or(0);
+    /// Every input becomes a port when the node is created, so a huge count
+    /// would exhaust memory before any limit on jobs applies.
+    pub const MAX_NUM_INPUT: usize = 64;
 
-        Self { num_input }
+    pub fn from_params(params: &HashMap<String, serde_json::Value>) -> Result<Self> {
+        let num_input = match params.get("num_input").and_then(serde_json::Value::as_i64) {
+            Some(value) => Self::parse_num_input(value.max(0))?,
+            None => 0,
+        };
+
+        Ok(Self { num_input })
     }
 
     fn parse_num_input(value: i64) -> Result<usize> {
         if value < 0 {
             bail!("StringTemplate: num_input must be >= 0, got {value}");
         }
-
-        Ok(value as usize)
+        match usize::try_from(value) {
+            Ok(count) if count <= Self::MAX_NUM_INPUT => Ok(count),
+            _ => bail!(
+                "StringTemplate: num_input must be at most {}, got {value}",
+                Self::MAX_NUM_INPUT
+            ),
+        }
     }
 }
 
@@ -143,6 +151,14 @@ fn render_template_v1(
                 let end = cursor + 1 + end_rel;
                 let token = &template[cursor + 1..end];
 
+                // Another `{` opens before this one closes, as in a JSON body
+                // like `{"file": "{str0}"}`: this `{` is literal text.
+                if token.contains('{') {
+                    result.push('{');
+                    cursor += 1;
+                    continue;
+                }
+
                 if let Some(index) = parse_placeholder_index(token) {
                     let port_name = format!("str{index}");
 
@@ -217,7 +233,7 @@ mod tests {
         let mut params = HashMap::new();
         params.insert("num_input".to_string(), serde_json::json!(3));
 
-        let node = StringTemplateNode::from_params(&params);
+        let node = StringTemplateNode::from_params(&params).unwrap();
         let ports = node.input_ports();
 
         assert_eq!(ports[0].name, "num_input");
@@ -229,6 +245,23 @@ mod tests {
 
         let dynamic: Vec<&str> = ports[3..].iter().map(|p| p.name.as_str()).collect();
         assert_eq!(dynamic, vec!["str0", "str1", "str2"]);
+    }
+
+    #[test]
+    fn test_num_input_above_the_limit_is_rejected() {
+        let params = HashMap::from([(
+            "num_input".to_string(),
+            serde_json::json!(StringTemplateNode::MAX_NUM_INPUT as i64 + 1),
+        )]);
+        let error = StringTemplateNode::from_params(&params).err().unwrap();
+        assert!(error.to_string().contains("at most 64"), "{error}");
+
+        let params = HashMap::from([("num_input".to_string(), serde_json::json!(i64::MAX))]);
+        assert!(StringTemplateNode::from_params(&params).is_err());
+
+        let mut node = StringTemplateNode::new();
+        let inputs = HashMap::from([("num_input".to_string(), PortData::Int(1_000_000))]);
+        assert!(node.execute(&inputs, &ExecutionContext::default()).is_err());
     }
 
     #[test]
@@ -336,6 +369,30 @@ mod tests {
         match outputs.get("value") {
             Some(PortData::Str(value)) => assert_eq!(value, "prefix-A-{str1}"),
             _ => panic!("expected rendered string output"),
+        }
+    }
+
+    #[test]
+    fn test_placeholder_inside_literal_braces_is_substituted() {
+        for strict in [true, false] {
+            let mut node = StringTemplateNode::new();
+            let inputs = HashMap::from([
+                ("num_input".to_string(), PortData::Int(1)),
+                (
+                    "template".to_string(),
+                    PortData::Str(r#"{"file": "{str0}"}"#.to_string()),
+                ),
+                ("strict".to_string(), PortData::Bool(strict)),
+                ("str0".to_string(), PortData::Str("a.mkv".to_string())),
+            ]);
+
+            let outputs = node
+                .execute(&inputs, &ExecutionContext::default())
+                .expect("a JSON body with a placeholder should render");
+            match outputs.get("value") {
+                Some(PortData::Str(value)) => assert_eq!(value, r#"{"file": "a.mkv"}"#),
+                _ => panic!("expected rendered string output"),
+            }
         }
     }
 

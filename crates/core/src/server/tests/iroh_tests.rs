@@ -330,3 +330,81 @@ async fn iroh_relay_settings_are_validated_and_restart_the_endpoint() -> anyhow:
     http_server.abort();
     Ok(())
 }
+
+/// Changing settings or removing the password tears iroh down, and with it
+/// the tunnel the request came through, so both are refused over iroh.
+#[tokio::test]
+async fn iroh_refuses_settings_and_password_removal_through_the_tunnel() -> anyhow::Result<()> {
+    let state = test_state();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = app_router(state.clone());
+    let http_server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let http = reqwest::Client::new();
+    // Deliberately synthetic credential, isolated from production state.
+    let password = "iroh teardown test worker password";
+    let created = http
+        .put(format!("{url}/api/auth/password"))
+        .header("Origin", &url)
+        .json(&serde_json::json!({"password": password, "password_confirmation": password}))
+        .send()
+        .await?;
+    assert!(created.status().is_success());
+    let mut config = state.inner.config.read().await.clone();
+    config.iroh.enabled = true;
+    config.iroh.relay_urls = vec!["http://127.0.0.1:9".into()];
+    let enabled = http
+        .put(format!("{url}/api/config"))
+        .bearer_auth(password)
+        .json(&config)
+        .send()
+        .await?;
+    assert!(enabled.status().is_success(), "{}", enabled.text().await?);
+    let addr = state.iroh_addr().await.expect("endpoint running");
+    let client_root = tempfile::tempdir()?;
+    let client =
+        videnoa_transport::Client::open(client_root.path(), &videnoa_transport::Network::default())
+            .await?;
+
+    config.iroh.relay_urls = vec!["http://127.0.0.1:10".into()];
+    let body = serde_json::to_string(&config)?;
+    for request in [
+        format!(
+            "PUT /api/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {password}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        format!(
+            "DELETE /api/auth/password HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {password}\r\nConnection: close\r\n\r\n"
+        ),
+    ] {
+        let mut stream = client.tunnel(addr.clone(), password).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await??;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+
+    assert_eq!(
+        state.iroh_relays().await.expect("endpoint running"),
+        ["http://127.0.0.1:9/"]
+    );
+    assert!(state.iroh_password_enabled().unwrap());
+    client.shutdown().await;
+    state.shutdown_iroh().await;
+    http_server.abort();
+    Ok(())
+}

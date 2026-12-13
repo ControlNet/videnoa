@@ -3,47 +3,54 @@ members = ["crates/core", "crates/app", "crates/desktop", "crates/controller", "
 resolver = "2"
 
 [workspace.package]
-version = "0.1.11"
-rust-version = "1.98.0"
+version = "0.1.12"
+rust-version = "1.100.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 videnoa-transport = { path = "crates/transport" }
 videnoa-protocol = { path = "crates/protocol" }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "cuda", "tensorrt", "ndarray", "load-dynamic", "half", "api-23"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "cuda", "tensorrt", "ndarray", "load-dynamic", "half", "api-23"] }
 half = "2"
 ndarray = "0.17"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 petgraph = { version = "0.8", features = ["serde-1"] }
 anyhow = "1"
-argon2 = "0.5.3"
-base64 = "0.22.1"
-cap-fs-ext = "=3.4.2"
-cap-std = "=3.4.2"
+argon2 = "0.6.0"
+base64 = "0.23.1"
+cap-fs-ext = "=4.0.3"
+cap-std = "=4.0.3"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tracing-appender = "0.2"
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-sha2 = "0.10"
+sha2 = "0.11"
+hex = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 dashmap = "6"
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.7", features = ["cors", "fs"] }
 tower = { version = "0.5", features = ["util"] }
 chrono = { version = "0.4", features = ["serde"] }
 tokio-util = "0.7"
-reqwest = { version = "0.12", features = ["json", "blocking"] }
-rustix = { version = "=0.38.44", features = ["fs"] }
-rand_core = { version = "0.6.4", features = ["getrandom"] }
+# Default features use rustls (aws-lc-rs) with the platform certificate
+# verifier; no OpenSSL or native-tls.
+reqwest = { version = "=0.13.5", features = ["json", "blocking", "query"] }
+# Only to turn on prefer-post-quantum, which reqwest leaves off: the
+# aws-lc-rs provider then offers X25519MLKEM768 first. Every crate that
+# builds a reqwest client lists it, so per-package builds keep the feature.
+rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
+rustix = { version = "1.1", features = ["fs"] }
+getrandom = "0.4"
 rayon = "1"
-rpassword = "=7.3.1"
 url = { version = "2", features = ["serde"] }
-rust-embed = "=8.11.0"
+rust-embed = "=8.14.0"
 mime_guess = "2"
 percent-encoding = "2"
 figment = { version = "0.10", features = ["env", "toml"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 subtle = "2.6.1"

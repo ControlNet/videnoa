@@ -1,18 +1,20 @@
 use chrono::{DateTime, Utc};
 
-use crate::domain::{FailureCode, FailureStage, RemoteJobId, TaskStatus};
+use crate::domain::{FailureCode, FailureStage, RemoteJobId, RemotePath, TaskStatus};
 use crate::lifecycle::{
     AdvanceCommand, DurableAction, LifecycleErrorCode, LifecycleFailure, LifecycleService,
     SubmissionCancellationReconciliation, SubmissionEvidence,
 };
 use crate::persistence::{AttemptRecord, TaskRecord};
-use crate::remote::{FileApiPath, JobStatus, VidenoaClientError};
+use crate::remote::{FileApiPath, JobStatus, RunReceipt, VidenoaClientError};
 
 use super::paths::{remote_paths, submission_params};
 use super::submission_ownership::SubmissionOwnership;
 use super::{
     AssignedWorker, Reconciler, RecoveryCommandKind, RecoveryError, RecoveryReport, StagePermit,
 };
+
+const NO_REMOTE_PATHS: &str = "durable attempt is missing its remote paths";
 
 impl Reconciler {
     pub(super) async fn reconcile_submission(
@@ -57,6 +59,12 @@ impl Reconciler {
                 .current_attempt(task.id)
                 .await?
                 .ok_or(RecoveryError::MissingAttempt)?;
+            // A cancel landed after StartSubmission: the next pass reconciles
+            // it without submitting.
+            if task.cancel_requested_at.is_some() {
+                report.defer(task.id);
+                return Ok(());
+            }
         } else {
             self.checkpoint(crate::scheduler::TransferCheckpointPoint::BeforeRemoteSubmit)
                 .await;
@@ -65,7 +73,11 @@ impl Reconciler {
             report.defer(task.id);
             return Ok(());
         }
-        let (input, output) = remote_paths(&attempt)?;
+        let Some((input, output)) = remote_paths(&attempt) else {
+            return self
+                .fail_ambiguous(&task, Some(&attempt), NO_REMOTE_PATHS, now, stage, report)
+                .await;
+        };
         let submitted = match worker
             .client
             .run(
@@ -103,7 +115,7 @@ impl Reconciler {
         drop(write);
         if let Err(error) = persisted {
             if error.code() == LifecycleErrorCode::Conflict {
-                self.retry_submission(&attempt, now, stage, &error).await?;
+                self.release_submission_claim(&attempt, now, stage).await?;
                 report.defer(task.id);
                 return Ok(());
             }
@@ -129,10 +141,18 @@ impl Reconciler {
                     .await
             }
             TaskStatus::Processing => {
-                let remote_job_id = attempt
-                    .attempt
-                    .remote_job_id
-                    .ok_or(RecoveryError::MissingRemoteEvidence)?;
+                let Some(remote_job_id) = attempt.attempt.remote_job_id else {
+                    return self
+                        .fail_ambiguous(
+                            &task,
+                            Some(&attempt),
+                            "durable attempt is missing remote submission evidence",
+                            now,
+                            stage,
+                            report,
+                        )
+                        .await;
+                };
                 match stop_remote_job(worker, remote_job_id).await {
                     Ok(true) => {}
                     // Its files stay until the job stops using them.
@@ -181,37 +201,12 @@ impl Reconciler {
             report.defer(task.id);
             return Ok(());
         }
-        let (input, output) = remote_paths(&attempt)?;
-        // A protocol-2 Worker says whether the submission was accepted
-        // without creating a job. An older one is asked by resubmitting
-        // with the same key, which creates the job if it was not.
-        let lookup = if worker.protocol >= 2 {
-            worker
-                .client
-                .job_by_submission_key(attempt.attempt.submission_key)
-                .await
-                .map_err(|error| {
-                    // Only the lookup's NotFound proves no job exists; a
-                    // rejected lookup says nothing about the submission.
-                    if let VidenoaClientError::ClientStatus { status, .. } = error {
-                        if !error.is_worker_level() {
-                            return VidenoaClientError::UnexpectedStatus { status };
-                        }
-                    }
-                    error
-                })
-        } else {
-            worker
-                .client
-                .run(
-                    &task.request.workflow,
-                    attempt.attempt.submission_key,
-                    &submission_params(input, output),
-                )
-                .await
-                .map(|submitted| submitted.receipt)
+        let Some((input, output)) = remote_paths(&attempt) else {
+            return self
+                .fail_ambiguous(&task, Some(&attempt), NO_REMOTE_PATHS, now, stage, report)
+                .await;
         };
-        let reconciliation = match lookup {
+        let reconciliation = match lookup_submission(worker, &task, &attempt, input, output).await {
             Ok(receipt) => SubmissionCancellationReconciliation::Accepted(SubmissionEvidence {
                 remote_job_id: receipt.id,
                 remote_input_path: input.clone(),
@@ -284,6 +279,20 @@ impl Reconciler {
             .current_attempt(task.id)
             .await?
             .ok_or(RecoveryError::MissingAttempt)?;
+        if task.status.is_terminal() {
+            report.push(task.id, RecoveryCommandKind::Terminal);
+            return Ok(());
+        }
+        if crate::lifecycle::Lifecycle::cancellation(task.status).is_err()
+            || task.cancel_requested_at.is_none()
+            || crate::lifecycle::Lifecycle::destination(
+                task.status,
+                crate::lifecycle::CommandKind::FinishCancellation,
+            )
+            .is_err()
+        {
+            return Err(RecoveryError::Conflict);
+        }
         self.finish_cancellation(task, attempt, worker, now, stage, report)
             .await
     }
@@ -343,6 +352,43 @@ impl Reconciler {
         report.push(task.id, RecoveryCommandKind::Terminal);
         Ok(())
     }
+}
+
+/// Asks the worker whether the attempt's submission was accepted. A
+/// protocol-2 Worker answers without creating a job. An older one is asked
+/// by resubmitting with the same key, which creates the job if it was not.
+async fn lookup_submission(
+    worker: &AssignedWorker,
+    task: &TaskRecord,
+    attempt: &AttemptRecord,
+    input: &RemotePath,
+    output: &RemotePath,
+) -> Result<RunReceipt, VidenoaClientError> {
+    if worker.protocol < 2 {
+        return worker
+            .client
+            .run(
+                &task.request.workflow,
+                attempt.attempt.submission_key,
+                &submission_params(input, output),
+            )
+            .await
+            .map(|submitted| submitted.receipt);
+    }
+    worker
+        .client
+        .job_by_submission_key(attempt.attempt.submission_key)
+        .await
+        .map_err(|error| {
+            // Only the lookup's NotFound proves no job exists; a rejected
+            // lookup says nothing about the submission.
+            if let VidenoaClientError::ClientStatus { status, .. } = error {
+                if !error.is_worker_level() {
+                    return VidenoaClientError::UnexpectedStatus { status };
+                }
+            }
+            error
+        })
 }
 
 /// Cancels a remote job and reports whether the worker has stopped it. A

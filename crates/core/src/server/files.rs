@@ -13,7 +13,7 @@ use videnoa_protocol::{FileStatResponse, UploadResponse};
 
 use super::{AppError, AppState};
 
-mod path;
+pub(crate) mod path;
 
 use path::{resolve_workspace_path, PathRequirement};
 
@@ -43,6 +43,9 @@ pub(super) async fn upload_file(
         PathRequirement::AllowMissing,
     )
     .await?;
+    let parent = resolved.absolute.parent().ok_or_else(|| {
+        AppError::BadRequest("file path must have a parent directory".to_string())
+    })?;
     match tokio::fs::symlink_metadata(&resolved.absolute).await {
         Ok(metadata) if metadata.is_dir() => {
             return Err(AppError::BadRequest(format!(
@@ -60,14 +63,8 @@ pub(super) async fn upload_file(
     // Stream into a hidden file beside the target and move it into place only
     // once the whole body has arrived, so a broken upload leaves any earlier
     // file intact. The staging file is removed if anything fails.
-    let file_name = resolved
-        .absolute
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let prefix = format!(".{file_name}.");
     let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix).suffix(".videnoa-upload");
+    builder.prefix(".videnoa-upload.").suffix(".videnoa-upload");
     // Give the upload the umask-based mode of any new file rather than a temp
     // file's owner-only one.
     #[cfg(unix)]
@@ -90,7 +87,11 @@ pub(super) async fn upload_file(
         .flush()
         .await
         .map_err(|error| io_error("flush upload", &resolved.absolute, error))?;
-    drop(writer);
+    writer
+        .into_inner()
+        .sync_all()
+        .await
+        .map_err(|error| io_error("sync upload", &resolved.absolute, error))?;
 
     staged
         .persist(&resolved.absolute)
@@ -126,6 +127,8 @@ pub(super) async fn get_file_or_stat(
 
     let resolved =
         resolve_workspace_path(workspace_root, &relative_path, PathRequirement::Existing).await?;
+    // Check the type before opening: opening a FIFO blocks until a writer
+    // appears, and opening a directory fails on Windows.
     let metadata = tokio::fs::metadata(&resolved.absolute)
         .await
         .map_err(|error| io_error("read download metadata", &resolved.absolute, error))?;
@@ -135,10 +138,22 @@ pub(super) async fn get_file_or_stat(
             resolved.relative
         )));
     }
-
+    // Take the length from the opened handle, so a file replaced after the
+    // check is not served with a stale length.
     let file = tokio::fs::File::open(&resolved.absolute)
         .await
         .map_err(|error| io_error("open download", &resolved.absolute, error))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|error| io_error("read download metadata", &resolved.absolute, error))?;
+    if !metadata.is_file() {
+        return Err(AppError::BadRequest(format!(
+            "download path is not a file: {}",
+            resolved.relative
+        )));
+    }
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")

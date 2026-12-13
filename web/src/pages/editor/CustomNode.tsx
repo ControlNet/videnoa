@@ -51,6 +51,7 @@ import {
 } from '@/stores/node-definitions-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import {
+  MAX_STRING_TEMPLATE_INPUTS,
   type NodeParamValue,
   type NodeTypeName,
   PORT_COLORS,
@@ -81,16 +82,25 @@ const ICON_REGISTRY: Record<string, React.ComponentType<{ className?: string }>>
 
 let cachedModels: ModelEntry[] | null = null;
 let fetchPromise: Promise<void> | null = null;
+let activeModelCacheSubscribers = 0;
+let cacheGeneration = 0;
 
 function ensureCache(): Promise<void> {
   if (cachedModels !== null) return Promise.resolve();
   if (fetchPromise) return fetchPromise;
+  const generation = cacheGeneration;
   fetchPromise = listModels()
     .then((models) => {
-      cachedModels = models;
+      if (generation === cacheGeneration) {
+        cachedModels = models;
+      }
     })
     .catch(() => {
-      cachedModels = [];
+      // Leave the cache empty so the next node to mount asks again: a
+      // failure here is usually a Worker restart, not "no models".
+      if (generation === cacheGeneration) {
+        fetchPromise = null;
+      }
     });
   return fetchPromise;
 }
@@ -104,9 +114,22 @@ function useModelCache(): { models: ModelEntry[]; defaultBackend: string } {
   const [models, setModels] = useState<ModelEntry[]>(cachedModels ?? []);
 
   useEffect(() => {
+    let cancelled = false;
+    activeModelCacheSubscribers += 1;
     ensureCache().then(() => {
-      setModels(cachedModels ?? []);
+      if (!cancelled) {
+        setModels(cachedModels ?? []);
+      }
     });
+    return () => {
+      cancelled = true;
+      activeModelCacheSubscribers -= 1;
+      if (activeModelCacheSubscribers === 0) {
+        cachedModels = null;
+        fetchPromise = null;
+        cacheGeneration += 1;
+      }
+    };
   }, []);
 
   return { models, defaultBackend: 'cuda' };
@@ -192,6 +215,92 @@ function paramText(value: NodeParamValue | undefined, fallback?: unknown): strin
   return typeof shown === 'object' ? JSON.stringify(shown) : String(shown);
 }
 
+const STRICT_INT_PATTERN = /^[+-]?\d+$/;
+const STRICT_FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseCommittedParamNumber(
+  portType: 'Int' | 'Float',
+  rawValue: string,
+): number | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed || /[eE.+-]$/.test(trimmed)) return null;
+  if (portType === 'Int') {
+    if (!STRICT_INT_PATTERN.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) return null;
+    return parsed === 0 ? 0 : parsed;
+  }
+  if (!STRICT_FLOAT_PATTERN.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return parsed === 0 ? 0 : parsed;
+}
+
+function NumericParamInput({
+  port,
+  value,
+  onCommit,
+}: {
+  port: PortDescriptor;
+  value: NodeParamValue | undefined;
+  onCommit: (nextValue: number | undefined) => void;
+}) {
+  const [draft, setDraft] = useState(() => paramText(value, port.default_value));
+  const [syncedValue, setSyncedValue] = useState(value);
+  const [pendingSelfCommit, setPendingSelfCommit] = useState<{
+    active: boolean;
+    value: number | undefined;
+  }>({ active: false, value: undefined });
+
+  if (value !== syncedValue) {
+    setSyncedValue(value);
+    if (pendingSelfCommit.active && value === pendingSelfCommit.value) {
+      setPendingSelfCommit({ active: false, value: undefined });
+    } else {
+      setPendingSelfCommit({ active: false, value: undefined });
+      setDraft(paramText(value, port.default_value));
+    }
+  }
+
+  return (
+    <Input
+      type="number"
+      value={draft}
+      step={port.port_type === 'Float' ? '0.01' : '1'}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw === '') {
+          if (port.default_value == null) {
+            if (value !== undefined) {
+              setPendingSelfCommit({ active: true, value: undefined });
+            } else {
+              setPendingSelfCommit({ active: false, value: undefined });
+            }
+            onCommit(undefined);
+          }
+          return;
+        }
+        const portType = port.port_type === 'Float' ? 'Float' : 'Int';
+        const parsed = parseCommittedParamNumber(portType, raw);
+        if (parsed !== null) {
+          if (parsed !== value) {
+            setPendingSelfCommit({ active: true, value: parsed });
+          } else {
+            setPendingSelfCommit({ active: false, value: undefined });
+          }
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        setPendingSelfCommit({ active: false, value: undefined });
+        setDraft(paramText(value, port.default_value));
+      }}
+      className="h-6 w-[80px] text-[10px] bg-background/50 border-border/50 px-1.5"
+    />
+  );
+}
+
 /** Params to set when a model is picked; SuperResolution follows the model's native scale. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function modelSelectionParams(
@@ -232,8 +341,8 @@ function ModelSelector({
     );
   }
 
-  const currentFilename = value.split('/').pop() ?? value;
-  const selectedModel = filtered.find((m) => m.filename === currentFilename || value.endsWith(m.filename));
+  const currentFilename = value.split(/[/\\]/).pop() ?? value;
+  const selectedModel = filtered.find((m) => m.filename === currentFilename);
 
   return (
     <Select
@@ -339,21 +448,10 @@ function ParamEditorControl({
 
   if (port.port_type === 'Int' || port.port_type === 'Float') {
     return (
-      <Input
-        type="number"
-        value={paramText(value, port.default_value)}
-        step={port.port_type === 'Float' ? '0.01' : '1'}
-        onChange={(e) => {
-          if (e.target.value === '') {
-            handleChange(undefined);
-            return;
-          }
-          const parsed = port.port_type === 'Float'
-            ? parseFloat(e.target.value)
-            : parseInt(e.target.value, 10);
-          if (!Number.isNaN(parsed)) handleChange(parsed);
-        }}
-        className="h-6 w-[80px] text-[10px] bg-background/50 border-border/50 px-1.5"
+      <NumericParamInput
+        port={port}
+        value={value}
+        onCommit={handleChange}
       />
     );
   }
@@ -441,7 +539,8 @@ function parseStringTemplateDynamicInputs(
   const raw = params.num_input;
   const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
   if (!Number.isFinite(parsed)) return [];
-  const count = Math.max(0, Math.floor(parsed));
+  // The worker refuses more than MAX_STRING_TEMPLATE_INPUTS inputs.
+  const count = Math.min(MAX_STRING_TEMPLATE_INPUTS, Math.max(0, Math.floor(parsed)));
   return Array.from({ length: count }, (_, index) => ({
     name: `str${String(index)}`,
     port_type: 'Str',
@@ -724,9 +823,10 @@ function CustomNodeComponent({ id, data }: NodeProps) {
   const desc = useDescriptor(nodeType);
   const runtimePreview = useJobStore((s) => s.runtimePreviewsByNodeId[id]);
   const removeNode = useWorkflowStore((s) => s.removeNode);
-  const updateNodeParams = useWorkflowStore((s) => s.updateNodeParams);
+  const refreshDerivedParams = useWorkflowStore((s) => s.refreshDerivedParams);
   const edges = useWorkflowStore((s) => s.edges);
 
+  const updateNodeInternals = useUpdateNodeInternals();
   const isWorkflowNode = nodeType === 'Workflow';
 
   const [interfaceInputs, setInterfaceInputs] = useState<WorkflowPort[]>(() =>
@@ -753,7 +853,7 @@ function CustomNodeComponent({ id, data }: NodeProps) {
         setInterfaceInputs(iface.inputs);
         setInterfaceOutputs(iface.outputs);
         if (workflowPath && typeof workflowPath === 'string') {
-          updateNodeParams(id, {
+          refreshDerivedParams(id, {
             interface_inputs: JSON.stringify(iface.inputs),
             interface_outputs: JSON.stringify(iface.outputs),
           });
@@ -767,26 +867,16 @@ function CustomNodeComponent({ id, data }: NodeProps) {
       });
 
     return () => { cancelled = true; };
-  }, [params.workflow_path, isWorkflowNode, id, updateNodeParams]);
+  }, [params.workflow_path, isWorkflowNode, id, refreshDerivedParams]);
 
   const isParamConnected = useCallback(
     (portName: string) => edges.some((e) => e.target === id && e.targetHandle === portName),
     [edges, id],
   );
 
-  if (!desc) {
-    return <UnsupportedNode id={id} nodeType={nodeType} params={params} />;
-  }
-
-  const accent = desc.accent_color;
-  const IconComp = ICON_REGISTRY[desc.icon];
-
-  const isWorkflowIO = nodeType === 'WorkflowInput' || nodeType === 'WorkflowOutput';
-  const dynamicPorts = isWorkflowIO ? parseDynamicPorts(params) : [];
-
-  const streamInputs = desc.inputs.filter((p) => isStreamPort(p));
-  const paramInputs = desc.inputs.filter((p) => !isStreamPort(p));
-  const stringTemplateInputs = nodeType === 'StringTemplate'
+  const streamInputs = desc ? desc.inputs.filter((p) => isStreamPort(p)) : [];
+  const paramInputs = desc ? desc.inputs.filter((p) => !isStreamPort(p)) : [];
+  const stringTemplateInputs = desc && nodeType === 'StringTemplate'
     ? parseStringTemplateDynamicInputs(params).filter(
       (dynamicPort) => !paramInputs.some((port) => port.name === dynamicPort.name),
     ).map<PortDescriptor>((dynamicPort) => ({
@@ -804,6 +894,35 @@ function CustomNodeComponent({ id, data }: NodeProps) {
     ? paramInputs.filter((port) => isVisibleVideoOutputPort(port, params))
     : paramInputs;
   const effectiveParamInputs = [...visibleParamInputs, ...stringTemplateInputs];
+
+  const handleSignature = desc
+    ? JSON.stringify({
+        in: [
+          ...streamInputs.map((p) => p.name),
+          ...(isWorkflowNode ? interfaceInputs.map((wp) => wp.name) : []),
+          ...effectiveParamInputs.map((p) => p.name),
+        ],
+        out: [
+          ...desc.outputs.map((p) => p.name),
+          ...(isWorkflowNode ? interfaceOutputs.map((wp) => wp.name) : []),
+        ],
+      })
+    : '';
+
+  useEffect(() => {
+    if (!handleSignature) return;
+    updateNodeInternals(id);
+  }, [handleSignature, id, updateNodeInternals]);
+
+  if (!desc) {
+    return <UnsupportedNode id={id} nodeType={nodeType} params={params} />;
+  }
+
+  const accent = desc.accent_color;
+  const IconComp = ICON_REGISTRY[desc.icon];
+
+  const isWorkflowIO = nodeType === 'WorkflowInput' || nodeType === 'WorkflowOutput';
+  const dynamicPorts = isWorkflowIO ? parseDynamicPorts(params) : [];
   // Params this worker's node does not declare (renamed or removed since the
   // workflow was saved) are ignored at run time, so show them.
   const knownParamNames = new Set([

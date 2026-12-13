@@ -55,14 +55,9 @@ impl PreviewSession {
     }
 
     pub(super) fn check_size(&self) -> Result<()> {
-        let mut size = 0_u64;
-        for entry in std::fs::read_dir(self.path())? {
-            size = size.saturating_add(entry?.metadata()?.len());
-            if size > MAX_SESSION_BYTES {
-                bail!("preview exceeds the 256 MiB session limit");
-            }
-        }
-        Ok(())
+        sum_entry_sizes(std::fs::read_dir(self.path())?, |entry| {
+            entry.metadata().map(|meta| meta.len())
+        })
     }
 
     pub(super) fn read(&self, filename: &str) -> Result<Vec<u8>> {
@@ -85,6 +80,31 @@ impl PreviewSession {
         }
         Ok(bytes)
     }
+}
+
+fn sum_entry_sizes<E, I, M>(entries: I, mut metadata_len: M) -> Result<()>
+where
+    I: IntoIterator<Item = std::io::Result<E>>,
+    M: FnMut(&E) -> std::io::Result<u64>,
+{
+    let mut size = 0_u64;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let len = match metadata_len(&entry) {
+            Ok(len) => len,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        size = size.saturating_add(len);
+        if size > MAX_SESSION_BYTES {
+            bail!("preview exceeds the 256 MiB session limit");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn valid_filename(filename: &str) -> bool {
@@ -381,6 +401,28 @@ mod tests {
         let file = File::create(session.path().join("frame_0001.png")).unwrap();
         file.set_len(MAX_SESSION_BYTES + 1).unwrap();
         assert!(session.check_size().is_err());
+    }
+
+    #[test]
+    fn check_size_ignores_entries_removed_mid_scan() {
+        let missing_entry: std::io::Result<&str> =
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let entries = vec![
+            Ok("gone_before_metadata"),
+            missing_entry,
+            Ok("healthy_file"),
+        ];
+        sum_entry_sizes(entries, |name| match *name {
+            "gone_before_metadata" => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            "healthy_file" => Ok(1024),
+            _ => unreachable!(),
+        })
+        .expect("NotFound entries must be skipped during preview size checks");
+
+        let denied = sum_entry_sizes([Ok("unreadable")], |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(denied.is_err(), "non-NotFound errors must still propagate");
     }
 
     #[tokio::test]

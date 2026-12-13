@@ -58,7 +58,7 @@ Environment variables:
 | Variable | When | Effect |
 |---|---|---|
 | `RUST_LOG` | Runtime | Console log filter (stderr). Default `warn,videnoa_controller=info`; an invalid value falls back to the default with a warning. |
-| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
+| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set to `1`, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
 
 Use [`controller.example.toml`](../controller.example.toml) as a field reference,
 not as a required installation step. Raw TOML accepts exactly these sections:
@@ -95,9 +95,9 @@ bound (`health_seconds` in the runtime timeout mapping). Changed progress is pus
 workers still follow retry backoff. Existing TOML files need no cadence update.
 
 Authenticated API requests renew the seven-day idle deadline, capped at 30 days
-from login under the default policy. Session durations have no fixed day limit
-in Settings; both must be positive integers and idle lifetime must not exceed
-absolute lifetime. Passive SSE checks do not renew it. Existing explicit auth settings
+from login under the default policy. Session durations have no policy day limit
+in Settings; both must be positive integers of at most 3153600000 seconds (one
+hundred years), and idle lifetime must not exceed absolute lifetime. Passive SSE checks do not renew it. Existing explicit auth settings
 remain unchanged: set `auth.session_absolute_seconds = 2592000` and
 `auth.session_idle_seconds = 604800` through Web Settings or the configuration
 file (restart after manual edits). Log in again to receive the longer absolute
@@ -108,7 +108,7 @@ Its optional `[iroh]` section (`relay_urls`, `use_public_relays`) is edited in W
 file and read at startup, so a change applies after the next Controller start.
 See [self-hosted relays](../docs/iroh.md#self-hosted-relays).
 Its optional `[history]` section takes `retention_days`, a positive number of
-days. It is off by default, which keeps every task. When set, an hourly sweep
+days up to 36500 (one hundred years). It is off by default, which keeps every task. When set, an hourly sweep
 purges a completed, cancelled or discarded task, or a failed task that Retry
 cannot resume, once it has not changed for that many days. It removes the
 task's Controller temporary files, attempts and `Idempotency-Key`; afterwards
@@ -195,6 +195,15 @@ same-origin HTTPS reverse proxy and enable `secure_cookie`; HTTPS does not
 require exposing the service publicly. Never
 record passwords, Authorization values, cookies, CSRF values, or setup bodies in
 logs, configuration, URLs, or source control.
+
+Outbound HTTPS to Workers prefers the hybrid post-quantum key exchange
+`X25519MLKEM768` and verifies certificates against the operating system's
+certificate store, which is the `ca-certificates` package on Linux and is
+included in the container image. The Controller listener is plain HTTP/1.1, so
+the HTTPS reverse proxy chooses the key exchange for browsers: enable
+`X25519MLKEM768` there. Caddy 2.10 or later offers it by default, as does Nginx
+built against OpenSSL 3.5 or later unless `ssl_ecdh_curve` replaces the
+default list.
 
 The listener closes an HTTP/1.1 connection whose request head (request line and
 headers) does not arrive within 30 seconds, including the next request on an
@@ -656,7 +665,9 @@ Settings page. Path changes require a paused scheduler and no nonterminal tasks.
 They are persisted immediately and reported with `restart_required=true`, then
 activated during the next Controller start. Startup copies durable state into a
 new empty DATA ROOT before opening SQLite and keeps the original root as rollback
-evidence. The configuration file is always `<DATA ROOT>/controller.toml`.
+evidence. The configuration file is always `<DATA ROOT>/controller.toml`. A
+Controller data root cannot be moved between Windows and Linux because database
+migrations are verified against the checkout's line endings.
 
 Saved iroh relays are likewise persisted immediately and applied at the next
 start; `iroh.restart_required` reports the pending change separately from the

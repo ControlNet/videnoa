@@ -53,8 +53,16 @@ cargo clippy --locked -p videnoa-controller --all-targets -- -D warnings
 - The original seven-day limit existed independently in Settings API validation,
   frontend request/response schemas, and HTML input max attributes. Changing only
   config defaults did not make the new policy editable through Settings.
-- Session durations now have no fixed day cap in those layers. Positive integer
-  and idle <= absolute checks remain; numeric representation limits still apply.
+- Session durations now have no policy day cap in those layers. Positive integer
+  and idle <= absolute checks remain.
+- Representation bound (2026-12-05): every layer (`config/validate.rs`,
+  `operations/settings/validate.rs`, `controller-web` schema and input `max`) caps
+  each lifetime at `MAX_SESSION_SECONDS` = 3,153,600,000 s (100 years). Without
+  it, ~8.3e12 s passed validation and every login/cookie request panicked on
+  chrono's `DateTime + TimeDelta`. `auth/session.rs` computes all deadlines with
+  `checked_add_signed`, so a bad value fails with `InvalidLifetime`, never a panic.
+- `valid_session` clamps both stored deadlines to the live policy: absolute to
+  `created_at + absolute`, idle to `last_used_at + idle`.
 - Other request timeout and retry limits are unchanged.
 - Tests use explicit test-only settings of 365-day absolute and 30-day idle
   lifetimes to exercise frontend save/refetch and backend API persistence.

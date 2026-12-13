@@ -27,3 +27,7 @@ export function beginSubmission(current: SubmissionIntent | null, body: TaskCrea
 export function markSubmissionAmbiguous(intent: SubmissionIntent): SubmissionIntent {
   return { ...intent, state: "ambiguous" }
 }
+
+export function matchesAmbiguousSubmission(intent: SubmissionIntent | null, body: TaskCreateRequest | null): boolean {
+  return intent?.state === "ambiguous" && body !== null && intent.fingerprint === JSON.stringify(body)
+}

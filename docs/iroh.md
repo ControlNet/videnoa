@@ -82,6 +82,39 @@ relay_urls = ["https://relay.example.com"]
 - Put credentials for the relay host only in its own deployment, never in
   these URLs.
 
+## Post-quantum key exchange
+
+Videnoa uses iroh 1.7.0, whose TLS handshakes offer the hybrid
+`X25519MLKEM768` key exchange first. That covers the QUIC connection between
+Controller and Worker, the connection to each relay, and the HTTPS address
+lookups against N0's pkarr service. Ordinary DNS queries are not encrypted
+by TLS, so the key exchange does not apply to them. Peers and relays on older iroh
+releases do not offer the hybrid group, so the handshake falls back to
+`X25519` and the connection still works.
+
+The Controller and Worker QUIC connection is end-to-end, including when a relay
+forwards its packets, so it is post-quantum whenever both sides run this
+version. The hop to a relay is post-quantum only when the relay runs iroh-relay
+1.7.0 or later; upgrade self-hosted relays to get it there too.
+
+Each new tunnel connection logs the negotiated group at debug level, with the
+peer's short Endpoint ID and no credentials:
+
+```bash
+RUST_LOG=info,videnoa_transport=debug
+```
+
+```text
+DEBUG videnoa_transport::tunnel: iroh tunnel connection established peer=<short id> kx_group=X25519MLKEM768
+```
+
+The Controller logs `established` and the Worker logs `accepted`. `kx_group=X25519`
+means the peer is on an older iroh release.
+
+The key exchange protects the encryption keys. Node identities do not change:
+`iroh.key` is still an Ed25519 key, and peers still authenticate each other
+with it.
+
 ## Identity and authentication
 
 Both applications store `iroh.key` and its ownership lock `iroh.lock` in their

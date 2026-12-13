@@ -46,6 +46,9 @@ impl Fixture {
     }
 }
 
+// Only Linux renames through the retained parent handle; Windows renames by path and
+// does not let the held parent directory be renamed.
+#[cfg(target_os = "linux")]
 #[test]
 fn destination_parent_replacement_cannot_redirect_publication(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -135,6 +138,37 @@ fn cross_filesystem_rename_is_typed_and_leaves_media_empty(
         matches!(finalizer.rename_noreplace(), Err(super::PathError::CrossFilesystemPublication { destination: actual, .. }) if actual == destination)
     );
     assert_eq!(std::fs::read_dir(media.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_filesystem_rename_reports_the_created_destination_parent(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let media = TempDir::new_in("/dev/shm")?;
+    let destination = media.path().join("season1/E08.AI.mp4");
+    let output = fixture.capabilities.reopen_output(&destination)?;
+    let source = fixture.source()?;
+    let finalizer = output.prepare_publication(&source)?;
+    assert!(
+        matches!(finalizer.rename_noreplace(), Err(super::PathError::CrossFilesystemPublication { destination: actual, .. }) if actual == destination)
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_into_a_missing_parent_lands_in_that_parent() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = Fixture::new()?;
+    let destination = fixture.root.join("season1/final.bin");
+    let output = fixture.capabilities.reopen_output(&destination)?;
+    let source = fixture.source()?;
+    let finalizer = output.prepare_publication(&source)?;
+    finalizer.rename_noreplace()?;
+    finalizer.sync_parents()?;
+    assert_eq!(std::fs::read(&destination)?, b"durable bytes");
+    assert!(!fixture.root.join("final.bin").exists());
     Ok(())
 }
 
@@ -237,5 +271,67 @@ fn retained_copy_directory_sync_does_not_follow_a_replacement_parent_link(
     ));
     drop(destination);
     assert!(!fixture.root.join("original-copy-parent/copy.bin").exists());
+    Ok(())
+}
+
+// Windows directory handles cannot be flushed, so directory sync must not fail there.
+#[tokio::test]
+async fn temp_artifact_parent_sync_and_rename_succeed() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let workspace = fixture
+        .capabilities
+        .temp_workspace(TaskId::random(), true)?
+        .ok_or_else(|| std::io::Error::other("temporary workspace was not created"))?;
+    let part = workspace.artifact("output.bin.part")?;
+    part.create_truncated()?.write_all(b"durable bytes")?;
+    part.sync_parent().await?;
+    let verified = workspace.artifact("output.bin.verified")?;
+    part.rename_to(&verified).await?;
+    assert_eq!(
+        verified.open_read()?.map(|(_, metadata)| metadata.len()),
+        Some(13)
+    );
+    assert!(part.open_read()?.is_none());
+    Ok(())
+}
+
+// Windows refuses to delete a directory while its own handle is still open.
+#[tokio::test]
+async fn temp_workspace_removal_deletes_its_directory() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let task = TaskId::random();
+    let workspace = fixture
+        .capabilities
+        .temp_workspace(task, true)?
+        .ok_or_else(|| std::io::Error::other("temporary workspace was not created"))?;
+    let artifact = workspace.artifact("output.bin.part")?;
+    artifact.create_truncated()?.write_all(b"partial")?;
+    drop(artifact);
+
+    workspace.remove_all().await?;
+
+    assert!(fixture.capabilities.temp_workspace(task, false)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn copy_destination_created_by_someone_else_is_an_existing_output(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let path = fixture.root.join("final.bin");
+    let output = fixture.capabilities.reopen_output(&path)?;
+    std::fs::write(&path, b"foreign")?;
+
+    let result = output.open_copy(None);
+
+    // The error names the resolved path, which differs from a Windows runner's
+    // 8.3 short %TEMP% spelling.
+    let expected = super::normalize_resolved(std::fs::canonicalize(&path)?);
+    match result {
+        Err(super::PathError::OutputExists { path: actual }) => assert_eq!(actual, expected),
+        Err(other) => panic!("expected OutputExists, got {other:?}"),
+        Ok(_) => panic!("a copy destination opened over a foreign file"),
+    }
+    assert_eq!(std::fs::read(&path)?, b"foreign");
     Ok(())
 }

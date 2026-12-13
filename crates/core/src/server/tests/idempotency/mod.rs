@@ -169,7 +169,8 @@ async fn response_json(router: Router, request: Request<Body>) -> Result<(Status
 
 fn persisted_job_count(data_dir: &Path) -> Result<u64> {
     let connection = rusqlite::Connection::open(data_dir.join("jobs.db"))?;
-    Ok(connection.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?)
+    let count: i64 = connection.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;
+    Ok(u64::try_from(count)?)
 }
 
 fn persisted_job_id(data_dir: &Path) -> Result<String> {

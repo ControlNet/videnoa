@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 import { getPerformanceExport, getPerformanceOverview } from "@/api/client";
@@ -20,7 +21,7 @@ import type {
 
 import "./performance-colors.css";
 
-type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
+type TranslateFn = TFunction<"common">;
 
 const EM_DASH = "—";
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
@@ -689,16 +690,22 @@ export function PerformancePage() {
 
 	useEffect(() => {
 		let isCancelled = false;
+		let requestId = 0;
+		let lastAppliedId = 0;
 
 		const fetchPerformanceData = async () => {
+			const id = ++requestId;
 			const [overviewResult, exportResult] = await Promise.allSettled([
 				getPerformanceOverview(),
 				getPerformanceExport(),
 			]);
 
-			if (isCancelled) {
+			// Polls can overlap when a sample takes longer than the interval, so only
+			// drop a response that is older than the one already shown.
+			if (isCancelled || id < lastAppliedId) {
 				return;
 			}
+			lastAppliedId = id;
 
 			if (overviewResult.status === "fulfilled") {
 				setOverview(overviewResult.value);

@@ -10,6 +10,7 @@ import type {
   WorkflowInterface,
   WorkflowPort,
 } from '../types';
+import { MAX_STRING_TEMPLATE_INPUTS } from '../types';
 import { useJobStore } from './job-store';
 import { useNodeDefinitions } from './node-definitions-store';
 
@@ -56,8 +57,15 @@ interface WorkflowState {
     nodeId: string,
     params: Record<string, NodeParamValue | undefined>,
   ) => void;
+  /**
+   * Store params derived from others (a sub-workflow's fetched interface)
+   * without an undo step: the user did not make this change.
+   */
+  refreshDerivedParams: (nodeId: string, params: Record<string, NodeParamValue>) => void;
   addEdge: (edge: Edge) => void;
   removeEdge: (edgeId: string) => void;
+  /** Remove nodes (with their connections) and edges as one undo step. */
+  removeElements: (nodeIds: string[], edgeIds: string[]) => void;
   loadWorkflow: (
     workflow: Workflow,
     nodePositions?: Record<string, { x: number; y: number }>,
@@ -198,7 +206,8 @@ function parseStringTemplateDynamicInputs(
   const raw = params.num_input;
   const parsed = typeof raw === 'number' ? raw : Number(raw ?? 0);
   if (!Number.isFinite(parsed)) return [];
-  const count = Math.max(0, Math.floor(parsed));
+  // The worker refuses more than MAX_STRING_TEMPLATE_INPUTS inputs.
+  const count = Math.min(MAX_STRING_TEMPLATE_INPUTS, Math.max(0, Math.floor(parsed)));
   return Array.from({ length: count }, (_, index) => ({
     name: `str${String(index)}`,
     port_type: 'Str',
@@ -393,6 +402,78 @@ function remapDynamicPortEdgeHandles(
   });
 }
 
+function dropEdgesOnMissingPorts(
+  edges: Edge[],
+  nodeId: string,
+  side: 'source' | 'target',
+  portNames: Set<string>,
+): Edge[] {
+  const filtered = edges.filter((edge) => {
+    const handle = side === 'source'
+      ? edge.source === nodeId ? edge.sourceHandle : null
+      : edge.target === nodeId ? edge.targetHandle : null;
+    return !handle || portNames.has(handle);
+  });
+  return filtered.length === edges.length ? edges : filtered;
+}
+
+const STRING_TEMPLATE_STATIC_INPUTS = ['num_input', 'template', 'strict'] as const;
+const WORKFLOW_STATIC_INPUTS = ['workflow_path'] as const;
+
+function pruneDynamicPortEdges(
+  edges: Edge[],
+  node: Node<PipelineNodeData>,
+  mergedParams: Record<string, NodeParamValue>,
+  updatedParams: Record<string, NodeParamValue | undefined>,
+): Edge[] {
+  const nodeType = node.data.nodeType;
+  let nextEdges = edges;
+
+  // A cleared num_input field is a half-typed value, not zero inputs.
+  if (nodeType === 'StringTemplate' && updatedParams.num_input !== undefined) {
+    const desc = useNodeDefinitions
+      .getState()
+      .descriptors.find((d) => d.node_type === 'StringTemplate');
+    const validInputs = new Set<string>([
+      ...STRING_TEMPLATE_STATIC_INPUTS,
+      ...(desc ? desc.inputs.map((port) => port.name) : []),
+      ...parseStringTemplateDynamicInputs(mergedParams).map((port) => port.name),
+    ]);
+    nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'target', validInputs);
+  }
+
+  if (nodeType === 'Workflow') {
+    const workflowPathCleared = 'workflow_path' in updatedParams
+      && !(typeof mergedParams.workflow_path === 'string' && mergedParams.workflow_path.length > 0);
+    const desc = useNodeDefinitions
+      .getState()
+      .descriptors.find((d) => d.node_type === 'Workflow');
+
+    if (workflowPathCleared || 'interface_inputs' in updatedParams) {
+      const validInputs = new Set<string>([
+        ...WORKFLOW_STATIC_INPUTS,
+        ...(desc ? desc.inputs.map((port) => port.name) : []),
+        ...(workflowPathCleared
+          ? []
+          : parseIfacePorts(mergedParams, 'interface_inputs').map((port) => port.name)),
+      ]);
+      nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'target', validInputs);
+    }
+
+    if (workflowPathCleared || 'interface_outputs' in updatedParams) {
+      const validOutputs = new Set<string>([
+        ...(desc ? desc.outputs.map((port) => port.name) : []),
+        ...(workflowPathCleared
+          ? []
+          : parseIfacePorts(mergedParams, 'interface_outputs').map((port) => port.name)),
+      ]);
+      nextEdges = dropEdgesOnMissingPorts(nextEdges, node.id, 'source', validOutputs);
+    }
+  }
+
+  return nextEdges;
+}
+
 function extractWorkflowInterface(
   nodes: Node<PipelineNodeData>[],
 ): WorkflowInterface | null {
@@ -492,19 +573,42 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       const previousPorts = parseDynamicPortConfig(targetNode.data.params.ports);
       const requestedPorts = parseDynamicPortConfig(params.ports);
       const normalizedPorts = normalizeDynamicPorts(requestedPorts, previousPorts);
-      const remap = buildDynamicPortRenameMap(previousPorts, normalizedPorts);
+      // Ports line up by index only for a rename or retype; adding or
+      // removing one keeps every surviving name, so nothing is remapped.
+      const remap = previousPorts.length === normalizedPorts.length
+        ? buildDynamicPortRenameMap(previousPorts, normalizedPorts)
+        : new Map<string, string>();
+      const side = nodeType === 'WorkflowInput' ? 'source' : 'target';
 
       nextParams = {
         ...params,
         ports: JSON.stringify(normalizedPorts),
       };
 
-      nextEdges = remapDynamicPortEdgeHandles(
-        state.edges,
+      nextEdges = dropEdgesOnMissingPorts(
+        remapDynamicPortEdgeHandles(state.edges, nodeId, side, remap),
         nodeId,
-        nodeType === 'WorkflowInput' ? 'source' : 'target',
-        remap,
+        side,
+        new Set(normalizedPorts.map((port) => port.name)),
       );
+    }
+
+    if (
+      targetNode
+      && nodeType === 'Workflow'
+      && 'workflow_path' in nextParams
+      && !(typeof nextParams.workflow_path === 'string' && nextParams.workflow_path.length > 0)
+    ) {
+      nextParams = {
+        interface_inputs: undefined,
+        interface_outputs: undefined,
+        ...nextParams,
+      };
+    }
+
+    const mergedParams = targetNode ? mergeParams(targetNode.data.params, nextParams) : null;
+    if (targetNode && mergedParams) {
+      nextEdges = pruneDynamicPortEdges(nextEdges, targetNode, mergedParams, nextParams);
     }
 
     set({
@@ -512,11 +616,31 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       future: [],
       edges: nextEdges,
       nodes: state.nodes.map((n) =>
-        n.id === nodeId
-          ? { ...n, data: { ...n.data, params: mergeParams(n.data.params, nextParams) } }
+        n.id === nodeId && mergedParams
+          ? { ...n, data: { ...n.data, params: mergedParams } }
           : n,
       ),
     });
+  },
+
+  refreshDerivedParams: (nodeId, params) => {
+    const state = get();
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const paramsChanged = Object.entries(params).some(
+      ([key, value]) => node.data.params[key] !== value,
+    );
+    const mergedParams = paramsChanged ? mergeParams(node.data.params, params) : node.data.params;
+    const nextEdges = pruneDynamicPortEdges(state.edges, node, mergedParams, params);
+    if (!paramsChanged && nextEdges === state.edges) return;
+    set((current) => ({
+      edges: nextEdges,
+      nodes: paramsChanged
+        ? current.nodes.map((n) =>
+            n.id === nodeId ? { ...n, data: { ...n.data, params: mergedParams } } : n,
+          )
+        : current.nodes,
+    }));
   },
 
   addEdge: (edge) => {
@@ -524,7 +648,13 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     set({
       past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
       future: [],
-      edges: [...state.edges, edge],
+      // An input takes one connection; a new one replaces the old.
+      edges: [
+        ...state.edges.filter(
+          (e) => !(e.target === edge.target && e.targetHandle === edge.targetHandle),
+        ),
+        edge,
+      ],
     });
   },
 
@@ -534,6 +664,20 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
       future: [],
       edges: state.edges.filter((e) => e.id !== edgeId),
+    });
+  },
+
+  removeElements: (nodeIds, edgeIds) => {
+    const state = get();
+    const removedNodes = new Set(nodeIds);
+    const removedEdges = new Set(edgeIds);
+    set({
+      past: [...state.past, snapshot(state)].slice(-MAX_HISTORY),
+      future: [],
+      nodes: state.nodes.filter((n) => !removedNodes.has(n.id)),
+      edges: state.edges.filter(
+        (e) => !removedEdges.has(e.id) && !removedNodes.has(e.source) && !removedNodes.has(e.target),
+      ),
     });
   },
 

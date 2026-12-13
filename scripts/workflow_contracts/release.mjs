@@ -20,10 +20,29 @@ export function validateReleaseWorkflow(workflow) {
 	const jobs = workflow.jobs;
 	validateGraph(jobs, "release");
 	validateJobHygiene(jobs, "release");
-	requireText(requireJob(jobs, "version-gate"), "version-gate", [
+	const versionGate = requireJob(jobs, "version-gate");
+	requireText(versionGate, "version-gate", [
 		"crates/controller/Cargo.toml",
 		"Version mismatch detected across crates",
+		"Workspace version is not semver",
+		"ls-remote",
+		"--exit-code",
 	]);
+	const gateScript = versionGate.steps
+		.map((step) => step.run ?? "")
+		.join("\n");
+	requireValue(
+		/if\s+probe\.returncode\s*==\s*0:[\s\S]*?elif\s+probe\.returncode\s*==\s*2:[\s\S]*?else:[\s\S]*?raise\s+SystemExit/.test(
+			gateScript,
+		),
+		"version-gate must publish only when git ls-remote --exit-code returns 2 and fail otherwise",
+	);
+	for (const step of requireJob(jobs, "release-skipped").steps) {
+		requireValue(
+			!step.run?.includes("${{"),
+			"release-skipped must pass job outputs through env, not run interpolation",
+		);
+	}
 	const quality = requireJob(jobs, "quality-gate");
 	requireNeeds(quality, "quality-gate", ["version-gate"]);
 	requireText(quality, "quality-gate", [
@@ -45,6 +64,9 @@ export function validateReleaseWorkflow(workflow) {
 		"dockerhub-publish": [
 			`controlnet/videnoa:${expression("needs.version-gate.outputs.version")}`,
 			"controlnet/videnoa:latest",
+			"Dockerfile.controller",
+			`controlnet/videnoa-controller:${expression("needs.version-gate.outputs.version")}`,
+			"controlnet/videnoa-controller:latest",
 			"DOCKERHUB_USERNAME",
 			"DOCKERHUB_TOKEN",
 		],
@@ -54,9 +76,80 @@ export function validateReleaseWorkflow(workflow) {
 		requireNeeds(job, name, ["version-gate", "quality-gate"]);
 		requireText(job, name, contracts);
 	}
-	// Docker `latest` must not move unless every release archive was built.
-	for (const name of ["dockerhub-publish", "controller-dockerhub-publish"]) {
-		requireNeeds(requireJob(jobs, name), name, packagingJobs);
+	// Docker `latest` must not move unless every release archive was built, and
+	// neither image may be pushed until both images have built successfully.
+	requireValue(
+		jobs["controller-dockerhub-publish"] === undefined,
+		"release must not split Docker pushes into an independent controller-dockerhub-publish job",
+	);
+	const dockerPublish = requireJob(jobs, "dockerhub-publish");
+	requireNeeds(dockerPublish, "dockerhub-publish", packagingJobs);
+	const dockerSteps = dockerPublish.steps ?? [];
+	const preflightIndex = dockerSteps.findIndex(
+		(step) => step.name === "Preflight DockerHub credentials",
+	);
+	const loginIndex = dockerSteps.findIndex((step) =>
+		step.uses?.startsWith("docker/login-action@"),
+	);
+	const controllerBuildIndex = dockerSteps.findIndex(
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file === "Dockerfile.controller",
+	);
+	const workerBuildIndex = dockerSteps.findIndex(
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file !== "Dockerfile.controller",
+	);
+	requireValue(
+		controllerBuildIndex >= 0 && workerBuildIndex >= 0,
+		"dockerhub-publish must build both Worker and Controller Docker images",
+	);
+	const firstBuildIndex = Math.min(controllerBuildIndex, workerBuildIndex);
+	requireValue(
+		preflightIndex >= 0 &&
+			loginIndex > preflightIndex &&
+			loginIndex < firstBuildIndex,
+		"dockerhub-publish must log in to DockerHub after credential preflight and before building images",
+	);
+	for (const [label, index] of [
+		["Controller", controllerBuildIndex],
+		["Worker", workerBuildIndex],
+	]) {
+		const step = dockerSteps[index];
+		requireValue(
+			step.with?.push === false && step.with?.load === true,
+			`dockerhub-publish: ${label} image build must set load: true and push: false so neither image pushes before both build`,
+		);
+	}
+	const lastBuildIndex = Math.max(controllerBuildIndex, workerBuildIndex);
+	for (let i = 0; i <= lastBuildIndex; i++) {
+		const step = dockerSteps[i];
+		requireValue(
+			step.with?.push !== true && !/\bdocker push\b/.test(step.run ?? ""),
+			"dockerhub-publish must not push any Docker image before both images finish building",
+		);
+	}
+	const pushSteps = dockerSteps
+		.map((step, index) => ({ step, index }))
+		.filter(({ step }) => /\bdocker push\b/.test(step.run ?? ""));
+	requireValue(
+		pushSteps.length > 0 &&
+			pushSteps.every(({ index }) => index > lastBuildIndex),
+		"dockerhub-publish must push Docker images only after both image builds complete",
+	);
+	const pushScript = pushSteps.map(({ step }) => step.run).join("\n");
+	const distVersion = `${String.fromCharCode(36)}{DIST_VERSION}`;
+	for (const imageRef of [
+		`controlnet/videnoa:${distVersion}`,
+		"controlnet/videnoa:latest",
+		`controlnet/videnoa-controller:${distVersion}`,
+		"controlnet/videnoa-controller:latest",
+	]) {
+		requireValue(
+			pushScript.includes(imageRef),
+			`dockerhub-publish push step is missing ${imageRef}`,
+		);
 	}
 	// Published archives must carry media tools with every encoder the UI offers (#6).
 	for (const name of ["package-linux64", "package-win64"]) {
@@ -67,6 +160,24 @@ export function validateReleaseWorkflow(workflow) {
 	}
 	const archive = jobs["package-win64"].steps.find((step) => step.run?.includes("7z a"));
 	requireValue(archive?.run.includes("$LASTEXITCODE"), "package-win64: the 7z archive step must check $LASTEXITCODE");
+	const winArchiveVerify = jobs["package-win64"].steps.find(
+		(step) => step.name === "Validate archive root layout",
+	);
+	const testPos = winArchiveVerify?.run?.indexOf("7z t $firstVolume") ?? -1;
+	const listPos = winArchiveVerify?.run?.indexOf("7z l $firstVolume") ?? -1;
+	requireValue(
+		testPos >= 0 &&
+			listPos > testPos &&
+			winArchiveVerify.run.slice(testPos, listPos).includes("$LASTEXITCODE"),
+		"package-win64: Validate archive root layout must run 7z t $firstVolume and check $LASTEXITCODE before listing",
+	);
+	const winDeps = jobs["package-win64"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	requireValue(
+		winDeps?.run?.includes("$global:LASTEXITCODE = 0"),
+		"package-win64: Install dependencies must reset $global:LASTEXITCODE = 0 on aria2 fallback",
+	);
 	const linux = requireJob(jobs, "package-controller-linux");
 	requireNeeds(linux, "package-controller-linux", [
 		"version-gate",
@@ -87,18 +198,6 @@ export function validateReleaseWorkflow(workflow) {
 		`videnoa-controller-v${expression("needs.version-gate.outputs.version")}-windows-x86_64.zip`,
 		"actions/upload-artifact@",
 	]);
-	const controllerDocker = requireJob(jobs, "controller-dockerhub-publish");
-	requireNeeds(controllerDocker, "controller-dockerhub-publish", [
-		"version-gate",
-		"quality-gate",
-	]);
-	requireText(controllerDocker, "controller-dockerhub-publish", [
-		"Dockerfile.controller",
-		`controlnet/videnoa-controller:${expression("needs.version-gate.outputs.version")}`,
-		"controlnet/videnoa-controller:latest",
-		"DOCKERHUB_USERNAME",
-		"DOCKERHUB_TOKEN",
-	]);
 	const release = requireJob(jobs, "github-release");
 	requireNeeds(release, "github-release", [
 		"package-linux64",
@@ -106,7 +205,6 @@ export function validateReleaseWorkflow(workflow) {
 		"dockerhub-publish",
 		"package-controller-linux",
 		"package-controller-windows",
-		"controller-dockerhub-publish",
 	]);
 	requireText(release, "github-release", [
 		`videnoa-linux64-${expression("env.DIST_VERSION")}.7z*`,
@@ -120,7 +218,6 @@ export function validateReleaseWorkflow(workflow) {
 		"version-gate",
 		"github-release",
 		"dockerhub-publish",
-		"controller-dockerhub-publish",
 	]);
 	requireText(verify, "release-verify", [
 		"expected_linux_part0",

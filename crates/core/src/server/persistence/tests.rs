@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use super::{JobsPersistence, SCHEMA_VERSION};
+use super::{JobsPersistence, PendingTerminalTransition, SCHEMA_VERSION};
 use crate::graph::PipelineGraph;
 use crate::server::{CancelReason, CancelRequest, Job, JobStatus};
 
@@ -166,5 +166,272 @@ fn rows_that_cannot_be_loaded_are_skipped_but_can_be_deleted() -> Result<()> {
     );
     assert_eq!(persistence.delete_job("bad-status")?, 1);
     assert_eq!(persistence.delete_job("bad-workflow")?, 1);
+    Ok(())
+}
+
+#[test]
+fn pending_terminal_sidecar_is_replayed_before_running_jobs_are_cancelled() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let mut running = job("sidecar-completed", JobStatus::Running);
+    running.started_at = Some(Utc::now() - chrono::Duration::seconds(10));
+    persistence.upsert_job(&running)?;
+    persistence.record_staged_file("sidecar-completed", std::path::Path::new("/tmp/out.mkv"))?;
+
+    let completed_at = Utc::now();
+    persistence.write_pending_terminal_sidecar(&PendingTerminalTransition {
+        job_id: "sidecar-completed".to_owned(),
+        status: JobStatus::Completed,
+        completed_at,
+        error: None,
+        cancel_requested_at: None,
+        cancel_reason: None,
+    })?;
+    assert!(persistence
+        .pending_terminal_sidecar_path("sidecar-completed")
+        .exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            std::fs::metadata(persistence.pending_terminal_sidecar_path("sidecar-completed"))?
+                .permissions()
+                .mode()
+                & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "pending terminal sidecar must keep owner-only permissions (0600)"
+        );
+    }
+    drop(persistence);
+
+    let reopened = JobsPersistence::new(dir.path())?;
+    let (restored, interrupted) = reopened.load_jobs_for_startup_with_interrupted()?;
+    assert!(interrupted.is_empty());
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "sidecar-completed");
+    assert_eq!(restored[0].status, JobStatus::Completed);
+    assert_eq!(
+        restored[0].completed_at.map(|ts| ts.timestamp_millis()),
+        Some(completed_at.timestamp_millis())
+    );
+    assert!(reopened.list_staged_files()?.is_empty());
+    assert!(!reopened
+        .pending_terminal_sidecar_path("sidecar-completed")
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn pending_terminal_sidecar_replay_clears_cancel_fields_for_completed_job() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let mut running = job("cancelled-then-completed", JobStatus::Running);
+    running.started_at = Some(Utc::now() - chrono::Duration::seconds(10));
+    persistence.upsert_job(&running)?;
+    assert!(persistence.record_cancel_request(
+        "cancelled-then-completed",
+        &CancelRequest {
+            requested_at: Utc::now() - chrono::Duration::seconds(5),
+            reason: CancelReason::User,
+        },
+    )?);
+
+    persistence.write_pending_terminal_sidecar(&PendingTerminalTransition {
+        job_id: "cancelled-then-completed".to_owned(),
+        status: JobStatus::Completed,
+        completed_at: Utc::now(),
+        error: None,
+        cancel_requested_at: None,
+        cancel_reason: None,
+    })?;
+    drop(persistence);
+
+    let reopened = JobsPersistence::new(dir.path())?;
+    let (restored, interrupted) = reopened.load_jobs_for_startup_with_interrupted()?;
+    assert!(interrupted.is_empty());
+    let job = restored
+        .iter()
+        .find(|j| j.id == "cancelled-then-completed")
+        .expect("replayed job should exist");
+    assert_eq!(job.status, JobStatus::Completed);
+    assert!(
+        job.cancel_request.is_none(),
+        "completed sidecar replay must clear stale cancel request fields, got {:?}",
+        job.cancel_request
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_file_records_persist_across_running_reconciliation_until_cleared() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    persistence.upsert_job(&job("interrupted-encode", JobStatus::Running))?;
+    let staged_target = dir.path().join("computed").join("Episode 01.mkv");
+    persistence.record_staged_file("interrupted-encode", &staged_target)?;
+    drop(persistence);
+
+    let reopened = JobsPersistence::new(dir.path())?;
+    let (_, interrupted) = reopened.load_jobs_for_startup_with_interrupted()?;
+    assert_eq!(interrupted, vec!["interrupted-encode".to_owned()]);
+    assert_eq!(
+        reopened.list_staged_files()?,
+        vec![("interrupted-encode".to_owned(), staged_target.clone())]
+    );
+    reopened.remove_staged_file_record("interrupted-encode", &staged_target)?;
+    assert!(reopened.list_staged_files()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn record_cancel_request_and_non_terminal_update_never_clobber_terminal_or_prior_cancel(
+) -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+
+    let mut active = job("active-job", JobStatus::Running);
+    active.started_at = Some(Utc::now() - chrono::Duration::seconds(5));
+    persistence.upsert_job(&active)?;
+
+    let user_cancel = CancelRequest {
+        requested_at: Utc::now() - chrono::Duration::seconds(2),
+        reason: CancelReason::User,
+    };
+    assert!(persistence.record_cancel_request("active-job", &user_cancel)?);
+
+    // A later shutdown cancel request must not overwrite the user's cancel reason.
+    let shutdown_cancel = CancelRequest {
+        requested_at: Utc::now(),
+        reason: CancelReason::Shutdown,
+    };
+    assert!(!persistence.record_cancel_request("active-job", &shutdown_cancel)?);
+
+    // A completed job must ignore both record_cancel_request and stale non-terminal update_job.
+    let mut completed = job("completed-job", JobStatus::Completed);
+    completed.started_at = Some(Utc::now() - chrono::Duration::seconds(10));
+    completed.completed_at = Some(Utc::now() - chrono::Duration::seconds(1));
+    persistence.upsert_job(&completed)?;
+
+    assert!(!persistence.record_cancel_request("completed-job", &user_cancel)?);
+    let mut stale_running = job("completed-job", JobStatus::Running);
+    stale_running.cancel_request = Some(user_cancel);
+    persistence.update_job(&stale_running)?;
+
+    let (restored, interrupted) =
+        JobsPersistence::new(dir.path())?.load_jobs_for_startup_with_interrupted()?;
+    assert_eq!(interrupted, vec!["active-job".to_owned()]);
+    let restored_active = restored.iter().find(|j| j.id == "active-job").unwrap();
+    assert_eq!(restored_active.status, JobStatus::Cancelled);
+    assert_eq!(
+        restored_active.cancel_request.map(|r| r.reason),
+        Some(CancelReason::User)
+    );
+    let restored_completed = restored.iter().find(|j| j.id == "completed-job").unwrap();
+    assert_eq!(restored_completed.status, JobStatus::Completed);
+    assert!(restored_completed.cancel_request.is_none());
+    Ok(())
+}
+
+#[test]
+fn delete_job_cleans_up_staged_file_records_and_sidecar_for_target_job_only() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    persistence.upsert_job(&job("delete-me", JobStatus::Completed))?;
+    persistence.upsert_job(&job("keep-me", JobStatus::Running))?;
+
+    let deleted_staged = dir.path().join("media").join("deleted.mkv");
+    let kept_staged = dir.path().join("media").join("kept.mkv");
+    persistence.record_staged_file("delete-me", &deleted_staged)?;
+    persistence.record_staged_file("keep-me", &kept_staged)?;
+    persistence.write_pending_terminal_sidecar(&PendingTerminalTransition {
+        job_id: "delete-me".to_owned(),
+        status: JobStatus::Completed,
+        completed_at: Utc::now(),
+        error: None,
+        cancel_requested_at: None,
+        cancel_reason: None,
+    })?;
+
+    assert_eq!(persistence.delete_job("delete-me")?, 1);
+    assert!(!persistence
+        .pending_terminal_sidecar_path("delete-me")
+        .exists());
+    assert_eq!(
+        persistence.list_staged_files()?,
+        vec![("keep-me".to_owned(), kept_staged)]
+    );
+    Ok(())
+}
+
+#[test]
+fn admitting_rows_are_protected_from_unloaded_delete_and_purged_if_uncommitted_at_startup(
+) -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    persistence.insert_admitting_job(&job("in-flight-job", JobStatus::Queued))?;
+    persistence.insert_admitting_job(&job("promoted-job", JobStatus::Queued))?;
+    persistence.activate_admitted_jobs(&["promoted-job".to_owned()])?;
+
+    // Unloaded delete refuses to touch a pre-acceptance `admitting` row.
+    assert_eq!(persistence.delete_unloaded_job("in-flight-job")?, 0);
+
+    // On restart, an uncommitted `admitting` row is purged cleanly while the
+    // promoted `queued` row reconciles normally to `cancelled`.
+    let restored = persistence.load_jobs_for_startup()?;
+    assert!(restored.iter().all(|j| j.id != "in-flight-job"));
+    let promoted = restored.iter().find(|j| j.id == "promoted-job").unwrap();
+    assert_eq!(promoted.status, JobStatus::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn v3_database_migrates_to_v4_and_captures_directory_identity() -> Result<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("jobs.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                workflow_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                progress_json TEXT,
+                error TEXT,
+                params_json TEXT,
+                workflow_name TEXT NOT NULL,
+                workflow_source TEXT NOT NULL,
+                rerun_of_job_id TEXT,
+                updated_at TEXT NOT NULL,
+                idempotency_key TEXT,
+                request_fingerprint TEXT,
+                cancel_requested_at TEXT,
+                cancel_reason TEXT
+             );
+             CREATE TABLE job_staged_files (
+                job_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (job_id, path)
+             );
+             INSERT INTO job_staged_files (job_id, path) VALUES ('legacy-job', '/tmp/legacy.mkv');
+             PRAGMA user_version = 3;",
+        )?;
+    }
+
+    let persistence = JobsPersistence::new(dir.path())?;
+    let media_dir = dir.path().join("mounted-media");
+    std::fs::create_dir_all(&media_dir)?;
+    let tracked = media_dir.join("ep01.mkv");
+    persistence.record_staged_file("fresh-job", &tracked)?;
+
+    let records = persistence.list_staged_file_records()?;
+    let legacy = records.iter().find(|r| r.job_id == "legacy-job").unwrap();
+    assert_eq!(legacy.dir_identity, None);
+    let fresh = records.iter().find(|r| r.job_id == "fresh-job").unwrap();
+    #[cfg(unix)]
+    assert!(fresh.dir_identity.is_some());
     Ok(())
 }

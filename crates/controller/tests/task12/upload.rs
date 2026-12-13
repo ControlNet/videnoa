@@ -101,7 +101,12 @@ async fn upload_mismatch_deletes_only_owned_partial_and_retries_from_zero() -> T
         .executor()?
         .upload(
             prepared.task_id,
-            fixture.now + chrono::Duration::seconds(1),
+            fixture
+                .task(prepared.task_id)
+                .await?
+                .retry
+                .next_retry_at
+                .ok_or("no retry is scheduled")?,
             zero_jitter()?,
         )
         .await?;
@@ -182,28 +187,34 @@ async fn replaced_input_uploads_current_size_and_content() -> TestResult {
 
 #[tokio::test]
 async fn failed_partial_cleanup_still_persists_upload_retry() -> TestResult {
-    // Given: restart finds a mismatched owned partial whose DELETE returns 500.
-    let server = MockVidenoa::start().await?;
-    let fixture = Fixture::new(&server, 1, 1).await?;
-    let prepared = fixture.reserved_task(vec![43_u8; 12_000]).await?;
-    fixture.mark_uploading(&prepared).await?;
-    server
-        .store_file(&format!("{}/input.mkv", prepared.task_id), &[47_u8; 7])
-        .await?;
-    server
-        .set_fault(Fault::DeleteScript(vec![DeleteOutcome::ServerError]))
-        .await;
+    for delete in [DeleteOutcome::ServerError, DeleteOutcome::Unauthorized] {
+        // Given: restart finds a mismatched owned partial whose DELETE fails.
+        let server = MockVidenoa::start().await?;
+        let fixture = Fixture::new(&server, 1, 1).await?;
+        let prepared = fixture.reserved_task(vec![43_u8; 12_000]).await?;
+        fixture.mark_uploading(&prepared).await?;
+        server
+            .store_file(&format!("{}/input.mkv", prepared.task_id), &[47_u8; 7])
+            .await?;
+        server.set_fault(Fault::DeleteScript(vec![delete])).await;
 
-    // When: reconciliation cannot remove the mismatched remote partial.
-    let outcome = fixture
-        .executor()?
-        .upload(prepared.task_id, fixture.now, zero_jitter()?)
-        .await;
+        // When: reconciliation cannot remove the mismatched remote partial.
+        let outcome = fixture
+            .executor()?
+            .upload(prepared.task_id, fixture.now, zero_jitter()?)
+            .await?;
 
-    // Then: cleanup failure remains an explicit durable upload retry.
-    assert!(outcome.is_err());
-    assert_eq!(fixture.task(prepared.task_id).await?.retry.retry_count, 1);
-    assert_eq!(server.counters().await.get(Route::DeleteFile), 1);
+        // Then: the committed retry is the outcome; the next attempt replaces the partial.
+        assert!(
+            matches!(
+                outcome,
+                UploadOutcome::RetryScheduled { retry_count: 1, .. }
+            ),
+            "{delete:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.task(prepared.task_id).await?.retry.retry_count, 1);
+        assert_eq!(server.counters().await.get(Route::DeleteFile), 1);
+    }
     Ok(())
 }
 
@@ -290,7 +301,12 @@ async fn resized_upload_recovery_uses_persisted_current_size() -> TestResult {
         .executor()?
         .upload(
             prepared.task_id,
-            fixture.now + chrono::Duration::seconds(1),
+            fixture
+                .task(prepared.task_id)
+                .await?
+                .retry
+                .next_retry_at
+                .ok_or("no retry is scheduled")?,
             zero_jitter()?,
         )
         .await?;

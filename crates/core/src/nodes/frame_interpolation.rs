@@ -453,11 +453,10 @@ impl Node for FrameInterpolationNode {
         };
 
         if let Some(PortData::Int(m)) = inputs.get("multiplier") {
-            let m = *m as u32;
-            if m < 2 {
-                bail!("multiplier must be >= 2, got {m}");
-            }
-            self.multiplier = m;
+            self.multiplier = u32::try_from(*m)
+                .ok()
+                .filter(|m| *m >= 2)
+                .ok_or_else(|| anyhow!("multiplier must be >= 2, got {m}"))?;
         }
 
         if let Some(PortData::Str(b)) = inputs.get("backend") {
@@ -964,6 +963,7 @@ fn cpu_rgb_to_nchw_buffered(
 ) -> Result<Array4<f32>> {
     let h = height as usize;
     let w = width as usize;
+    ensure_reflection_fits(h, w)?;
     let padded_h = h + pad_amount(h);
     let padded_w = w + pad_amount(w);
     let target_shape = [1, 3, padded_h, padded_w];
@@ -1106,6 +1106,7 @@ fn quantize_high_bit_sample_to_u8(sample: u16) -> u8 {
 /// Convert NchwF32 data (already in [0,1] range) to Array4<f32> and pad.
 /// Skips ÷255 normalization since tensor data is already normalized.
 fn nchw_f32_to_array4(data: &[f32], h: usize, w: usize) -> Result<(Array4<f32>, usize, usize)> {
+    ensure_reflection_fits(h, w)?;
     let array = nchw_f32_vec_to_array4(data.to_vec(), h, w)?;
     let padded = pad_nchw(&array, h, w);
     Ok((padded, h, w))
@@ -1143,6 +1144,7 @@ fn nchw_f16_to_padded_into(
     w: usize,
     padded: &mut Array4<f32>,
 ) -> Result<()> {
+    ensure_reflection_fits(h, w)?;
     let expected = 3 * h * w;
     if data.len() != expected {
         bail!(
@@ -1250,6 +1252,17 @@ fn pad_nchw(arr: &Array4<f32>, h: usize, w: usize) -> Array4<f32> {
     }
 
     padded
+}
+
+/// Reflection padding mirrors up to `PAD_ALIGN - 1` rows or columns of the
+/// frame itself, so each side needs at least half the alignment.
+fn ensure_reflection_fits(h: usize, w: usize) -> Result<()> {
+    const MIN_SIDE: usize = PAD_ALIGN / 2;
+    anyhow::ensure!(
+        h >= MIN_SIDE && w >= MIN_SIDE,
+        "frame interpolation needs frames of at least {MIN_SIDE}x{MIN_SIDE}, got {w}x{h}"
+    );
+    Ok(())
 }
 
 fn pad_amount(dim: usize) -> usize {
@@ -1490,6 +1503,15 @@ where
 
     let padded_h = img0.shape()[2];
     let padded_w = img0.shape()[3];
+    anyhow::ensure!(
+        padded_h >= orig_h && padded_w >= orig_w,
+        "FrameInterpolation: padded size {padded_h}x{padded_w} is smaller than {orig_h}x{orig_w}"
+    );
+    anyhow::ensure!(
+        output_4d.shape() == [1, 3, padded_h, padded_w],
+        "FrameInterpolation: unexpected output shape {:?}",
+        output_4d.shape()
+    );
     let pad_h = padded_h - orig_h;
     let pad_w = padded_w - orig_w;
 
@@ -1627,6 +1649,31 @@ mod tests {
     fn test_timesteps_4x() {
         let steps = timesteps_for_multiplier(4);
         assert_eq!(steps, vec![0.25, 0.5, 0.75]);
+    }
+
+    #[test]
+    fn execute_rejects_multipliers_that_do_not_fit_before_loading_the_model() {
+        for multiplier in [-1, (1_i64 << 32) + 2] {
+            let mut node = FrameInterpolationNode::new();
+            let inputs = HashMap::from([
+                (
+                    "model_path".to_string(),
+                    PortData::Path(PathBuf::from("missing-model.onnx")),
+                ),
+                ("multiplier".to_string(), PortData::Int(multiplier)),
+                // An invalid device stops the node before any session is
+                // built, should the multiplier be wrongly accepted.
+                ("device_id".to_string(), PortData::Int(-1)),
+            ]);
+            let err = node
+                .execute(&inputs, &ExecutionContext::default())
+                .err()
+                .expect("the multiplier must be rejected");
+            assert!(
+                err.to_string().contains("multiplier must be >= 2"),
+                "{multiplier}: {err:#}"
+            );
+        }
     }
 
     #[test]
@@ -1818,6 +1865,22 @@ mod tests {
         assert!((arr[[0, 0, 0, 0]] - 0.0).abs() < 1e-6);
         assert!((arr[[0, 1, 0, 0]] - 128.0 / 255.0).abs() < 1e-3);
         assert!((arr[[0, 2, 0, 0]] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frames_smaller_than_the_reflection_padding_are_rejected() {
+        // 12 rows need 20 rows of reflection padding, more than the frame has.
+        let rgb = vec![0u8; 12 * 40 * 3];
+        let err = cpu_rgb_to_nchw(&rgb, 40, 12, 8).expect_err("12 rows cannot be padded");
+        assert!(err.to_string().contains("at least 16x16"), "{err:#}");
+
+        let f32_planes = vec![0.0_f32; 3 * 40 * 12];
+        let err = nchw_f32_to_array4(&f32_planes, 40, 12).expect_err("12 columns cannot be padded");
+        assert!(err.to_string().contains("at least 16x16"), "{err:#}");
+
+        let f16_planes = vec![0_u16; 3 * 12 * 12];
+        let err = nchw_f16_to_array4(&f16_planes, 12, 12).expect_err("12x12 cannot be padded");
+        assert!(err.to_string().contains("at least 16x16"), "{err:#}");
     }
 
     #[test]
@@ -3173,5 +3236,25 @@ mod tests {
             }
             _ => panic!("Expected CpuRgb"),
         }
+    }
+
+    #[test]
+    fn crop_output_rejects_unexpected_output_shape_without_panicking() {
+        let img0 = ndarray::Array4::<f32>::zeros((1, 3, 8, 8));
+
+        let too_small_padded = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 4, 4]);
+        let err = crop_output(too_small_padded, &img0, 6, 6).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let too_small_unpadded = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 4, 4]);
+        let err = crop_output(too_small_unpadded, &img0, 8, 8).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let wrong_channels = ndarray::ArrayD::<f32>::zeros(vec![1, 4, 8, 8]);
+        let err = crop_output(wrong_channels, &img0, 8, 8).unwrap_err();
+        assert!(err.to_string().contains("unexpected output shape"), "{err}");
+
+        let larger_orig = ndarray::ArrayD::<f32>::zeros(vec![1, 3, 8, 8]);
+        assert!(crop_output(larger_orig, &img0, 10, 8).is_err());
     }
 }

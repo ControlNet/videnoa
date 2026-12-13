@@ -60,7 +60,7 @@ export function WorkerDeleteDialog({ worker, deleting, onClose, onConfirm }: Wor
           <h2 id="worker-delete-title">Delete {worker.name}?</h2>
         </header>
         <p id="worker-delete-description">
-          Remove the worker at <code>{worker.api_url}</code>. Durable task references block deletion; disabling the worker is the non-destructive alternative.
+          Remove the worker at <code>{worker.endpoint_id ?? worker.api_url}</code>. Durable task references block deletion; disabling the worker is the non-destructive alternative.
         </p>
         <footer>
           <span className="spacer" />

@@ -2,8 +2,10 @@
 //! bounded stderr capture for error messages, a deadline for `wait`, and a
 //! deadline-bounded run with concurrent stdin/stdout/stderr.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,7 +21,9 @@ pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
 ///   being killed mid-write next to the user's output.
 /// - Windows: before the first child starts, this process joins a job
 ///   object that kills its members when Videnoa exits, however it exits;
-///   children inherit it, so FFmpeg never outlives Videnoa.
+///   children inherit it, so FFmpeg never outlives Videnoa. Each child is
+///   also started with `CREATE_NO_WINDOW` so the GUI-subsystem desktop build
+///   does not open a console window for child processes.
 pub(crate) fn configure_child(command: &mut Command) {
     #[cfg(unix)]
     {
@@ -28,13 +32,16 @@ pub(crate) fn configure_child(command: &mut Command) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
         static JOINED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         JOINED.get_or_init(|| {
             if let Err(error) = kill_children_with_this_process() {
                 tracing::warn!(%error, "Child processes are not tied to Videnoa's lifetime and may outlive it");
             }
         });
-        let _ = command;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 }
 
@@ -75,6 +82,22 @@ fn kill_children_with_this_process() -> std::io::Result<()> {
         // and that is what ends the job's other members.
     }
     Ok(())
+}
+
+/// `path` as a positional argument for FFmpeg, FFprobe or MKVToolNix. A
+/// relative path whose first component starts with `-` would be read as an
+/// option, and mkvmerge reads `@file` as an options file and `+file` or
+/// `=file` as append or no-split markers, so such paths get a `./` prefix.
+pub(crate) fn positional_path(path: &Path) -> Cow<'_, Path> {
+    let looks_like_an_option = match path.components().next() {
+        Some(Component::Normal(first)) => first.to_string_lossy().starts_with(['-', '@', '+', '=']),
+        _ => false,
+    };
+    if looks_like_an_option {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Drains a child's stderr on a background thread so the child never blocks
@@ -159,6 +182,35 @@ pub(crate) fn wait_or_kill(
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits for `child` to exit, polling `stop`. When `stop` returns true
+/// first, the child is killed and reaped and `Ok(None)` is returned.
+pub(crate) fn wait_unless(
+    child: &mut Child,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Reads `pipe` to its end on a background thread.
+pub(crate) fn read_to_end_on_thread(
+    mut pipe: impl Read + Send + 'static,
+) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).map(|_| bytes)
+    })
 }
 
 /// Result of [`output_with_timeout`].
@@ -254,6 +306,27 @@ pub(crate) fn output_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_paths_never_look_like_options() {
+        for (path, expected) in [
+            ("-x.mkv", "./-x.mkv"),
+            ("@opts.json", "./@opts.json"),
+            ("+part.mkv", "./+part.mkv"),
+            ("=part.mkv", "./=part.mkv"),
+            ("-out/.x.videnoa-direct.mkv", "./-out/.x.videnoa-direct.mkv"),
+            ("episode.mkv", "episode.mkv"),
+            ("dir/-x.mkv", "dir/-x.mkv"),
+            ("./-x.mkv", "./-x.mkv"),
+            ("/videos/@x.mkv", "/videos/@x.mkv"),
+        ] {
+            assert_eq!(
+                positional_path(Path::new(path)),
+                Path::new(expected),
+                "{path}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

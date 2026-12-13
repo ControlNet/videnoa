@@ -1,13 +1,17 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getWorkflowInterface } from '@/api/client';
+import { getWorkflowInterface, listModels } from '@/api/client';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { i18n } from '@/i18n';
 import { useJobStore } from '@/stores/job-store';
 import { useNodeDefinitions } from '@/stores/node-definitions-store';
 import { useWorkflowStore } from '@/stores/workflow-store';
 import { CustomNode, defaultPixelFormat, modelSelectionParams } from '../CustomNode';
+
+const { updateNodeInternalsMock } = vi.hoisted(() => ({
+  updateNodeInternalsMock: vi.fn(),
+}));
 
 vi.mock('@xyflow/react', () => ({
   Handle: ({ id, type }: { id: string; type: string }) => (
@@ -17,7 +21,7 @@ vi.mock('@xyflow/react', () => ({
     Left: 'left',
     Right: 'right',
   },
-  useUpdateNodeInternals: () => () => undefined,
+  useUpdateNodeInternals: () => updateNodeInternalsMock,
 }));
 
 vi.mock('@/api/client', () => ({
@@ -112,6 +116,57 @@ const VIDEO_OUTPUT_DESCRIPTOR = {
   outputs: [],
 };
 
+const STRING_TEMPLATE_DESCRIPTOR = {
+  node_type: 'StringTemplate',
+  display_name: 'String Template',
+  category: 'utility',
+  accent_color: '#6366F1',
+  icon: 'braces',
+  inputs: [
+    { name: 'num_input', port_type: 'Int', direction: 'param', required: false, default_value: 0, ui_hint: null, enum_options: null, dynamic_type_param: null },
+    { name: 'template', port_type: 'Str', direction: 'param', required: false, default_value: '', ui_hint: null, enum_options: null, dynamic_type_param: null },
+    { name: 'strict', port_type: 'Bool', direction: 'param', required: false, default_value: true, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+  outputs: [
+    { name: 'value', port_type: 'Str', direction: 'stream', required: false, default_value: null, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+};
+
+const FLOAT_PARAM_DESCRIPTOR = {
+  node_type: 'ColorAdjust',
+  display_name: 'Color Adjust',
+  category: 'filter',
+  accent_color: '#F59E0B',
+  icon: 'palette',
+  inputs: [
+    { name: 'gamma', port_type: 'Float', direction: 'param', required: false, default_value: 1, ui_hint: null, enum_options: null, dynamic_type_param: null },
+  ],
+  outputs: [],
+};
+
+function StoreBackedNode({ id }: { id: string }) {
+  const node = useWorkflowStore((s) => s.nodes.find((n) => n.id === id));
+  if (!node) return null;
+  return (
+    <CustomNode
+      {...({
+        id: node.id,
+        data: node.data,
+      } as unknown as React.ComponentProps<typeof CustomNode>)}
+    />
+  );
+}
+
+async function renderStoreNode(id: string): Promise<void> {
+  await act(async () => {
+    render(
+      <TooltipProvider>
+        <StoreBackedNode id={id} />
+      </TooltipProvider>,
+    );
+  });
+}
+
 async function renderNode(
   nodeType: string,
   id: string,
@@ -135,6 +190,7 @@ async function renderNode(
 }
 
 beforeEach(() => {
+  updateNodeInternalsMock.mockClear();
   useNodeDefinitions.setState({
     descriptors: [PRINT_DESCRIPTOR, VIDEO_INPUT_DESCRIPTOR, CONSTANT_DESCRIPTOR, VIDEO_OUTPUT_DESCRIPTOR],
     loading: false,
@@ -231,6 +287,79 @@ describe('CustomNode sub-workflow interface', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(
       'Could not load the interface of sub.json',
     );
+  });
+
+  it('stores the fetched interface without adding an undo step', async () => {
+    useNodeDefinitions.setState({ descriptors: [WORKFLOW_DESCRIPTOR] });
+    vi.mocked(getWorkflowInterface).mockResolvedValueOnce({
+      inputs: [{ name: 'clip', port_type: 'Path' }],
+      outputs: [],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'wf-1', node_type: 'Workflow', params: { workflow_path: 'sub.json' } }],
+      connections: [],
+    });
+
+    await renderNode('Workflow', 'wf-1', { workflow_path: 'sub.json' });
+
+    const state = useWorkflowStore.getState();
+    expect(state.nodes[0]?.data.params.interface_inputs).toBe(
+      JSON.stringify([{ name: 'clip', port_type: 'Path' }]),
+    );
+    expect(state.past).toHaveLength(0);
+  });
+
+  it('prunes edges whose sub-workflow ports disappeared after fetching the interface', async () => {
+    useNodeDefinitions.setState({ descriptors: [WORKFLOW_DESCRIPTOR] });
+    vi.mocked(getWorkflowInterface).mockResolvedValueOnce({
+      inputs: [{ name: 'kept_in', port_type: 'Str' }],
+      outputs: [{ name: 'kept_out', port_type: 'Str' }],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [
+        { id: 'src', node_type: 'Constant', params: { type: 'Str', value: 'v' } },
+        {
+          id: 'wf-1',
+          node_type: 'Workflow',
+          params: {
+            workflow_path: 'sub.json',
+            interface_inputs: [
+              { name: 'kept_in', port_type: 'Str' },
+              { name: 'removed_in', port_type: 'Str' },
+            ],
+            interface_outputs: [
+              { name: 'kept_out', port_type: 'Str' },
+              { name: 'removed_out', port_type: 'Str' },
+            ],
+          },
+        },
+        { id: 'dst', node_type: 'Print', params: {} },
+      ],
+      connections: [
+        { from_node: 'src', from_port: 'value', to_node: 'wf-1', to_port: 'kept_in', port_type: 'Str' },
+        { from_node: 'src', from_port: 'value', to_node: 'wf-1', to_port: 'removed_in', port_type: 'Str' },
+        { from_node: 'wf-1', from_port: 'kept_out', to_node: 'dst', to_port: 'value', port_type: 'Str' },
+        { from_node: 'wf-1', from_port: 'removed_out', to_node: 'dst', to_port: 'value', port_type: 'Str' },
+      ],
+    });
+
+    await renderNode('Workflow', 'wf-1', {
+      workflow_path: 'sub.json',
+      interface_inputs: JSON.stringify([
+        { name: 'kept_in', port_type: 'Str' },
+        { name: 'removed_in', port_type: 'Str' },
+      ]),
+      interface_outputs: JSON.stringify([
+        { name: 'kept_out', port_type: 'Str' },
+        { name: 'removed_out', port_type: 'Str' },
+      ]),
+    });
+
+    const connections = useWorkflowStore.getState().exportWorkflow().connections;
+    expect(connections.map((c) => [c.from_node, c.from_port, c.to_node, c.to_port])).toEqual([
+      ['src', 'value', 'wf-1', 'kept_in'],
+      ['wf-1', 'kept_out', 'dst', 'value'],
+    ]);
   });
 });
 
@@ -365,6 +494,82 @@ describe('CustomNode VideoOutput encoder controls', () => {
     expect(defaultPixelFormat('hevc_nvenc')).toBe('p010le');
     expect(defaultPixelFormat('h264_nvenc')).toBe('yuv420p');
   });
+
+  it('notifies xyflow via updateNodeInternals when VideoOutput swaps codec handles', async () => {
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'vo-swap', node_type: 'VideoOutput', params: { codec: 'libx265' } }],
+      connections: [],
+    });
+
+    await renderStoreNode('vo-swap');
+    updateNodeInternalsMock.mockClear();
+
+    await act(async () => {
+      useWorkflowStore.getState().updateNodeParams('vo-swap', { codec: 'hevc_nvenc' });
+    });
+
+    expect(screen.getByTestId('handle-target-cq_value')).toBeInTheDocument();
+    expect(screen.getByTestId('handle-target-nvenc_preset')).toBeInTheDocument();
+    expect(updateNodeInternalsMock).toHaveBeenCalledWith('vo-swap');
+  });
+});
+
+describe('CustomNode numeric draft editing (F34, F38)', () => {
+  it('keeps StringTemplate num_input, handles, and edges intact while cleared and restores on blur', async () => {
+    useNodeDefinitions.setState({
+      descriptors: [CONSTANT_DESCRIPTOR, STRING_TEMPLATE_DESCRIPTOR],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [
+        { id: 'src', node_type: 'Constant', params: { type: 'Str', value: 'hello' } },
+        { id: 'tpl', node_type: 'StringTemplate', params: { num_input: 2, template: '{str0}-{str1}', strict: true } },
+      ],
+      connections: [
+        { from_node: 'src', from_port: 'value', to_node: 'tpl', to_port: 'str0', port_type: 'Str' },
+        { from_node: 'src', from_port: 'value', to_node: 'tpl', to_port: 'str1', port_type: 'Str' },
+      ],
+    });
+
+    await renderStoreNode('tpl');
+
+    const numInput = screen.getByDisplayValue('2') as HTMLInputElement;
+    fireEvent.change(numInput, { target: { value: '' } });
+
+    expect(numInput.value).toBe('');
+    expect(useWorkflowStore.getState().nodes[1].data.params.num_input).toBe(2);
+    expect(screen.getByTestId('handle-target-str0')).toBeInTheDocument();
+    expect(screen.getByTestId('handle-target-str1')).toBeInTheDocument();
+    expect(useWorkflowStore.getState().edges).toHaveLength(2);
+
+    fireEvent.blur(numInput);
+    expect(numInput.value).toBe('2');
+
+    fireEvent.change(numInput, { target: { value: '' } });
+    fireEvent.change(numInput, { target: { value: '3' } });
+    expect(useWorkflowStore.getState().nodes[1].data.params.num_input).toBe(3);
+    expect(screen.getByTestId('handle-target-str2')).toBeInTheDocument();
+  });
+
+  it('preserves Float draft "1.0" across self-commit on the way to "1.05"', async () => {
+    useNodeDefinitions.setState({
+      descriptors: [FLOAT_PARAM_DESCRIPTOR],
+    });
+    useWorkflowStore.getState().loadWorkflow({
+      nodes: [{ id: 'adj', node_type: 'ColorAdjust', params: { gamma: 0.5 } }],
+      connections: [],
+    });
+
+    await renderStoreNode('adj');
+
+    const gammaInput = screen.getByDisplayValue('0.5') as HTMLInputElement;
+    fireEvent.change(gammaInput, { target: { value: '1.0' } });
+    expect(gammaInput.value).toBe('1.0');
+    expect(useWorkflowStore.getState().nodes[0].data.params.gamma).toBe(1);
+
+    fireEvent.change(gammaInput, { target: { value: '1.05' } });
+    expect(gammaInput.value).toBe('1.05');
+    expect(useWorkflowStore.getState().nodes[0].data.params.gamma).toBe(1.05);
+  });
 });
 
 describe('modelSelectionParams', () => {
@@ -401,6 +606,33 @@ describe('modelSelectionParams', () => {
     expect(modelSelectionParams('FrameInterpolation', 'models/rife.onnx', model(4))).toEqual({
       model_path: 'models/rife.onnx',
     });
+  });
+
+  it('matches exact model basename across forward and backward slashes instead of endsWith suffix', async () => {
+    const SUPER_RES_DESCRIPTOR = {
+      node_type: 'SuperResolution',
+      display_name: 'Super Resolution',
+      category: 'ai',
+      accent_color: '#EC4899',
+      icon: 'scaling',
+      inputs: [
+        { name: 'model_path', port_type: 'Str', direction: 'param', required: false, default_value: '', ui_hint: null, enum_options: null, dynamic_type_param: null },
+      ],
+      outputs: [],
+    };
+    useNodeDefinitions.setState({ descriptors: [SUPER_RES_DESCRIPTOR] });
+    vi.mocked(listModels).mockResolvedValue([
+      { ...model(2), name: 'esrgan', filename: 'esrgan.onnx' },
+      { ...model(4), name: 'real_esrgan', filename: 'real_esrgan.onnx' },
+    ]);
+
+    await renderNode('SuperResolution', 'sr-1', { model_path: 'models/real_esrgan.onnx' });
+    expect(screen.getByRole('combobox')).toHaveTextContent('real_esrgan');
+    cleanup();
+
+    await renderNode('SuperResolution', 'sr-2', { model_path: 'models\\real_esrgan.onnx' });
+    expect(screen.getByRole('combobox')).toHaveTextContent('real_esrgan');
+    vi.mocked(listModels).mockResolvedValue([]);
   });
 });
 

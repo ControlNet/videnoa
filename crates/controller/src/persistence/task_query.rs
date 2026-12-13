@@ -15,9 +15,11 @@ impl Store {
         &self,
         query: &TaskListQuery,
     ) -> Result<PageResult<TaskRecord>, PersistenceError> {
-        let total = self.task_count(query).await?;
+        let mut tx = self.database.pool().begin().await?;
+        let total = count_tasks_in(&mut *tx, query).await?;
         let mut builder = page_builder(query, false)?;
-        let rows = builder.build().fetch_all(self.database.pool()).await?;
+        let rows = builder.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         let items = rows.iter().map(map_task).collect::<Result<Vec<_>, _>>()?;
         Ok(PageResult { items, total })
     }
@@ -25,14 +27,7 @@ impl Store {
     /// # Errors
     /// Returns an error when `SQLite` access or count conversion fails.
     pub async fn task_count(&self, query: &TaskListQuery) -> Result<u64, PersistenceError> {
-        let mut builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM tasks WHERE 1 = 1");
-        push_filters(&mut builder, query);
-        let count: i64 = builder
-            .build()
-            .fetch_one(self.database.pool())
-            .await?
-            .try_get(0)?;
-        super::codec::rust_u64("task_count", count)
+        count_tasks_in(self.database.pool(), query).await
     }
 
     /// # Errors
@@ -105,8 +100,18 @@ impl Store {
     }
 }
 
+async fn count_tasks_in<'e, E>(executor: E, query: &TaskListQuery) -> Result<u64, PersistenceError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let mut builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM tasks WHERE 1 = 1");
+    push_filters(&mut builder, query);
+    let count: i64 = builder.build().fetch_one(executor).await?.try_get(0)?;
+    super::codec::rust_u64("task_count", count)
+}
+
 async fn plan(store: &Store, sql: &str) -> Result<Vec<String>, PersistenceError> {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(store.database.pool())
         .await?
         .iter()
@@ -117,7 +122,7 @@ async fn plan(store: &Store, sql: &str) -> Result<Vec<String>, PersistenceError>
 fn page_builder(
     query: &TaskListQuery,
     explain: bool,
-) -> Result<QueryBuilder<'static, Sqlite>, PersistenceError> {
+) -> Result<QueryBuilder<Sqlite>, PersistenceError> {
     let prefix = if explain {
         format!("EXPLAIN QUERY PLAN SELECT {TASK_COLUMNS} FROM tasks WHERE 1 = 1")
     } else {
@@ -137,7 +142,7 @@ fn page_builder(
     Ok(builder)
 }
 
-fn push_filters(builder: &mut QueryBuilder<'static, Sqlite>, query: &TaskListQuery) {
+fn push_filters(builder: &mut QueryBuilder<Sqlite>, query: &TaskListQuery) {
     if let Some(status) = query.status {
         builder
             .push(" AND status = ")
@@ -174,11 +179,7 @@ fn push_filters(builder: &mut QueryBuilder<'static, Sqlite>, query: &TaskListQue
     }
 }
 
-fn push_order(
-    builder: &mut QueryBuilder<'static, Sqlite>,
-    sort: TaskSortField,
-    direction: SortDirection,
-) {
+fn push_order(builder: &mut QueryBuilder<Sqlite>, sort: TaskSortField, direction: SortDirection) {
     let direction = match direction {
         SortDirection::Asc => " ASC",
         SortDirection::Desc => " DESC",
@@ -198,7 +199,7 @@ fn push_order(
     }
 }
 
-fn order(builder: &mut QueryBuilder<'static, Sqlite>, field: &'static str, direction: &str) {
+fn order(builder: &mut QueryBuilder<Sqlite>, field: &'static str, direction: &str) {
     builder
         .push(" ORDER BY ")
         .push(field)
@@ -206,11 +207,7 @@ fn order(builder: &mut QueryBuilder<'static, Sqlite>, field: &'static str, direc
         .push(", id ASC");
 }
 
-fn nullable_order(
-    builder: &mut QueryBuilder<'static, Sqlite>,
-    field: &'static str,
-    direction: &str,
-) {
+fn nullable_order(builder: &mut QueryBuilder<Sqlite>, field: &'static str, direction: &str) {
     builder
         .push(" ORDER BY ")
         .push(field)

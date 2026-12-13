@@ -1,7 +1,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use axum::extract::State;
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +18,15 @@ use crate::remote::PayloadLimits;
 use crate::scheduler::Scheduler;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The roots as the Controller stored them: on Windows they are the resolved
+/// spelling, not a runner's 8.3 short %TEMP% path.
+fn unchanged_paths(state: &OperationsState) -> SettingsPaths {
+    SettingsPaths {
+        data_root: state.config.paths.data_root.clone(),
+        cache_root: state.config.paths.temp_root.clone(),
+    }
+}
 
 async fn assert_hot_runtime(
     workspace: &TempDir,
@@ -113,10 +123,7 @@ async fn settings_update_persists_toml_and_hot_applies_every_public_field() -> T
     drop(reservation);
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -191,8 +198,9 @@ async fn path_change_is_staged_for_restart_after_scheduler_is_drained() -> TestR
         payload_limits: PayloadLimits::new(1024 * 1024, 64 * 1024)?,
     });
     let current = store.config_manager().settings()?;
-    let moved_data = workspace.path().join("moved-data");
-    let moved_cache = workspace.path().join("media/.videnoa-cache");
+    let root = crate::paths::normalize_resolved(bootstrap.workspace().to_path_buf());
+    let moved_data = root.join("moved-data");
+    let moved_cache = root.join("media").join(".videnoa-cache");
     let request = SettingsUpdateRequest {
         version: current.version,
         paths: SettingsPaths {
@@ -309,10 +317,7 @@ async fn toml_failure_changes_neither_runtime_nor_generation() -> TestResult {
     let current = store.config_manager().settings()?;
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -371,10 +376,7 @@ async fn server_change_without_listener_capability_is_rejected_before_commit() -
     let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -399,6 +401,9 @@ async fn server_change_without_listener_capability_is_rejected_before_commit() -
     Ok(())
 }
 
+// Windows lets a wildcard bind share a port with a held specific address, so
+// this host change hot-applies there instead of being rejected.
+#[cfg(unix)]
 #[tokio::test]
 async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> TestResult {
     // Given: settings whose live listener holds 127.0.0.1:P and a live listener capability.
@@ -437,10 +442,7 @@ async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> Te
     let current_server = current.server.clone();
     let mut request = SettingsUpdateRequest {
         version: current.version,
-        paths: SettingsPaths {
-            data_root: workspace.path().join("data"),
-            cache_root: workspace.path().join("data"),
-        },
+        paths: unchanged_paths(&state),
         server: current.server,
         auth: current.auth,
         scheduler: current.scheduler,
@@ -465,5 +467,344 @@ async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> Te
     assert_eq!(unchanged.version, current.version);
     assert_eq!(unchanged.server, current_server);
     drop(live);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_lifetime_beyond_bound_is_rejected_before_commit() -> TestResult {
+    // Given: an idle Controller with a saved configuration document.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let database = Database::open(DatabaseOptions::new(
+        workspace.path().join("data/controller.sqlite3"),
+    ))
+    .await?;
+    let store = Store::new(database);
+    let config = bootstrap.initialize(&store)?;
+    let paths = PathCapabilities::open(&config.paths)?;
+    let scheduler = Scheduler::load(store.clone())?;
+    let auth = AuthService::new(config.auth.clone(), store.clone())?;
+    let state = OperationsState::new(OperationsDependencies {
+        auth,
+        store: store.clone(),
+        scheduler,
+        paths,
+        config,
+        events: EventHub::new(),
+        payload_limits: PayloadLimits::new(1024 * 1024, 64 * 1024)?,
+    });
+    let document = std::fs::read_to_string(bootstrap.config_file())?;
+
+    // Past chrono's date range, and past its TimeDelta range.
+    for absolute in [10_000_000_000_000, i64::MAX.unsigned_abs()] {
+        let current = store.config_manager().settings()?;
+        let mut request = SettingsUpdateRequest {
+            version: current.version,
+            paths: SettingsPaths {
+                data_root: workspace.path().join("data"),
+                cache_root: workspace.path().join("data"),
+            },
+            server: current.server,
+            auth: current.auth,
+            scheduler: current.scheduler,
+            timeouts: current.timeouts,
+            retry: current.retry,
+            iroh: None,
+        };
+        request.auth.session_absolute_seconds = absolute;
+
+        // When: the lifetime cannot be represented as a session deadline.
+        let result = super::update(State(state.clone()), Ok(Json(request))).await;
+
+        // Then: it is a field error and nothing is written.
+        assert!(
+            matches!(
+                result,
+                Err(OperationsError::InvalidField("session_absolute_seconds", _))
+            ),
+            "{absolute}"
+        );
+        assert_eq!(store.config_manager().settings()?.version, current.version);
+        assert_eq!(std::fs::read_to_string(bootstrap.config_file())?, document);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_valid_long_timeouts_and_many_attempts_can_be_saved() -> TestResult {
+    // Given: an idle Controller.
+    let (_workspace, _bootstrap, state) = idle_settings_fixture().await?;
+    let current = state.store.config_manager().settings()?;
+    let mut request = SettingsUpdateRequest {
+        version: current.version,
+        paths: unchanged_paths(&state),
+        server: current.server,
+        auth: current.auth,
+        scheduler: current.scheduler,
+        timeouts: current.timeouts,
+        retry: current.retry,
+        iroh: None,
+    };
+    // Values a hand-edited controller.toml may hold and startup accepts.
+    request.timeouts.transfer_seconds = 30 * 24 * 60 * 60;
+    request.retry.maximum_seconds = 30 * 24 * 60 * 60;
+    request.retry.max_attempts = 1_000;
+
+    // When: the Settings page saves them unchanged.
+    let result = super::update(State(state.clone()), Ok(Json(request))).await;
+
+    // Then: the update is accepted.
+    assert!(result.is_ok(), "{:?}", result.err());
+    let saved = state.store.config_manager().settings()?;
+    assert_eq!(saved.timeouts.transfer_seconds, 30 * 24 * 60 * 60);
+    assert_eq!(saved.retry.max_attempts, 1_000);
+    Ok(())
+}
+
+async fn idle_settings_fixture() -> TestResult<(TempDir, ConfigBootstrap, OperationsState)> {
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let database = Database::open(DatabaseOptions::new(
+        bootstrap
+            .config()
+            .paths
+            .data_root
+            .join("controller.sqlite3"),
+    ))
+    .await?;
+    let store = Store::new(database);
+    let config = bootstrap.initialize(&store)?;
+    let paths = PathCapabilities::open(&config.paths)?;
+    let scheduler = Scheduler::load(store.clone())?;
+    let auth = AuthService::new(config.auth.clone(), store.clone())?;
+    let state = OperationsState::new(OperationsDependencies {
+        auth,
+        store,
+        scheduler,
+        paths,
+        config,
+        events: EventHub::new(),
+        payload_limits: PayloadLimits::new(1024 * 1024, 64 * 1024)?,
+    });
+    Ok((workspace, bootstrap, state))
+}
+
+fn paused_path_request(
+    state: &OperationsState,
+    paths: SettingsPaths,
+) -> TestResult<SettingsUpdateRequest> {
+    let current = state.store.config_manager().settings()?;
+    Ok(SettingsUpdateRequest {
+        version: current.version,
+        paths,
+        server: current.server,
+        auth: current.auth,
+        scheduler: crate::domain::SchedulerStatus {
+            paused: true,
+            ..current.scheduler
+        },
+        timeouts: current.timeouts,
+        retry: current.retry,
+        iroh: None,
+    })
+}
+
+#[tokio::test]
+async fn path_change_rejects_destinations_startup_would_reject() -> TestResult {
+    // Given: an idle Controller with a paused scheduler and invalid root destinations.
+    let (_workspace, bootstrap, state) = idle_settings_fixture().await?;
+    let root = crate::paths::normalize_resolved(bootstrap.workspace().to_path_buf());
+    let nonempty_data = root.join("nonempty-data");
+    std::fs::create_dir(&nonempty_data)?;
+    std::fs::write(nonempty_data.join("keep.txt"), "occupied")?;
+    let nonempty_cache = root.join("nonempty-cache");
+    std::fs::create_dir(&nonempty_cache)?;
+    std::fs::write(nonempty_cache.join("movie.mkv"), "occupied")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&nonempty_data, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&nonempty_cache, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let regular_file = root.join("not-a-dir");
+    std::fs::write(&regular_file, "file")?;
+    let active_data = state.config.paths.data_root.clone();
+    let active_cache = state.config.paths.temp_root.clone();
+    let cases = vec![
+        (
+            "paths.data_root",
+            nonempty_data.clone(),
+            active_cache.clone(),
+        ),
+        (
+            "paths.data_root",
+            active_data.join("nested"),
+            active_cache.clone(),
+        ),
+        ("paths.data_root", root.clone(), active_cache.clone()),
+        (
+            "paths.data_root",
+            regular_file.clone(),
+            active_cache.clone(),
+        ),
+        (
+            "paths.cache_root",
+            active_data.clone(),
+            nonempty_cache.clone(),
+        ),
+        (
+            "paths.cache_root",
+            root.join("new-parent/data"),
+            root.join("new-parent"),
+        ),
+        ("paths.cache_root", active_data.clone(), regular_file),
+    ];
+    #[cfg(unix)]
+    let symlink_cases = {
+        let real = root.join("real");
+        std::fs::create_dir(&real)?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        vec![
+            ("paths.data_root", link.join("data"), active_cache),
+            ("paths.cache_root", active_data, link.join("cache")),
+        ]
+    };
+    #[cfg(not(unix))]
+    let symlink_cases = Vec::new();
+
+    // When / Then: every destination startup would reject fails settings apply before commit.
+    let document = std::fs::read_to_string(bootstrap.config_file())?;
+    let initial_version = state.store.config_manager().settings()?.version;
+    for (expected_field, data_root, cache_root) in cases.into_iter().chain(symlink_cases) {
+        let candidate = SettingsPaths {
+            data_root,
+            cache_root,
+        };
+        let result = apply(&state, paused_path_request(&state, candidate.clone())?).await;
+        assert!(
+            matches!(result, Err(OperationsError::InvalidField(field, _)) if field == expected_field),
+            "expected InvalidField({expected_field}) for {candidate:?}, got {:?}",
+            result.map(|_| ())
+        );
+        assert_eq!(
+            state.store.config_manager().settings()?.version,
+            initial_version
+        );
+        assert_eq!(std::fs::read_to_string(bootstrap.config_file())?, document);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&nonempty_data)?.permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&nonempty_cache)?.permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn path_change_accepts_empty_destinations_and_restarts_cleanly() -> TestResult {
+    // Given: an idle Controller and empty existing destinations.
+    let (workspace, bootstrap, state) = idle_settings_fixture().await?;
+    let root = crate::paths::normalize_resolved(bootstrap.workspace().to_path_buf());
+    let moved_data = root.join("moved-data");
+    let moved_cache = root.join("moved-cache");
+    std::fs::create_dir(&moved_data)?;
+    std::fs::create_dir(&moved_cache)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&moved_data, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&moved_cache, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let request = paused_path_request(
+        &state,
+        SettingsPaths {
+            data_root: moved_data.clone(),
+            cache_root: moved_cache.clone(),
+        },
+    )?;
+
+    // When: settings apply stages the move, then the Controller restarts twice.
+    let _ = apply(&state, request)
+        .await
+        .map_err(|error| std::io::Error::other(format!("settings update failed: {error:?}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&moved_data)?.permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&moved_cache)?.permissions().mode() & 0o777,
+            0o755
+        );
+    }
+    let restarted = ConfigBootstrap::open(workspace.path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&moved_data)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&moved_cache)?.permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    // Simulate a task workspace left behind in the dedicated cache root across restarts.
+    std::fs::create_dir(moved_cache.join(crate::domain::TaskId::random().to_string()))?;
+    let second_restart = ConfigBootstrap::open(workspace.path())?;
+
+    // Then: both restarts succeed with the moved roots active.
+    assert_eq!(
+        crate::paths::normalize_resolved(restarted.config().paths.data_root.clone()),
+        moved_data
+    );
+    assert_eq!(
+        crate::paths::normalize_resolved(second_restart.config().paths.temp_root.clone()),
+        moved_cache
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_root_only_change_keeps_prior_data_root_as_cache_root() -> TestResult {
+    // Given: a default installation where data_root and cache_root share workspace/data.
+    let (workspace, bootstrap, state) = idle_settings_fixture().await?;
+    let root = crate::paths::normalize_resolved(bootstrap.workspace().to_path_buf());
+    let moved_data = root.join("moved-data");
+    let request = paused_path_request(
+        &state,
+        SettingsPaths {
+            data_root: moved_data.clone(),
+            cache_root: state.config.paths.temp_root.clone(),
+        },
+    )?;
+
+    // When: only data_root changes and the Controller restarts.
+    let _ = apply(&state, request)
+        .await
+        .map_err(|error| std::io::Error::other(format!("settings update failed: {error:?}")))?;
+    let restarted = ConfigBootstrap::open(workspace.path())?;
+
+    // Then: migration succeeds and the prior data_root remains usable as cache_root.
+    assert_eq!(
+        crate::paths::normalize_resolved(restarted.config().paths.data_root.clone()),
+        moved_data
+    );
+    assert_eq!(
+        crate::paths::normalize_resolved(restarted.config().paths.temp_root.clone()),
+        crate::paths::normalize_resolved(state.config.paths.temp_root.clone())
+    );
     Ok(())
 }

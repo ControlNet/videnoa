@@ -2,6 +2,7 @@
 name = "videnoa-desktop"
 version.workspace = true
 rust-version.workspace = true
+license.workspace = true
 edition = "2021"
 
 [[bin]]
@@ -17,5 +18,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tauri = { version = "2" }
+tauri-plugin-single-instance = "2"
 url = { workspace = true }
 sys-locale = "0.3"

@@ -49,7 +49,9 @@ export function useSettingsData(apiClient: ApiClient): SettingsData {
     void apiClient.request("api/settings", { schema: settingsResponseSchema, signal: controller.signal }).then(
       (nextSettings) => {
         if (controller.signal.aborted) return
-        setSettings(nextSettings)
+        // A save that committed while this read was in flight already holds a
+        // newer version; keeping the older read would make the next save 409.
+        setSettings((current) => (current !== null && current.version > nextSettings.version ? current : nextSettings))
         setLoading(false)
       },
       (reason: unknown) => {

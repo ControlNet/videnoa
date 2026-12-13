@@ -7,7 +7,7 @@ use axum::Router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify};
-use videnoa_controller::http_server::{HttpServer, HEADER_READ_TIMEOUT};
+use videnoa_controller::http_server::{HttpServer, CONNECTION_DRAIN_TIMEOUT, HEADER_READ_TIMEOUT};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -182,6 +182,40 @@ async fn graceful_shutdown_stops_accepting_and_drains_in_flight_requests() -> Te
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.ends_with("drained"), "{response}");
     tokio::time::timeout(CLOSE_BOUND, server).await???;
+    Ok(())
+}
+
+#[test]
+fn production_connection_drain_timeout_is_ten_seconds() {
+    assert_eq!(CONNECTION_DRAIN_TIMEOUT, Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn graceful_shutdown_abandons_a_stalled_body_after_the_drain_timeout() -> TestResult {
+    // Given: a handler that waits for a request body.
+    let (listener, address) = bind().await?;
+    let router = Router::new().route("/upload", post(|body: String| async move { body }));
+    let (signal, stop) = oneshot::channel::<()>();
+    let server = tokio::spawn(
+        HttpServer::new(listener, router)
+            .header_read_timeout(TEST_HEADER_TIMEOUT)
+            .connection_drain_timeout(TEST_HEADER_TIMEOUT)
+            .serve_with_graceful_shutdown(async move {
+                let _ = stop.await;
+            }),
+    );
+
+    // When: a peer promises a body it never sends and shutdown is signalled.
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\na")
+        .await?;
+    tokio::time::sleep(TEST_HEADER_TIMEOUT).await;
+    signal.send(()).map_err(|()| "server dropped the signal")?;
+
+    // Then: the server stops waiting for that connection and returns.
+    tokio::time::timeout(CLOSE_BOUND, server).await???;
+    drop(stream);
     Ok(())
 }
 

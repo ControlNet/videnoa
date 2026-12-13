@@ -98,6 +98,56 @@ fn invalid_public_values_return_typed_errors() {
 }
 
 #[test]
+fn session_lifetimes_beyond_one_hundred_years_are_rejected() {
+    // Given: lifetimes past the bound that keeps session deadlines representable.
+    let absolute = complete_config().replace(
+        "session_absolute_seconds = 86400",
+        "session_absolute_seconds = 10000000000000",
+    );
+    let both = absolute.replace(
+        "session_idle_seconds = 3600",
+        "session_idle_seconds = 10000000000000",
+    );
+
+    // When / Then: each lifetime field fails at the typed boundary.
+    assert!(matches!(
+        ControllerConfig::from_toml(&absolute),
+        Err(ConfigError::NumericOverflow {
+            field: "auth.session_absolute_seconds",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ControllerConfig::from_toml(&both),
+        Err(ConfigError::NumericOverflow { .. })
+    ));
+}
+
+#[test]
+fn timeouts_and_retry_delays_share_the_one_hundred_year_bound() -> TestResult {
+    // Given: a month-long transfer timeout, and one a second past the bound.
+    let month = complete_config().replace("transfer_seconds = 300", "transfer_seconds = 2592000");
+    let beyond = complete_config().replace("maximum_seconds = 60", "maximum_seconds = 3153600001");
+
+    // When / Then: the month loads and the excess fails at the typed boundary.
+    assert_eq!(
+        ControllerConfig::from_toml(&month)?
+            .timeouts
+            .transfer
+            .as_secs(),
+        2_592_000
+    );
+    assert!(matches!(
+        ControllerConfig::from_toml(&beyond),
+        Err(ConfigError::NumericOverflow {
+            field: "retry.maximum_seconds",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn serialization_roundtrip_preserves_every_public_field() -> TestResult {
     // Given: a non-default valid configuration.
     let source = complete_config()
@@ -155,7 +205,7 @@ fn iroh_relays_are_optional_validated_and_preserved() -> TestResult {
 
     // When / Then: no section keeps the public N0 network and adds nothing on write.
     let public = ControllerConfig::from_toml(complete_config())?;
-    assert!(public.iroh.relay_urls.is_empty());
+    assert_eq!(public.iroh.relay_urls, Vec::<String>::new());
     assert!(!public.to_toml()?.contains("[iroh]"));
 
     // Relays load and survive the projection the settings API writes back.
@@ -204,6 +254,24 @@ fn history_retention_is_off_by_default_validated_and_preserved() -> TestResult {
         ControllerConfig::from_toml(&zero),
         Err(ConfigError::ZeroValue {
             field: "history.retention_days"
+        })
+    ));
+
+    // A hundred years is the longest period; more is rejected.
+    let century = format!("{}\n[history]\nretention_days = 36500\n", complete_config());
+    let beyond = format!("{}\n[history]\nretention_days = 36501\n", complete_config());
+    assert_eq!(
+        ControllerConfig::from_toml(&century)?
+            .history
+            .retention_days,
+        NonZeroU32::new(36_500)
+    );
+    assert!(matches!(
+        ControllerConfig::from_toml(&beyond),
+        Err(ConfigError::NumericOverflow {
+            field: "history.retention_days",
+            value: 36_501,
+            maximum: 36_500,
         })
     ));
     Ok(())

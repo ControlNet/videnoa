@@ -1,0 +1,11 @@
+# SHA-256 of the `misc` release assets that packaging and setup scripts download.
+# Update this file whenever an asset is replaced:
+#   gh api repos/ControlNet/videnoa/releases/tags/misc --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"'
+be77fd662a155b679eef76ff646329c02b0fe9bee47d1b8c623b8e04f894a8fc  bin_linux64.zip
+0db8501b1f1ea2b9246db4c5e29a6fbddba4da86e4b57a031000cb11c91535cf  bin_win64.zip
+e294dbc6e2fc901f36e8cba027e854fcf77fcb89390c46724511eb25d17d8834  cudnn_linux64_9.14.zip
+1bc1abbd4f1a6ba570d972385bbe8a4effb41aa4ab08bf40562ed9cc7289fd16  lib_linux64.zip.001
+f4bbd8c229e8b086790d474a6dc07d5eee13f1be3b494e9d727b327a632abb6e  lib_linux64.zip.002
+709ba24570321a520b380ed1eb2737b920e0d4aa6fc2b1a3d4b9c87fe67fb6be  lib_win64.zip.001
+686d3be41389ba98cf2e67ec06dc3ded4aaffb8a3021c86ba3018b1c728b6038  lib_win64.zip.002
+7a18b6f63403efbb28ef274ade521e8840de9787ffda549f2dae539c194a6c4d  models.zip

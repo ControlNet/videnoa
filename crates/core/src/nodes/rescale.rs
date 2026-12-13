@@ -126,9 +126,21 @@ impl FrameProcessor for RescaleNode {
 }
 
 /// Output dimensions of a Rescale by `scale_factor`, rounded to the nearest pixel.
+/// The largest width or height a Rescale may produce.
+const MAX_RESCALED_SIDE: u32 = 16384;
+
 pub(crate) fn rescaled_dimensions(in_w: u32, in_h: u32, scale_factor: f64) -> Result<(u32, u32)> {
-    let out_width = (in_w as f64 * scale_factor).round() as u32;
-    let out_height = (in_h as f64 * scale_factor).round() as u32;
+    let out_width = (in_w as f64 * scale_factor).round();
+    let out_height = (in_h as f64 * scale_factor).round();
+    // The preview rescales in-process: a frame of tens of gigabytes would
+    // abort the worker on a failed allocation.
+    if !(out_width <= MAX_RESCALED_SIDE as f64 && out_height <= MAX_RESCALED_SIDE as f64) {
+        bail!(
+            "scaled dimensions {out_width}x{out_height} from {in_w}x{in_h} exceed \
+             {MAX_RESCALED_SIDE} pixels per side"
+        );
+    }
+    let (out_width, out_height) = (out_width as u32, out_height as u32);
     if out_width == 0 || out_height == 0 {
         bail!(
             "scaled dimensions must be positive, got {out_width}x{out_height} from {in_w}x{in_h}"
@@ -330,6 +342,17 @@ mod tests {
     fn test_rescaled_dimensions_rejects_empty_output() {
         let err = rescaled_dimensions(4, 4, 0.01).unwrap_err();
         assert!(err.to_string().contains("must be positive"), "{err}");
+    }
+
+    #[test]
+    fn test_rescaled_dimensions_rejects_oversized_output() {
+        // A 100x factor on 1080p would ask for tens of gigabytes per frame.
+        let err = rescaled_dimensions(1920, 1080, 100.0).unwrap_err();
+        assert!(err.to_string().contains("16384"), "{err}");
+        assert!(rescaled_dimensions(1920, 1080, 1e12).is_err());
+        assert!(rescaled_dimensions(1920, 1080, f64::INFINITY).is_err());
+        assert!(rescaled_dimensions(1920, 1080, f64::NAN).is_err());
+        assert_eq!(rescaled_dimensions(4096, 2160, 4.0).unwrap(), (16384, 8640));
     }
 
     #[test]

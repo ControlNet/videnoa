@@ -55,6 +55,10 @@ If workflows need access to existing host media, additionally mount the media
 directory by adding `-v "$HOME/Videos:/media"` before the image name, then use
 `/media/...` paths in the Worker. This media mount is separate from `/app/data`.
 
+Setting the `PORT` environment variable updates both the Worker server and the
+built-in container healthcheck, whereas changing `server.port` only in
+`config.toml` leaves the healthcheck probing port 3000.
+
 To build locally instead, run the following and replace `controlnet/videnoa:latest` above with `videnoa`:
 
 ```bash
@@ -160,6 +164,16 @@ idle keep-alive connection. Request bodies, uploads, event streams, and
 WebSockets are not limited by this timeout.
 The server speaks HTTP/1.1 only; cleartext HTTP/2 (h2c) is not accepted.
 
+Outbound HTTPS requests (the HTTP request and download nodes, Jellyfin and model
+downloads) prefer the hybrid post-quantum key exchange `X25519MLKEM768` and
+verify certificates against the operating system's certificate store, which is
+the `ca-certificates` package on Linux and is included in the Docker image. A
+certificate must name its host in subjectAltName; a Common Name alone is not
+accepted. The Worker's own listener is plain HTTP, so when a reverse proxy
+terminates HTTPS in front of it, enable `X25519MLKEM768` on the proxy. Caddy 2.10
+or later offers it by default, as does Nginx built against OpenSSL 3.5 or later
+unless `ssl_ecdh_curve` replaces the default list.
+
 ## Video processing notes
 
 ### Colour handling
@@ -191,7 +205,7 @@ The server speaks HTTP/1.1 only; cleartext HTTP/2 (h2c) is not accepted.
 
 ### Requirements
 
-- Rust 1.98.0 (pinned in `rust-toolchain.toml`)
+- Rust 1.100.0 (pinned in `rust-toolchain.toml`)
 - Node.js 24 (the version CI and the Docker build use)
 - FFmpeg, ffprobe, mkvmerge and mkvpropedit from the release media tools bundle
   (FFmpeg 8.1), installed into `bin/` by `scripts/setup_dev_media_tools.sh`
@@ -203,11 +217,11 @@ The server speaks HTTP/1.1 only; cleartext HTTP/2 (h2c) is not accepted.
 Rustup automatically selects the pinned toolchain in this checkout. To install it explicitly:
 
 ```bash
-rustup toolchain install 1.98.0 --profile minimal --component clippy --component rustfmt
+rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
 rustc --version
 ```
 
-The version output should start with `rustc 1.98.0`.
+The version output should start with `rustc 1.100.0`.
 
 ### 1) Prepare runtime libraries, media tools and models
 

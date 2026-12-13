@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { createApiClient } from "../api/client"
 import { type SettingsResponse, settingsUpdateRequestSchema } from "../api/settingsSchemas"
@@ -80,10 +80,10 @@ describe("Settings page", () => {
       auth: { secure_cookie: false, session_absolute_seconds: 31536000, session_idle_seconds: 2592000 },
       iroh: { relay_urls: [], use_public_relays: false },
     })
-    expect(screen.getByLabelText("Absolute session seconds")).not.toHaveAttribute("max")
-    expect(screen.getByLabelText("Idle session seconds")).not.toHaveAttribute("max")
+    expect(screen.getByLabelText("Absolute session seconds")).toHaveAttribute("max", "3153600000")
+    expect(screen.getByLabelText("Idle session seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.getByLabelText("Concurrent uploads")).toHaveAttribute("min", "1")
-    expect(screen.getByLabelText("Transfer timeout seconds")).toHaveAttribute("max", "604800")
+    expect(screen.getByLabelText("Transfer timeout seconds")).toHaveAttribute("max", "3153600000")
     expect(screen.queryByText("/synthetic/workspace")).not.toBeInTheDocument()
     expect(screen.queryByText("/synthetic/controller.toml")).not.toBeInTheDocument()
     expect(screen.queryByText(/migrations|root_handles/i)).not.toBeInTheDocument()
@@ -226,6 +226,171 @@ describe("Settings page", () => {
     expect(healthTimeout).toHaveAttribute("aria-describedby", "settings-health_seconds-error")
     expect(screen.getByText("Enter a valid health timeout.")).toHaveAttribute("role", "alert")
   })
+
+  it("loads settings whose transfer timeout and retry attempts exceed update caps", async () => {
+    // Given: startup-valid settings from controller.toml above the API update caps.
+    const startupSettings = {
+      ...testOnlySettings,
+      timeouts: { ...testOnlySettings.timeouts, transfer_seconds: 1_000_000 },
+      retry: { ...testOnlySettings.retry, max_attempts: 500 },
+    }
+    const apiClient = createApiClient({
+      fetcher: async (input) => new URL(input instanceof Request ? input.url : input).pathname === "/api/readiness"
+        ? Response.json({ status: "ready", checks: [] })
+        : Response.json(startupSettings),
+      onUnauthorized: () => undefined,
+    })
+
+    // When: the Settings page loads.
+    render(<SettingsPage apiClient={apiClient} />)
+
+    // Then: the page renders the startup-valid values instead of failing to load.
+    expect(await screen.findByLabelText("Transfer timeout seconds")).toHaveValue(1_000_000)
+    expect(screen.getByLabelText("Maximum retry attempts")).toHaveValue(500)
+  })
+
+  it("refuses enabling secure session cookie over plain HTTP with a field validation error", async () => {
+    // Given: settings loaded over plain HTTP with secure_cookie disabled.
+    const updates: unknown[] = []
+    const httpSettings = { ...testOnlySettings, secure_cookie: false }
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") {
+          const update = settingsUpdateRequestSchema.parse(await request.json())
+          updates.push(update)
+          return Response.json({ ...httpSettings, version: update.version + 1, secure_cookie: update.auth.secure_cookie })
+        }
+        return Response.json(httpSettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const secureCookie = await screen.findByLabelText("Require secure session cookie")
+    expect(secureCookie).not.toBeChecked()
+
+    // When: the operator enables secure cookies over http: and attempts to save.
+    fireEvent.click(secureCookie)
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: the save is refused client-side and the checkbox owns the validation error.
+    await waitFor(() => expect(secureCookie).toHaveFocus())
+    expect(secureCookie).toHaveAttribute("aria-invalid", "true")
+    expect(secureCookie).toHaveAttribute("aria-describedby", "settings-secure_cookie-error")
+    const errorEl = document.getElementById("settings-secure_cookie-error")
+    expect(errorEl).toHaveAttribute("role", "alert")
+    expect(errorEl).toHaveTextContent(/HTTP/i)
+    expect(updates).toHaveLength(0)
+
+    // When: the operator unchecks it and saves.
+    fireEvent.click(secureCookie)
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: saving succeeds.
+    await waitFor(() => expect(updates).toHaveLength(1))
+    expect(updates[0]).toMatchObject({ auth: { secure_cookie: false } })
+  })
+
+  it("allows enabling secure session cookie when served over HTTPS", async () => {
+    // Given: settings loaded over HTTPS with secure_cookie disabled.
+    const updates: unknown[] = []
+    const httpsSettings = { ...testOnlySettings, secure_cookie: false }
+    vi.stubGlobal("location", { ...window.location, protocol: "https:", origin: "https://localhost:3000" })
+    try {
+      const apiClient = createApiClient({
+        fetcher: async (input, init) => {
+          const request = new Request(input, init)
+          if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+          if (request.method === "PUT") {
+            const update = settingsUpdateRequestSchema.parse(await request.json())
+            updates.push(update)
+            return Response.json({ ...httpsSettings, version: update.version + 1, secure_cookie: update.auth.secure_cookie })
+          }
+          return Response.json(httpsSettings)
+        },
+        onUnauthorized: () => undefined,
+      })
+      render(<SettingsPage apiClient={apiClient} />)
+      const secureCookie = await screen.findByLabelText("Require secure session cookie")
+
+      // When: the operator enables secure cookies over https: and saves.
+      fireEvent.click(secureCookie)
+      fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+      // Then: the update submits with secure_cookie enabled.
+      await waitFor(() => expect(updates).toHaveLength(1))
+      expect(updates[0]).toMatchObject({ auth: { secure_cookie: true } })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("rejects a blank prefetch_per_worker field instead of saving 0, while allowing explicit 0", async () => {
+    // Given: loaded settings with prefetch_per_worker = 1.
+    const updates: unknown[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") {
+          const update = settingsUpdateRequestSchema.parse(await request.json())
+          updates.push(update)
+          return Response.json({ ...testOnlySettings, version: update.version + 1, scheduler: update.scheduler })
+        }
+        return Response.json(testOnlySettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const prefetch = await screen.findByLabelText("Prefetch per worker")
+    expect(prefetch).toHaveValue(1)
+
+    // When: the field is cleared and the form is submitted.
+    fireEvent.change(prefetch, { target: { value: "" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: PUT is not sent and a validation error is attached to the field.
+    await waitFor(() => expect(prefetch).toHaveFocus())
+    expect(prefetch).toHaveAttribute("aria-invalid", "true")
+    expect(prefetch).toHaveAttribute("aria-describedby", "settings-prefetch_per_worker-error")
+    expect(document.getElementById("settings-prefetch_per_worker-error")).toHaveAttribute("role", "alert")
+    expect(updates).toHaveLength(0)
+
+    // When: an explicit "0" is entered and submitted.
+    fireEvent.change(prefetch, { target: { value: "0" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: 0 is saved.
+    await waitFor(() => expect(updates).toHaveLength(1))
+    expect(updates[0]).toMatchObject({ scheduler: { prefetch_per_worker: 0 } })
+  })
+
+  it("asks for a whole number when an integer field is blank or decimal", async () => {
+    // Given: loaded settings.
+    const updates: unknown[] = []
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+        if (request.method === "PUT") updates.push(await request.json())
+        return Response.json(testOnlySettings)
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<SettingsPage apiClient={apiClient} />)
+    const prefetch = await screen.findByLabelText("Prefetch per worker")
+
+    // When: one field is cleared, another holds a decimal, and the form is submitted.
+    fireEvent.change(prefetch, { target: { value: "" } })
+    fireEvent.change(screen.getByLabelText("Concurrent uploads"), { target: { value: "1.5" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: both fields explain what to enter and nothing is saved.
+    await waitFor(() => expect(document.getElementById("settings-prefetch_per_worker-error")).toHaveTextContent("Enter a whole number."))
+    expect(document.getElementById("settings-max_concurrent_uploads-error")).toHaveTextContent("Enter a whole number.")
+    expect(updates).toHaveLength(0)
+  })
 })
 
 // Synthetic settings and HTTP responses exercise the real page and event store.
@@ -329,4 +494,28 @@ it("saves iroh relays one per line and reports the restart without locking the s
   expect(screen.getByText("Restart required")).toBeInTheDocument()
   expect(screen.getByRole("status")).toHaveTextContent("restart required")
   expect(screen.getByRole("button", { name: "Pause scheduler" })).toBeEnabled()
+})
+
+it("links to a wildcard listener through an IPv6 page address without doubling its brackets", async () => {
+  // Given: settings on a wildcard bind, read from a page opened at http://[::1]:3000/.
+  const fetcher: typeof fetch = async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+    if (request.method === "PUT") return Response.json({ ...testOnlySettings, version: 4, server: { host: "0.0.0.0", port: 4555 } })
+    return Response.json(testOnlySettings)
+  }
+  const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+  vi.stubGlobal("location", { ...window.location, protocol: "http:", hostname: "[::1]" })
+  try {
+    render(<SettingsPage apiClient={apiClient} />)
+
+    // When: only the port changes.
+    fireEvent.change(await screen.findByLabelText("Server port"), { target: { value: "4555" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+
+    // Then: the reconnect link keeps the single pair of brackets the page address already has.
+    expect(await screen.findByRole("link", { name: /open Controller at the new address/i })).toHaveAttribute("href", "http://[::1]:4555/")
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

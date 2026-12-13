@@ -65,7 +65,7 @@ pub(crate) async fn insert_batch_task(
         "SELECT {} FROM tasks WHERE id = ?",
         super::task_row::TASK_COLUMNS
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task.id.to_string())
         .fetch_one(connection)
         .await?;

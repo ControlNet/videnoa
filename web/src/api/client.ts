@@ -91,6 +91,8 @@ async function request<T>(
     }
     throw new ApiError(resp.status, message, body);
   }
+  // A 204 has no body to parse.
+  if (resp.status === 204) return undefined as T;
   return resp.json() as Promise<T>;
 }
 
@@ -354,6 +356,10 @@ export function subscribeToProgress(
     ws = new WebSocket(`${proto}//${window.location.host}/api/jobs/${jobId}/ws`);
 
     ws.onmessage = (event: MessageEvent) => {
+      // After an explicit close the owner has moved on; drop late events.
+      if (closed) {
+        return;
+      }
       try {
         const parsed = parseJobWsEvent(JSON.parse(String(event.data)));
         if (!parsed) {
@@ -379,7 +385,6 @@ export function subscribeToProgress(
 
     ws.onclose = () => {
       if (closed) {
-        onClose();
         return;
       }
       if (retries < maxRetries) {
@@ -586,8 +591,13 @@ export function listDirectory(
   return request<FsEntry[]>(`/api/fs/list?${params.toString()}`);
 }
 
-export function browseDirectory(path: string = ''): Promise<FsEntry[]> {
+export function browseDirectory(
+  path: string = '',
+  prefix: string = '',
+): Promise<FsEntry[]> {
   const params = new URLSearchParams();
   if (path) params.set('path', path);
-  return request<FsEntry[]>(`/api/fs/browse?${params.toString()}`);
+  if (prefix) params.set('prefix', prefix);
+  const query = params.toString();
+  return request<FsEntry[]>(query ? `/api/fs/browse?${query}` : '/api/fs/browse');
 }

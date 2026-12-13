@@ -41,7 +41,7 @@ export function PathAutocomplete({
 			const { dir, namePrefix } = splitPathInput(input);
 
 			setLoading(true);
-			browseDirectory(dir)
+			browseDirectory(dir, namePrefix)
 				.then((entries) => {
 					if (id !== fetchIdRef.current) return;
 					const filtered = namePrefix
@@ -69,6 +69,15 @@ export function PathAutocomplete({
 		};
 	}, []);
 
+	// Closing on purpose also drops any pending or in-flight lookup, which
+	// would otherwise reopen the popup when it answers.
+	const dismiss = useCallback(() => {
+		if (debounceRef.current) clearTimeout(debounceRef.current);
+		fetchIdRef.current += 1;
+		setLoading(false);
+		setOpen(false);
+	}, []);
+
 	const handleInputChange = useCallback(
 		(e: React.ChangeEvent<HTMLInputElement>) => {
 			const v = e.target.value;
@@ -86,28 +95,38 @@ export function PathAutocomplete({
 				fetchSuggestions(dirPath);
 			} else {
 				onChange(entry.path);
-				setOpen(false);
+				dismiss();
 			}
 		},
-		[onChange, fetchSuggestions],
+		[onChange, fetchSuggestions, dismiss],
 	);
 
 	const handleFocus = useCallback(() => {
 		fetchSuggestions(value);
 	}, [fetchSuggestions, value]);
 
-	const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-		if (e.key === "Escape") setOpen(false);
-	}, []);
+	const handleKeyDown = useCallback(
+		(e: React.KeyboardEvent) => {
+			if (e.key === "Escape") dismiss();
+		},
+		[dismiss],
+	);
 
 	return (
-		<Popover open={open} onOpenChange={setOpen}>
+		<Popover
+			open={open}
+			onOpenChange={(nextOpen) => {
+				if (nextOpen) setOpen(true);
+				else dismiss();
+			}}
+		>
 			<PopoverAnchor asChild>
 				<Input
 					type="text"
 					value={value}
 					onChange={handleInputChange}
 					onFocus={handleFocus}
+					onBlur={dismiss}
 					onKeyDown={handleKeyDown}
 					className={cn("bg-background/50 border-border/50 px-1.5", className)}
 					placeholder={t("pathAutocomplete.placeholder")}

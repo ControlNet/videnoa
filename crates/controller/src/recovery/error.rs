@@ -18,8 +18,6 @@ pub enum RecoveryError {
     MissingAttempt,
     #[error("durable task is missing its assigned worker")]
     MissingWorker,
-    #[error("durable attempt is missing remote submission evidence")]
-    MissingRemoteEvidence,
     #[error("health retry delay cannot be represented as a timestamp")]
     HealthDelayRange,
     #[error("submission retry delay cannot be represented as a timestamp")]

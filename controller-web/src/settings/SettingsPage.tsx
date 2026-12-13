@@ -110,7 +110,8 @@ function ConfigurationSaveReceipt({ receipt }: { readonly receipt: SettingsSaveR
 
 function reconnectHref(server: ServerSettings): string {
   const host = server.host === "0.0.0.0" || server.host === "::" ? window.location.hostname : server.host
-  const authorityHost = host.includes(":") ? `[${host}]` : host
+  // `location.hostname` already brackets an IPv6 literal; a configured host does not.
+  const authorityHost = host.startsWith("[") || !host.includes(":") ? host : `[${host}]`
   return `${window.location.protocol}//${authorityHost}:${server.port}/`
 }
 

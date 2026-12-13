@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -7,7 +8,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Method;
 use url::Url;
 
-use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::node::{
+    block_on_http, check_cancelled_rx, select_or_cancel, sleep_or_cancel, ExecutionContext, Node,
+    PortDefinition,
+};
 use crate::types::{PortData, PortType};
 
 pub struct HttpRequestNode;
@@ -138,7 +142,7 @@ impl Node for HttpRequestNode {
     fn execute(
         &mut self,
         inputs: &HashMap<String, PortData>,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
         let method = parse_method(inputs)?;
         let raw_url = parse_required_str(inputs, "url")?;
@@ -187,70 +191,107 @@ impl Node for HttpRequestNode {
         let request_timeout = Duration::from_millis(timeout_ms as u64);
         let connect_timeout = Duration::from_millis(timeout_ms.min(CONNECT_TIMEOUT_CAP_MS) as u64);
 
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .build()
-            .context("failed to build HTTP client for HttpRequest")?;
+        let redirect_tracker = Arc::new(RedirectTracker::new());
+        let policy_tracker = Arc::clone(&redirect_tracker);
+        // reqwest strips only its standard credential headers on a cross-host
+        // hop, so custom headers such as an API key would reach any host the
+        // server redirects to. With custom headers, such a redirect is
+        // returned to the workflow instead of followed.
+        let custom_headers = !headers.is_empty();
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            policy_tracker.mark_redirected();
+            let leaves_origin = attempt.previous().first().is_some_and(|origin| {
+                !crate::jellyfin::is_same_origin_or_https_upgrade(origin, attempt.url())
+            });
+            if custom_headers && leaves_origin {
+                return attempt.stop();
+            }
+            reqwest::redirect::Policy::default().redirect(attempt)
+        });
 
         let max_attempts = (max_retries as usize).saturating_add(1);
+        // The body is user data that may hold secrets, so errors only say how
+        // long it was.
         let request_context = sanitized_context(format!(
-            "method={} url={} headers_json={} body={}",
+            "method={} url={} headers_json={} body=<{} bytes>",
             method.as_str(),
             redacted_url,
             headers_json_context,
-            body
+            body.len()
         ));
 
-        for attempt in 1..=max_attempts {
-            match execute_once(
-                &client,
-                method.clone(),
-                &url,
-                headers.clone(),
-                body.clone(),
-                max_response_bytes,
-                &request_context,
-            ) {
-                Ok(outputs) => return Ok(outputs),
-                Err(attempt_error) => {
-                    if attempt_error.retryable && attempt < max_attempts {
-                        let delay_ms = (retry_backoff_ms as u64).saturating_mul(attempt as u64);
-                        std::thread::sleep(Duration::from_millis(delay_ms));
-                        continue;
-                    }
+        ctx.check_cancelled()?;
+        let mut cancel_rx = ctx.cancellation.clone();
+        block_on_http(async move {
+            let client = reqwest::Client::builder()
+                .connect_timeout(connect_timeout)
+                .timeout(request_timeout)
+                .redirect(redirect_policy)
+                .build()
+                .context("failed to build HTTP client for HttpRequest")?;
 
-                    if attempt_error.retryable {
-                        return Err(anyhow!(
-                            "HttpRequest failed after {} attempts ({}): {}",
-                            max_attempts,
-                            request_context,
-                            attempt_error.error
-                        ));
-                    }
+            for attempt in 1..=max_attempts {
+                check_cancelled_rx(&cancel_rx)?;
+                match execute_once(
+                    &client,
+                    &redirect_tracker,
+                    method.clone(),
+                    &url,
+                    headers.clone(),
+                    body.clone(),
+                    max_response_bytes,
+                    &request_context,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    Ok(outputs) => return Ok(outputs),
+                    Err(attempt_error) => {
+                        if attempt_error.retryable && attempt < max_attempts {
+                            let delay_ms = (retry_backoff_ms as u64).saturating_mul(attempt as u64);
+                            sleep_or_cancel(&mut cancel_rx, Duration::from_millis(delay_ms))
+                                .await?;
+                            continue;
+                        }
 
-                    return Err(attempt_error.error);
+                        if attempt_error.retryable {
+                            return Err(anyhow!(
+                                "HttpRequest failed after {} attempts ({}): {}",
+                                max_attempts,
+                                request_context,
+                                attempt_error.error
+                            ));
+                        }
+
+                        return Err(attempt_error.error);
+                    }
                 }
             }
-        }
 
-        Err(anyhow!(
-            "HttpRequest failed after {} attempts ({})",
-            max_attempts,
-            request_context
-        ))
+            Err(anyhow!(
+                "HttpRequest failed after {} attempts ({})",
+                max_attempts,
+                request_context
+            ))
+        })
     }
 }
 
-fn execute_once(
-    client: &reqwest::blocking::Client,
+#[allow(clippy::too_many_arguments)]
+async fn execute_once(
+    client: &reqwest::Client,
+    redirect_tracker: &RedirectTracker,
     method: Method,
     url: &Url,
     headers: HeaderMap,
     body: String,
     max_response_bytes: usize,
     request_context: &str,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<HashMap<String, PortData>, RequestAttemptError> {
+    check_cancelled_rx(cancel_rx).map_err(RequestAttemptError::fatal)?;
+    let resend_safe = is_idempotent(&method);
+    let attempt_redirected = redirect_tracker.begin_attempt();
     let mut request = client.request(method, url.as_str());
     if !headers.is_empty() {
         request = request.headers(headers);
@@ -260,18 +301,23 @@ fn execute_once(
         request = request.body(body);
     }
 
-    let mut response = request.send().map_err(|err| {
-        let wrapped = anyhow!(
-            "HttpRequest transport error for {}: {}",
-            request_context,
-            sanitized_context(err.to_string())
-        );
-        if is_retryable_reqwest_error(&err) {
-            RequestAttemptError::retryable(wrapped)
-        } else {
-            RequestAttemptError::fatal(wrapped)
-        }
-    })?;
+    let mut response = select_or_cancel(cancel_rx, request.send())
+        .await
+        .map_err(RequestAttemptError::fatal)?
+        .map_err(|err| {
+            let redirected = attempt_redirected.load(Ordering::SeqCst);
+            let retryable = is_retryable_reqwest_error(&err, resend_safe, redirected);
+            let wrapped = anyhow!(
+                "HttpRequest transport error for {}: {}",
+                request_context,
+                sanitized_context(err.without_url().to_string())
+            );
+            if retryable {
+                RequestAttemptError::retryable(wrapped)
+            } else {
+                RequestAttemptError::fatal(wrapped)
+            }
+        })?;
 
     let status = response.status();
     let content_type = response
@@ -282,8 +328,12 @@ fn execute_once(
         .to_string();
     let response_url = response.url().to_string();
 
-    let response_body =
-        read_response_body_limited(&mut response, max_response_bytes).map_err(|err| {
+    let response_body = read_response_body_limited(&mut response, max_response_bytes, cancel_rx)
+        .await
+        .map_err(|err| {
+            if crate::node::is_cancellation(&err) {
+                return RequestAttemptError::fatal(err);
+            }
             let wrapped = anyhow!(
                 "HttpRequest failed reading body for {}: {}",
                 request_context,
@@ -356,8 +406,9 @@ fn parse_http_url(raw: &str) -> Result<Url> {
 }
 
 fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
-    let parsed: serde_json::Value = serde_json::from_str(raw)
-        .with_context(|| sanitized_context(format!("headers_json is not valid JSON: {raw}")))?;
+    // The raw text is left out: it holds header values such as cookies.
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).context("headers_json is not valid JSON")?;
 
     let object = parsed
         .as_object()
@@ -379,43 +430,95 @@ fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-fn read_response_body_limited(
-    response: &mut reqwest::blocking::Response,
+async fn read_response_body_limited(
+    response: &mut reqwest::Response,
     max_response_bytes: usize,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String> {
     let mut bytes = Vec::with_capacity(max_response_bytes.min(16 * 1024));
-    let mut buffer = [0u8; 8192];
 
     loop {
-        let read_count = response
-            .read(&mut buffer)
-            .context("failed to read HTTP response body")?;
-        if read_count == 0 {
+        let chunk = select_or_cancel(cancel_rx, response.chunk())
+            .await?
+            .map_err(|err| {
+                anyhow::Error::new(err.without_url()).context("failed to read HTTP response body")
+            })?;
+        let Some(chunk) = chunk else {
             break;
-        }
+        };
 
-        if bytes.len().saturating_add(read_count) > max_response_bytes {
+        if bytes.len().saturating_add(chunk.len()) > max_response_bytes {
             bail!("response body exceeded max_response_bytes={max_response_bytes}");
         }
 
-        bytes.extend_from_slice(&buffer[..read_count]);
+        bytes.extend_from_slice(&chunk);
     }
 
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+/// A request that may have reached the origin server is sent again only when
+/// the method is idempotent. Before any redirect hop, a connect failure never
+/// sent anything; once a redirect hop has occurred, the origin request was
+/// already delivered and non-idempotent methods must not replay it.
+fn is_retryable_reqwest_error(err: &reqwest::Error, resend_safe: bool, redirected: bool) -> bool {
+    if redirected && !resend_safe {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    resend_safe && (err.is_timeout() || err.is_request() || err.is_body())
+}
+
+struct RedirectTracker {
+    current_attempt: Mutex<Arc<AtomicBool>>,
+}
+
+impl RedirectTracker {
+    fn new() -> Self {
+        Self {
+            current_attempt: Mutex::new(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    fn begin_attempt(&self) -> Arc<AtomicBool> {
+        let redirected = Arc::new(AtomicBool::new(false));
+        let mut current = self
+            .current_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = Arc::clone(&redirected);
+        redirected
+    }
+
+    fn mark_redirected(&self) {
+        let current = self
+            .current_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        current.store(true, Ordering::SeqCst);
+    }
+}
+
+fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE
+    )
 }
 
 fn redacted_url_for_display(url: &Url) -> String {
-    if url.query().is_none() {
-        return url.to_string();
+    let mut shown = url.clone();
+    // Clearing userinfo only fails for URLs that cannot carry it.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    if shown.query().is_none() {
+        return shown.to_string();
     }
 
-    let mut no_query = url.clone();
-    no_query.set_query(None);
-    format!("{}?<redacted>", no_query)
+    shown.set_query(None);
+    format!("{}?<redacted>", shown)
 }
 
 fn sanitized_context(text: impl AsRef<str>) -> String {
@@ -671,6 +774,45 @@ mod tests {
     }
 
     #[test]
+    fn test_http_request_transport_error_strips_url_with_unrecognized_query_params() {
+        let unreachable = allocate_unreachable_addr();
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!(
+                    "http://alice:raw-pass@{unreachable}/hook?sig=opaque-sig-secret&x=unrecognized-secret"
+                )),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(500)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("connection failure should error");
+        let msg = format!("{err:#}");
+
+        assert!(
+            !msg.contains("opaque-sig-secret"),
+            "transport error leaked unrecognized query param: {msg}"
+        );
+        assert!(
+            !msg.contains("unrecognized-secret"),
+            "transport error leaked unrecognized query param: {msg}"
+        );
+        assert!(
+            !msg.contains("raw-pass") && !msg.contains("alice"),
+            "transport error leaked URL userinfo: {msg}"
+        );
+        assert!(
+            !msg.contains("for url ("),
+            "transport error must strip reqwest URL suffix: {msg}"
+        );
+        assert!(msg.contains("<redacted>"), "missing redacted URL: {msg}");
+    }
+
+    #[test]
     fn test_http_request_missing_url_fails_fast() {
         let inputs = HashMap::from([("method".to_string(), PortData::Str("GET".to_string()))]);
 
@@ -756,6 +898,664 @@ mod tests {
         assert!(
             !msg.contains("size-secret") && msg.contains("<redacted>"),
             "error should redact URL secrets: {msg}"
+        );
+    }
+
+    /// Accepts connections until `stop` is set, reads each request and closes
+    /// it without answering. The handle returns how many connections arrived.
+    fn spawn_silent_server(
+        on_accept: Option<std::sync::mpsc::Sender<()>>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<usize>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let handle = thread::spawn(move || {
+            let mut count = 0;
+            while !stop_server.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        count += 1;
+                        if let Some(on_accept) = &on_accept {
+                            let _ = on_accept.send(());
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        consume_request_headers(&mut stream);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            count
+        });
+        (format!("http://{addr}"), stop, handle)
+    }
+
+    fn stop_server(
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: thread::JoinHandle<usize>,
+    ) -> usize {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn test_http_request_error_omits_the_request_body() {
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("POST".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str("http://127.0.0.1:1/hook".to_string()),
+            ),
+            (
+                "body".to_string(),
+                PortData::Str(r#"{"password": "json-secret", "note": "body-text"}"#.to_string()),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(500)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let msg = format!("{:#}", run_node_with_inputs(inputs).err().unwrap());
+        assert!(!msg.contains("json-secret"), "{msg}");
+        assert!(!msg.contains("body-text"), "{msg}");
+    }
+
+    /// A POST may have reached the server when the response is lost, so it is
+    /// not sent again; a GET still is.
+    #[test]
+    fn test_http_request_does_not_resend_a_post_that_may_have_arrived() {
+        for (method, expected) in [("POST", 1), ("GET", 3)] {
+            let (base_url, stop, server) = spawn_silent_server(None);
+            let inputs = HashMap::from([
+                ("method".to_string(), PortData::Str(method.to_string())),
+                ("url".to_string(), PortData::Str(format!("{base_url}/hook"))),
+                ("body".to_string(), PortData::Str("x".to_string())),
+                ("timeout_ms".to_string(), PortData::Int(5_000)),
+                ("max_retries".to_string(), PortData::Int(2)),
+                ("retry_backoff_ms".to_string(), PortData::Int(0)),
+            ]);
+            assert!(run_node_with_inputs(inputs).is_err());
+            assert_eq!(stop_server(stop, server), expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn test_http_request_stops_retrying_once_cancelled() {
+        let (accepted_tx, accepted) = std::sync::mpsc::channel();
+        let (base_url, stop, server) = spawn_silent_server(Some(accepted_tx));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(rx),
+            ..ExecutionContext::default()
+        };
+        let inputs = HashMap::from([
+            ("url".to_string(), PortData::Str(format!("{base_url}/poll"))),
+            ("timeout_ms".to_string(), PortData::Int(5_000)),
+            ("max_retries".to_string(), PortData::Int(5)),
+            ("retry_backoff_ms".to_string(), PortData::Int(10_000)),
+        ]);
+        // Cancel once the first attempt has arrived, during its backoff.
+        let canceller = thread::spawn(move || {
+            accepted.recv().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            tx.send(true).unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let error = HttpRequestNode::new().execute(&inputs, &ctx).err().unwrap();
+        canceller.join().unwrap();
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        // Without the cancellation check the backoff alone takes 10 s.
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(stop_server(stop, server), 1);
+    }
+
+    fn allocate_unreachable_addr() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local addr")
+    }
+
+    fn read_full_http_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_text = String::from_utf8_lossy(&bytes[..end]);
+                            for line in header_text.lines() {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = value.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if bytes.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn spawn_redirect_origin_server(
+        status_line: &'static str,
+        location: String,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin server");
+        let addr = listener.local_addr().expect("origin addr");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking origin listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            while !stop_server.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw_req = read_full_http_request(&mut stream);
+                        requests.push(raw_req);
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            }
+            requests
+        });
+
+        (format!("http://{addr}"), stop, handle)
+    }
+
+    fn stop_recording_server(
+        stop: Arc<AtomicBool>,
+        server: thread::JoinHandle<Vec<String>>,
+    ) -> Vec<String> {
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join recording server")
+    }
+
+    #[test]
+    fn test_http_request_post_303_redirect_connect_failure_does_not_resend_post() {
+        let unreachable = allocate_unreachable_addr();
+        let (origin_url, stop, origin_server) =
+            spawn_redirect_origin_server("303 See Other", format!("http://{unreachable}/status"));
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("POST".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!("{origin_url}/operation")),
+            ),
+            ("body".to_string(), PortData::Str("payload".to_string())),
+            ("max_retries".to_string(), PortData::Int(2)),
+            ("retry_backoff_ms".to_string(), PortData::Int(0)),
+            ("timeout_ms".to_string(), PortData::Int(2_000)),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("redirect connect failure should return error");
+        let requests = stop_recording_server(stop, origin_server);
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "origin POST must not be replayed after 303 redirect connect failure (err: {err:#})"
+        );
+        assert!(requests[0].starts_with("POST /operation HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn test_http_request_post_307_redirect_connect_failure_does_not_resend_post() {
+        let unreachable = allocate_unreachable_addr();
+        let (origin_url, stop, origin_server) = spawn_redirect_origin_server(
+            "307 Temporary Redirect",
+            format!("http://{unreachable}/operation-target"),
+        );
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("POST".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!("{origin_url}/operation")),
+            ),
+            ("body".to_string(), PortData::Str("payload".to_string())),
+            ("max_retries".to_string(), PortData::Int(2)),
+            ("retry_backoff_ms".to_string(), PortData::Int(0)),
+            ("timeout_ms".to_string(), PortData::Int(2_000)),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("redirect connect failure should return error");
+        let requests = stop_recording_server(stop, origin_server);
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "origin POST must not be replayed after 307 redirect connect failure (err: {err:#})"
+        );
+        assert!(requests[0].starts_with("POST /operation HTTP/1.1\r\n"));
+        assert!(requests[0].ends_with("\r\n\r\npayload"));
+    }
+
+    #[test]
+    fn test_http_request_post_303_redirect_to_working_target_succeeds() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target server");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_handle = thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().expect("accept redirected client");
+            let raw_req = read_full_http_request(&mut stream);
+            let body = r#"{"status":"completed"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write target response");
+            let _ = stream.flush();
+            raw_req
+        });
+
+        let final_url = format!("http://{target_addr}/jobs/42");
+        let (origin_url, stop, origin_server) =
+            spawn_redirect_origin_server("303 See Other", final_url.clone());
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("POST".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!("{origin_url}/jobs")),
+            ),
+            (
+                "body".to_string(),
+                PortData::Str(r#"{"create":true}"#.to_string()),
+            ),
+            ("max_retries".to_string(), PortData::Int(2)),
+            ("retry_backoff_ms".to_string(), PortData::Int(0)),
+        ]);
+
+        let outputs = run_node_with_inputs(inputs).expect("POST -> 303 -> 200 should succeed");
+        let origin_requests = stop_recording_server(stop, origin_server);
+        let target_request = target_handle.join().expect("join target server");
+
+        assert_eq!(origin_requests.len(), 1);
+        assert!(origin_requests[0].starts_with("POST /jobs HTTP/1.1\r\n"));
+
+        assert!(
+            target_request.starts_with("GET /jobs/42 HTTP/1.1\r\n"),
+            "303 redirect should convert POST to GET: {target_request}"
+        );
+
+        assert_eq!(expect_int(&outputs, "status_code"), 200);
+        assert!(expect_bool(&outputs, "ok"));
+        assert_eq!(
+            expect_str(&outputs, "response_body"),
+            r#"{"status":"completed"}"#
+        );
+        assert_eq!(expect_str(&outputs, "response_url"), final_url);
+        assert_eq!(expect_str(&outputs, "content_type"), "application/json");
+    }
+
+    #[test]
+    fn test_http_request_get_redirect_connect_failure_retries_as_idempotent() {
+        for status_line in ["302 Found", "303 See Other"] {
+            let unreachable = allocate_unreachable_addr();
+            let (origin_url, stop, origin_server) = spawn_redirect_origin_server(
+                status_line,
+                format!("http://{unreachable}/redirected"),
+            );
+
+            let inputs = HashMap::from([
+                ("method".to_string(), PortData::Str("GET".to_string())),
+                (
+                    "url".to_string(),
+                    PortData::Str(format!("{origin_url}/resource")),
+                ),
+                ("max_retries".to_string(), PortData::Int(2)),
+                ("retry_backoff_ms".to_string(), PortData::Int(0)),
+                ("timeout_ms".to_string(), PortData::Int(2_000)),
+            ]);
+
+            let err = run_node_with_inputs(inputs)
+                .err()
+                .expect("GET redirect connect failure should fail after retries");
+            let requests = stop_recording_server(stop, origin_server);
+
+            assert_eq!(
+                requests.len(),
+                3,
+                "idempotent GET should retry max_attempts times for {status_line}"
+            );
+            assert!(
+                err.to_string().contains("failed after 3 attempts"),
+                "unexpected error for {status_line}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_request_with_custom_headers_does_not_follow_cross_origin_redirect() {
+        let (other_url, other_stop, other_server) =
+            spawn_redirect_origin_server("200 OK", "/".to_string());
+        let (origin_url, stop, origin_server) =
+            spawn_redirect_origin_server("302 Found", format!("{other_url}/"));
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            ("url".to_string(), PortData::Str(format!("{origin_url}/x"))),
+            (
+                "headers_json".to_string(),
+                PortData::Str(r#"{"X-Api-Key":"s3cr3t"}"#.to_string()),
+            ),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let outputs = run_node_with_inputs(inputs).expect("the redirect is reported, not followed");
+        let origin_requests = stop_recording_server(stop, origin_server);
+        let other_requests = stop_recording_server(other_stop, other_server);
+
+        assert_eq!(origin_requests.len(), 1);
+        assert!(
+            other_requests.is_empty(),
+            "the API key must not reach another origin: {other_requests:?}"
+        );
+        assert_eq!(expect_int(&outputs, "status_code"), 302);
+        assert!(!expect_bool(&outputs, "ok"));
+    }
+
+    #[test]
+    fn test_http_request_invalid_headers_json_hides_url_credentials_and_raw_headers() {
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str("https://user:pa55@127.0.0.1:1/x".to_string()),
+            ),
+            (
+                "headers_json".to_string(),
+                PortData::Str(r#"{"Cookie":"sid=s3cr3t""#.to_string()),
+            ),
+        ]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("invalid headers_json should fail");
+        let msg = format!("{err:#}");
+
+        assert!(
+            msg.contains("HttpRequest invalid headers_json for"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("user") && !msg.contains("pa55"),
+            "error must not leak URL credentials: {msg}"
+        );
+        assert!(
+            !msg.contains("s3cr3t"),
+            "error must not leak raw headers: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_http_request_unsupported_scheme_hides_url_credentials() {
+        let inputs = HashMap::from([(
+            "url".to_string(),
+            PortData::Str("ftp://user:pa55@127.0.0.1/x".to_string()),
+        )]);
+
+        let err = run_node_with_inputs(inputs)
+            .err()
+            .expect("ftp is not supported");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unsupported HttpRequest URL scheme"), "{msg}");
+        assert!(
+            !msg.contains("user") && !msg.contains("pa55"),
+            "error must not leak URL credentials: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_http_request_cancel_stops_reading_the_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (first_sent_tx, first_sent_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd",
+            );
+            let _ = stream.flush();
+            first_sent_tx.send(()).unwrap();
+            // The rest of the body arrives only after the job was cancelled.
+            let _ = cancelled_rx.recv();
+            let _ = stream.write_all(b"efghij");
+            let _ = stream.flush();
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_sent_rx.recv().unwrap();
+            cancel_tx.send(true).unwrap();
+            cancelled_tx.send(()).unwrap();
+        });
+
+        let inputs = HashMap::from([
+            ("url".to_string(), PortData::Str(format!("http://{addr}/"))),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        canceller.join().unwrap();
+        server.join().unwrap();
+
+        let error = result.err().expect("a cancelled read must not complete");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+    }
+
+    #[test]
+    fn test_http_request_cancel_interrupts_stalled_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            // Hold the connection open without replying until the client disconnects.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/stall")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        let error = result.err().expect("cancelled stalled send must fail");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled send: {cancel_latency:?}"
+        );
+    }
+
+    #[test]
+    fn test_http_request_cancel_interrupts_stalled_body_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (first_sent_tx, first_sent_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabcd",
+            );
+            let _ = stream.flush();
+            let _ = first_sent_tx.send(());
+            // Stall mid-body without ever sending remaining bytes.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            first_sent_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/body")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let result = HttpRequestNode::new().execute(&inputs, &ctx);
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        let error = result.err().expect("cancelled stalled body read must fail");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancel did not promptly interrupt stalled body read: {cancel_latency:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_request_runs_and_cancels_inside_tokio_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            consume_request_headers(&mut stream);
+            let _ = accepted_tx.send(());
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut sink = [0u8; 64];
+            let _ = stream.read(&mut sink);
+        });
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        };
+        let canceller = thread::spawn(move || {
+            accepted_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let sent = std::time::Instant::now();
+            let _ = cancel_tx.send(true);
+            sent
+        });
+
+        let inputs = HashMap::from([
+            (
+                "url".to_string(),
+                PortData::Str(format!("http://{addr}/tokio-stall")),
+            ),
+            ("timeout_ms".to_string(), PortData::Int(30_000)),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+        let err = tokio::task::spawn_blocking(move || {
+            HttpRequestNode::new()
+                .execute(&inputs, &ctx)
+                .err()
+                .expect("cancelled request inside spawn_blocking must fail")
+        })
+        .await
+        .unwrap();
+        let finished = std::time::Instant::now();
+
+        let cancel_sent = canceller.join().unwrap();
+        server.join().unwrap();
+        let cancel_latency = finished.saturating_duration_since(cancel_sent);
+
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "{cancel_latency:?}"
         );
     }
 }

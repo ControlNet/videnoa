@@ -25,7 +25,7 @@ impl Store {
             "{ATTEMPT_SELECT_ALL} AND task_id = ? \
              ORDER BY attempt_no DESC, id DESC LIMIT ? OFFSET ?"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(task_id.to_string())
             .bind(i64::from(page.limit().get()))
             .bind(super::codec::sqlite_u64(
@@ -55,7 +55,7 @@ impl Store {
         let sql = format!(
             "{ATTEMPT_SELECT_ALL} AND task_id = ? ORDER BY attempt_no DESC, id DESC LIMIT ?"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(task_id.to_string())
             .bind(i64::from(limit))
             .fetch_all(self.database.pool())
@@ -74,7 +74,7 @@ impl Store {
         let sql = format!(
             "{ATTEMPT_SELECT_ALL} AND task_id = ? ORDER BY attempt_no DESC, id DESC LIMIT 1"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(task_id.to_string())
             .fetch_optional(self.database.pool())
             .await?

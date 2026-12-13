@@ -1,16 +1,34 @@
-# cargo-deny configuration used by `cargo deny check advisories` (locally and
-# in the CI quality gate). Only the advisories check is configured here.
+# cargo-deny configuration used by `cargo deny check advisories licenses`
+# (locally and in the CI quality gate).
 
 [advisories]
 version = 2
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2025-0057", reason = "fxhash: unmaintained; transitive via tauri-utils -> kuchikiki -> selectors (desktop app), no vulnerability" },
-    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained; transitive via iroh -> netwatch -> netlink-packet-core, no vulnerability" },
-    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: unmaintained; transitive via glib-macros (GTK bindings of the desktop app), no vulnerability" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property: unmaintained; transitive via tauri-utils -> urlpattern (desktop app), no vulnerability" },
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range: unmaintained; transitive via tauri-utils -> urlpattern (desktop app), no vulnerability" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common: unmaintained; transitive via tauri-utils -> urlpattern (desktop app), no vulnerability" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident: unmaintained; transitive via tauri-utils -> urlpattern (desktop app), no vulnerability" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version: unmaintained; transitive via tauri-utils -> urlpattern (desktop app), no vulnerability" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained; used directly across workspace and transitively via iroh (netwatch, wmi), no vulnerability" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained (merged into zbus 6); transitive via tauri-plugin-single-instance -> zbus 5 (desktop app), no vulnerability" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained (merged into zbus 6); transitive via tauri-plugin-single-instance -> zbus 5 (desktop app), no vulnerability" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained (merged into zbus 6); transitive via tauri-plugin-single-instance -> zbus 5 (desktop app), no vulnerability" },
 ]
+
+[licenses]
+version = 2
+# The workspace crates are AGPL-3.0-only; the other licenses are those the
+# dependency graph needs, all compatible with it. Keep the list minimal.
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9

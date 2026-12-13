@@ -552,7 +552,7 @@ async fn bearer_cache_is_ephemeral_and_tracks_committed_password_rotation() {
     {
         let database = service.0.database.lock().unwrap();
         let hash = stored_hash(&database.connection).unwrap().unwrap();
-        assert!(hash.starts_with("$argon2id$"));
+        assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         assert!(Argon2::default()
             .verify_password(second.as_bytes(), &PasswordHash::new(&hash).unwrap())
             .is_ok());
@@ -866,4 +866,714 @@ async fn password_protection_is_unchanged_for_any_host() {
         .await
         .unwrap();
     assert!(!auth.0.password_set.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn limited_peer_cannot_use_the_bearer_cache_as_an_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    // A good Bearer warms the cache, as Controller health probes do.
+    service
+        .execute(bearer_context(&password), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    for _ in 0..5 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context(&incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before = service.0.database.lock().unwrap().slow_verifications;
+    for guess in [&incorrect, &password] {
+        assert!(matches!(
+            service
+                .execute(bearer_context(guess), Action::Check { mutation: false })
+                .await,
+            Err(AuthError::RateLimited)
+        ));
+    }
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before
+    );
+}
+
+#[tokio::test]
+async fn failed_password_commit_rolls_the_transaction_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    {
+        // A deferred foreign-key violation makes COMMIT itself fail and, in
+        // SQLite, leaves the transaction open.
+        let database = service.0.database.lock().unwrap();
+        database
+            .connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE fk_target(id INTEGER PRIMARY KEY);
+                 CREATE TABLE fk_source(target INTEGER REFERENCES fk_target(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER break_commit AFTER INSERT ON credential BEGIN
+                     INSERT INTO fk_source VALUES (1);
+                 END;",
+            )
+            .unwrap();
+    }
+    assert!(service
+        .execute(context(None), setup("commit failure test"))
+        .await
+        .is_err());
+    let database = service.0.database.lock().unwrap();
+    assert!(database.connection.is_autocommit());
+    assert!(stored_hash(&database.connection).unwrap().is_none());
+}
+
+fn context_from(ip: &str, reply: Option<&Reply>) -> RequestContext {
+    let mut request = context(reply);
+    request.peer = Some(ip.parse().unwrap());
+    request
+}
+
+fn bearer_context_from(ip: &str, password: &str) -> RequestContext {
+    let mut request = bearer_context(password);
+    request.peer = Some(ip.parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn bearer_cache_hit_does_not_clear_failures_until_full_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+
+    // Four failures followed by a cached Bearer hit must keep the failure count.
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.1", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_cache_hit = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            bearer_context_from("127.0.0.1", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_cache_hit
+    );
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.1", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.1", &password),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+
+    // A full Argon2 verification via Login clears the peer's failures.
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    context_from("127.0.0.2", None),
+                    Action::Login {
+                        password: incorrect.clone()
+                    }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_login = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            context_from("127.0.0.2", None),
+            Action::Login {
+                password: password.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_login + 1
+    );
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    context_from("127.0.0.2", None),
+                    Action::Login {
+                        password: incorrect.clone()
+                    }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+
+    // A cold Bearer miss runs full Argon2 and clears failures; a subsequent hit does not.
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.3", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    let before_cold_bearer = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .execute(
+            bearer_context_from("127.0.0.3", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_cold_bearer + 1
+    );
+    for _ in 0..4 {
+        assert!(matches!(
+            service
+                .execute(
+                    bearer_context_from("127.0.0.3", &incorrect),
+                    Action::Check { mutation: false }
+                )
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    service
+        .execute(
+            bearer_context_from("127.0.0.3", &password),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.3", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context_from("127.0.0.3", &incorrect),
+                Action::Check { mutation: false }
+            )
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+}
+
+fn fresh_iroh_peer() -> videnoa_transport::EndpointId {
+    let dir = tempfile::tempdir().unwrap();
+    videnoa_transport::Identity::open(dir.path()).unwrap().id()
+}
+
+#[tokio::test]
+async fn unknown_iroh_peers_share_rate_limit_bucket_while_known_peers_keep_their_own() {
+    use videnoa_transport::TunnelError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    drop(service);
+
+    // Reopen with a cold Bearer cache so we exercise both cold Argon2 and warm
+    // cache-hit recognition of legitimate iroh peers.
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let known_cold = fresh_iroh_peer();
+    let known_warm = fresh_iroh_peer();
+    service
+        .verify_tunnel(known_cold, password.clone())
+        .await
+        .unwrap();
+    let after_cold = service.0.database.lock().unwrap().slow_verifications;
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        after_cold
+    );
+
+    // Five failures from five distinct unknown endpoint ids exhaust the shared
+    // bucket; further unknown endpoint ids are rate-limited without Argon2.
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    let before_limited = service.0.database.lock().unwrap().slow_verifications;
+    for guess in [&incorrect, &password] {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), guess.clone())
+                .await,
+            Err(TunnelError::RateLimited)
+        );
+    }
+    assert_eq!(
+        service.0.database.lock().unwrap().slow_verifications,
+        before_limited
+    );
+
+    // Both previously authenticated peers keep their own buckets and remain usable.
+    service
+        .verify_tunnel(known_cold, password.clone())
+        .await
+        .unwrap();
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+
+    // Exhausting one known peer's bucket limits only that peer.
+    for _ in 0..5 {
+        assert_eq!(
+            service.verify_tunnel(known_cold, incorrect.clone()).await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service.verify_tunnel(known_cold, password.clone()).await,
+        Err(TunnelError::RateLimited)
+    );
+    service
+        .verify_tunnel(known_warm, password.clone())
+        .await
+        .unwrap();
+
+    // A new unknown peer authenticating via cold Argon2 moves to its own bucket
+    // without wiping prior unknown-bucket failures.
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    let promoted = fresh_iroh_peer();
+    service
+        .verify_tunnel(promoted, password.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+            .await,
+        Err(TunnelError::Unauthorized)
+    );
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), password.clone())
+            .await,
+        Err(TunnelError::RateLimited)
+    );
+    service
+        .verify_tunnel(promoted, password.clone())
+        .await
+        .unwrap();
+
+    // Rotating the password revokes previously known peers so old-password
+    // holders cannot retain separate buckets against the new password.
+    let next_password = uuid::Uuid::new_v4().to_string();
+    service
+        .execute(bearer_context(&password), setup(&next_password))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.verify_tunnel(promoted, incorrect.clone()).await,
+        Err(TunnelError::Unauthorized)
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service
+            .verify_tunnel(fresh_iroh_peer(), next_password)
+            .await,
+        Err(TunnelError::RateLimited)
+    );
+}
+
+#[tokio::test]
+async fn known_iroh_peers_survive_a_restart_until_the_password_changes() {
+    use videnoa_transport::TunnelError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let incorrect = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    // Given: the Controller authenticated over iroh before the Worker restarted.
+    let controller = fresh_iroh_peer();
+    service
+        .verify_tunnel(controller, password.clone())
+        .await
+        .unwrap();
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+
+    // When: unknown peers exhaust the shared bucket.
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+
+    // Then: the Controller keeps its own bucket.
+    service
+        .verify_tunnel(controller, password.clone())
+        .await
+        .unwrap();
+
+    // A password change forgets it, also across a restart.
+    let next_password = uuid::Uuid::new_v4().to_string();
+    service
+        .execute(bearer_context(&password), setup(&next_password))
+        .await
+        .unwrap();
+    drop(service);
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    for _ in 0..5 {
+        assert_eq!(
+            service
+                .verify_tunnel(fresh_iroh_peer(), incorrect.clone())
+                .await,
+            Err(TunnelError::Unauthorized)
+        );
+    }
+    assert_eq!(
+        service.verify_tunnel(controller, next_password).await,
+        Err(TunnelError::RateLimited)
+    );
+}
+
+#[tokio::test]
+async fn non_ascii_foreign_cookies_do_not_break_session_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = uuid::Uuid::new_v4().to_string();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let reply = service
+        .execute(context(None), setup(&password))
+        .await
+        .unwrap();
+    let session_pair = reply.cookie.as_deref().unwrap().split(';').next().unwrap();
+    let cookie_name = session_pair.split('=').next().unwrap();
+
+    // UTF-8 non-ASCII foreign cookie before our session cookie.
+    let mut utf8_foreign = context(Some(&reply));
+    let mut header_bytes = b"theme=\xe6\x9a\x97\xe8\x89\xb2; ".to_vec();
+    header_bytes.extend_from_slice(session_pair.as_bytes());
+    utf8_foreign.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&header_bytes).unwrap(),
+    );
+    service
+        .execute(utf8_foreign, Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Raw non-UTF-8 obs-text bytes before and after our session cookie.
+    let mut raw_foreign = context(Some(&reply));
+    let mut header_bytes = b"foreign=\x80\xff; ".to_vec();
+    header_bytes.extend_from_slice(session_pair.as_bytes());
+    header_bytes.extend_from_slice(b"; \xfe=val\x81");
+    raw_foreign.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&header_bytes).unwrap(),
+    );
+    service
+        .execute(raw_foreign.clone(), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let session_reply = service
+        .execute(raw_foreign.clone(), Action::Session)
+        .await
+        .unwrap();
+    assert_eq!(session_reply.body["authenticated"], true);
+
+    // Multiple Cookie headers (e.g. HTTP/2) with a non-ASCII first header and
+    // a similarly prefixed foreign cookie name still find our session cookie.
+    let mut multi_header = context(Some(&reply));
+    multi_header.headers.remove(header::COOKIE);
+    let mut first_header = b"foreign=\xff\xfe; ".to_vec();
+    first_header.extend_from_slice(cookie_name.as_bytes());
+    first_header.extend_from_slice(b"_extra=wrong");
+    multi_header.headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&first_header).unwrap(),
+    );
+    multi_header.headers.append(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(session_pair.as_bytes()).unwrap(),
+    );
+    service
+        .execute(multi_header, Action::Check { mutation: false })
+        .await
+        .unwrap();
+
+    // Non-UTF-8 bytes in our own cookie value are rejected cleanly.
+    let mut invalid_own = context(None);
+    let mut own_bytes = cookie_name.as_bytes().to_vec();
+    own_bytes.extend_from_slice(b"=\x80\xff");
+    invalid_own.headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(&own_bytes).unwrap(),
+    );
+    assert!(matches!(
+        service
+            .execute(invalid_own, Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Logout with a non-ASCII foreign cookie still revokes the session row.
+    service.execute(raw_foreign, Action::Logout).await.unwrap();
+    assert!(matches!(
+        service
+            .execute(context(Some(&reply)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn session_cookie_name_is_scoped_per_instance_and_survives_restart() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let service_a = AuthService::open(dir_a.path(), AuthConfig::default()).unwrap();
+    let service_b = AuthService::open(dir_b.path(), AuthConfig::default()).unwrap();
+    let password_a = uuid::Uuid::new_v4().to_string();
+    let password_b = uuid::Uuid::new_v4().to_string();
+
+    let reply_a = service_a
+        .execute(context(None), setup(&password_a))
+        .await
+        .unwrap();
+    let reply_b = service_b
+        .execute(context(None), setup(&password_b))
+        .await
+        .unwrap();
+
+    let pair_a = reply_a
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let pair_b = reply_b
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let name_a = pair_a.split('=').next().unwrap();
+    let name_b = pair_b.split('=').next().unwrap();
+
+    assert!(name_a.starts_with("videnoa_service_session_"), "{name_a}");
+    assert!(name_b.starts_with("videnoa_service_session_"), "{name_b}");
+    assert_ne!(name_a, name_b);
+
+    // A browser on the same host sends cookies for both ports on every request.
+    let combined = format!("{pair_a}; {pair_b}");
+    let mut request_a = context(Some(&reply_a));
+    request_a
+        .headers
+        .insert(header::COOKIE, combined.parse().unwrap());
+    service_a
+        .execute(request_a.clone(), Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    let mut request_b = context(Some(&reply_b));
+    request_b
+        .headers
+        .insert(header::COOKIE, combined.parse().unwrap());
+    service_b
+        .execute(request_b.clone(), Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Another worker's cookie alone does not authenticate this worker.
+    assert!(matches!(
+        service_a
+            .execute(context(Some(&reply_b)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Logging out of worker A clears only worker A's scoped cookie.
+    let logout_a = service_a.execute(request_a, Action::Logout).await.unwrap();
+    let cleared_a = logout_a.cookie.as_deref().unwrap();
+    assert!(
+        cleared_a.starts_with(&format!("{name_a}=;")) && cleared_a.contains("Max-Age=0"),
+        "{cleared_a}"
+    );
+    service_b
+        .execute(request_b, Action::Check { mutation: true })
+        .await
+        .unwrap();
+
+    // Disabling auth also clears only that worker's scoped cookie.
+    let login_a = service_a
+        .execute(
+            context(None),
+            Action::Login {
+                password: password_a,
+            },
+        )
+        .await
+        .unwrap();
+    let disable_a = service_a
+        .execute(context(Some(&login_a)), Action::Disable)
+        .await
+        .unwrap();
+    let disabled_cookie = disable_a.cookie.as_deref().unwrap();
+    assert!(
+        disabled_cookie.starts_with(&format!("{name_a}=;"))
+            && disabled_cookie.contains("Max-Age=0"),
+        "{disabled_cookie}"
+    );
+
+    // Reopening worker B preserves its cookie name and keeps existing sessions valid.
+    drop(service_b);
+    let service_b = AuthService::open(dir_b.path(), AuthConfig::default()).unwrap();
+    service_b
+        .execute(context(Some(&reply_b)), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    let login_b = service_b
+        .execute(
+            context(None),
+            Action::Login {
+                password: password_b,
+            },
+        )
+        .await
+        .unwrap();
+    let relogin_name_b = login_b
+        .cookie
+        .as_deref()
+        .unwrap()
+        .split('=')
+        .next()
+        .unwrap();
+    assert_eq!(relogin_name_b, name_b);
+
+    // A corrupt stored cookie scope fails closed on open.
+    drop(service_b);
+    let connection = Connection::open(dir_b.path().join("auth.sqlite3")).unwrap();
+    connection
+        .execute(
+            "UPDATE instance SET cookie_scope='bad;scope' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert!(AuthService::open(dir_b.path(), AuthConfig::default()).is_err());
+}
+
+// Written by argon2 0.5.3, the version Videnoa used up to 0.1.11.
+const ARGON2_0_5_3_PASSWORD: &str = "argon2 0.5.3 regression vector";
+const ARGON2_0_5_3_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$6fbPM6gp5TUkk+0cO2Blkw$nV8HWWor9GGGB1MCqu+ivhMgyX2WiBqb8jFF3OmNAxI";
+
+#[tokio::test]
+async fn credential_hashed_by_argon2_0_5_3_still_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(AuthService::open(dir.path(), AuthConfig::default()).unwrap());
+    Connection::open(dir.path().join("auth.sqlite3"))
+        .unwrap()
+        .execute("INSERT INTO credential VALUES (1, ?1)", [ARGON2_0_5_3_HASH])
+        .unwrap();
+
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    service
+        .execute(
+            bearer_context(ARGON2_0_5_3_PASSWORD),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .execute(
+                bearer_context("argon2 0.5.3 wrong password"),
+                Action::Check { mutation: false },
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
 }

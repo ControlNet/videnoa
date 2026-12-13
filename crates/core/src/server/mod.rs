@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path as StdPath, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -19,11 +19,15 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(debug_assertions)]
 use tower_http::services::{ServeDir, ServeFile};
+// Only debug builds serve the SPA from disk; this keeps Cargo's
+// unused-dependency check quiet in release builds.
+#[cfg(not(debug_assertions))]
+use tower_http as _;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub mod auth;
-mod files;
+pub(crate) mod files;
 pub mod http_server;
 mod idempotency;
 pub mod iroh;
@@ -48,12 +52,15 @@ use crate::graph::PipelineGraph;
 use crate::jellyfin::{ItemQuery, JellyfinClient};
 use crate::model_inspect::{self, ModelInspection};
 use crate::model_registry::{ModelEntry, ModelRegistry};
+use crate::node::WorkflowCancelled;
 use crate::nodes::compile_context::{validate_video_workflow, VideoCompileContext};
 use crate::nodes::encoder_availability::validate_workflow_encoders;
 use crate::registry::{register_all_nodes, NodeRegistry};
 use crate::streaming_executor::ProgressCallback;
 use idempotency::{IdempotencyKey, RequestFingerprint};
-use persistence::{IdempotentJobClaim, IdempotentJobLookup, JobsPersistence};
+use persistence::{
+    IdempotentJobClaim, IdempotentJobLookup, JobsPersistence, PendingTerminalTransition,
+};
 /// A job's progress, as stored and as reported.
 pub use videnoa_protocol::JobProgress as ProgressUpdate;
 pub use videnoa_protocol::{
@@ -73,14 +80,23 @@ pub struct AppState {
     inner: Arc<AppStateInner>,
 }
 
+#[cfg(test)]
+type AfterTerminalPersistHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct AppStateInner {
     iroh: iroh::Runtime,
     settings_lock: tokio::sync::Mutex<()>,
+    job_delete_lock: tokio::sync::Mutex<()>,
+    idempotency_key_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     auth: std::result::Result<auth::AuthService, String>,
     jobs: DashMap<String, Job>,
     jobs_persistence: std::result::Result<JobsPersistence, String>,
     gpu_semaphore: Arc<Semaphore>,
     node_registry: NodeRegistry,
+    /// Models loaded at startup. Nothing serves them any more: `/api/models`
+    /// discovers from `models_dir` live. Kept so `AppState::new` keeps its
+    /// signature; drop both together.
+    #[allow(dead_code)]
     model_registry: ModelRegistry,
     progress_senders: DashMap<String, broadcast::Sender<JobWsEvent>>,
     /// Latest debug value per node, per job, replayed to WebSocket subscribers
@@ -99,6 +115,20 @@ struct AppStateInner {
     performance_series: Mutex<VecDeque<RuntimePerformanceSeriesSample>>,
     /// Set by [`AppState::begin_shutdown`]; new jobs and previews are refused.
     shutting_down: std::sync::atomic::AtomicBool,
+    /// Jobs whose executors have finished, holding their terminal transition
+    /// until `jobs.db` commits it so public state never out-runs durable state.
+    unpersisted_terminal: std::sync::Mutex<UnpersistedTerminalState>,
+    /// Backoff schedule (in ms) for retrying failed terminal writes, capped at
+    /// its final element so retries continue indefinitely until persisted.
+    terminal_retry_delays_ms: std::sync::Mutex<Vec<u64>>,
+    /// Coordinates queue capacity, in-flight job submissions, and shutdown
+    /// without holding a mutex across disk I/O.
+    admission: std::sync::Mutex<AdmissionState>,
+    admission_notify: tokio::sync::Notify,
+    #[cfg(test)]
+    after_terminal_persist_hook: std::sync::Mutex<Option<AfterTerminalPersistHook>>,
+    #[cfg(test)]
+    after_job_claim_hook: std::sync::Mutex<Option<AfterTerminalPersistHook>>,
     /// Held for the life of the state. Declared last so it is released only
     /// after every store above has closed: once `instance.lock` is free, a
     /// new instance can open the data directory.
@@ -106,7 +136,103 @@ struct AppStateInner {
     instance_lock: std::result::Result<std::fs::File, String>,
 }
 
+#[derive(Default)]
+struct UnpersistedTerminalState {
+    /// Jobs whose `finish_job` has snapshotted the final outcome and is writing
+    /// the initial SQLite update before publishing to `jobs`.
+    committing: HashSet<String>,
+    /// Jobs whose initial SQLite terminal update failed and are awaiting retry.
+    pending: HashMap<String, PendingTerminalTransition>,
+    worker_running: bool,
+    reset_backoff: bool,
+    retry_passes: u64,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    shutting_down: bool,
+    /// Slots reserved by submissions that passed `admit_jobs` and have not yet
+    /// published their jobs into `jobs` (or rolled back).
+    in_flight: usize,
+    /// Job IDs currently being persisted/admitted before runtime publication.
+    creating_ids: HashSet<String>,
+}
+
+struct AdmissionGuard<'a> {
+    state: &'a AppState,
+    reserved: usize,
+    creating_ids: Vec<String>,
+}
+
+impl AdmissionGuard<'_> {
+    fn register_creating_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        let collected: Vec<String> = ids.into_iter().collect();
+        if collected.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .state
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in &collected {
+            guard.creating_ids.insert(id.clone());
+        }
+        self.creating_ids.extend(collected);
+    }
+}
+
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved == 0 && self.creating_ids.is_empty() {
+            return;
+        }
+        let remaining = {
+            let mut guard = self
+                .state
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in self.creating_ids.drain(..) {
+                guard.creating_ids.remove(&id);
+            }
+            guard.in_flight = guard.in_flight.saturating_sub(self.reserved);
+            self.reserved = 0;
+            guard.in_flight
+        };
+        if remaining == 0 {
+            self.state.inner.admission_notify.notify_waiters();
+        }
+    }
+}
+
+struct IdempotencyKeyGuard<'a> {
+    state: &'a AppState,
+    key: String,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for IdempotencyKeyGuard<'_> {
+    fn drop(&mut self) {
+        // Drop the owned lock guard first so strong_count reflects only map + local `mutex` + waiters.
+        self._guard.take();
+        self.state
+            .inner
+            .idempotency_key_locks
+            .remove_if(&self.key, |_, existing| {
+                Arc::ptr_eq(existing, &self.mutex) && Arc::strong_count(existing) == 2
+            });
+    }
+}
+
 const INSTANCE_LOCK_FILE: &str = "instance.lock";
+
+/// Backoff steps between retries of a terminal write that failed; once the end
+/// of this slice is reached, retries continue indefinitely at the final step.
+const TERMINAL_WRITE_RETRY_DELAYS_MS: [u64; 5] = [250, 1_000, 4_000, 15_000, 30_000];
 
 /// Locks `<data_dir>/instance.lock` for this process; fails when another
 /// instance holds it.
@@ -254,15 +380,29 @@ impl AppState {
                 db_path = %persistence.db_path().display(),
                 "Restored persisted jobs into runtime state"
             );
-            if !interrupted.is_empty() {
-                let removed = staged_outputs::sweep_interrupted_jobs(
+            let recorded_staged = persistence.list_staged_file_records()?;
+            if !interrupted.is_empty() || !recorded_staged.is_empty() {
+                let sweep = staged_outputs::sweep_interrupted_jobs_with_recorded(
                     restored_jobs
                         .iter()
                         .filter(|job| interrupted.contains(&job.id)),
+                    &recorded_staged,
                 );
+                for (job_id, path) in sweep.completed_records {
+                    if let Err(err) = persistence.remove_staged_file_record(&job_id, &path) {
+                        warn!(
+                            %job_id,
+                            path = %path.display(),
+                            error = ?err,
+                            "Failed to clear staged output record after startup sweep"
+                        );
+                    }
+                }
                 info!(
                     interrupted = interrupted.len(),
-                    removed, "Cleaned up after jobs the previous run left running"
+                    recorded = recorded_staged.len(),
+                    removed = sweep.removed,
+                    "Cleaned up after jobs the previous run left running"
                 );
             }
             for job in restored_jobs {
@@ -287,6 +427,8 @@ impl AppState {
                 auth,
                 iroh: iroh::Runtime::default(),
                 settings_lock: tokio::sync::Mutex::new(()),
+                job_delete_lock: tokio::sync::Mutex::new(()),
+                idempotency_key_locks: DashMap::new(),
                 jobs,
                 jobs_persistence,
                 gpu_semaphore: Arc::new(Semaphore::new(GPU_SLOTS)),
@@ -302,11 +444,22 @@ impl AppState {
                 preview_cache,
                 performance_series: Mutex::new(VecDeque::new()),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                unpersisted_terminal: std::sync::Mutex::new(UnpersistedTerminalState::default()),
+                terminal_retry_delays_ms: std::sync::Mutex::new(
+                    TERMINAL_WRITE_RETRY_DELAYS_MS.to_vec(),
+                ),
+                admission: std::sync::Mutex::new(AdmissionState::default()),
+                admission_notify: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                after_terminal_persist_hook: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                after_job_claim_hook: std::sync::Mutex::new(None),
                 instance_lock,
             }),
         }
     }
 
+    #[cfg(test)]
     fn persist_job_snapshot(&self, job: &Job) -> Result<()> {
         self.job_store()?.upsert_job(job)
     }
@@ -344,9 +497,19 @@ impl AppState {
     /// exit in time is restored with that reason on the next start.
     pub fn begin_shutdown(&self) {
         use std::sync::atomic::Ordering;
-        if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let mut admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if admission.shutting_down {
+                return;
+            }
+            admission.shutting_down = true;
+            self.inner.shutting_down.store(true, Ordering::SeqCst);
         }
+        self.inner.admission_notify.notify_waiters();
         // Cancel every job first, then write. Writing while iterating held
         // the job map's locks across disk I/O, so on a slow disk a queued job
         // not yet reached could start, or even complete, mid-shutdown.
@@ -355,13 +518,16 @@ impl AppState {
             .jobs
             .iter_mut()
             .filter_map(|mut job| {
-                if job.status.is_terminal() {
+                if job.status.is_terminal() || self.is_terminal_committing_or_pending(&job.id) {
                     return None;
                 }
                 job.request_cancel(CancelReason::Shutdown);
                 Some((job.id.clone(), job.cancel_request?))
             })
             .collect();
+        if requests.is_empty() {
+            return;
+        }
         let Ok(store) = self.job_store() else {
             return;
         };
@@ -381,18 +547,327 @@ impl AppState {
     pub async fn wait_for_jobs_to_stop(&self, grace: Duration) -> Vec<String> {
         let deadline = Instant::now() + grace;
         loop {
+            let notified = self.inner.admission_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let in_flight = self.in_flight_admissions();
+            let pending_terminal_ids = self.pending_terminal_ids();
             let active: Vec<String> = self
                 .inner
                 .jobs
                 .iter()
-                .filter(|job| !job.status.is_terminal())
+                .filter(|job| !job.status.is_terminal() && !pending_terminal_ids.contains(&job.id))
                 .map(|job| job.id.clone())
                 .collect();
-            if active.is_empty() || Instant::now() >= deadline {
+            if (in_flight == 0 && active.is_empty()) || Instant::now() >= deadline {
+                self.write_unpersisted_terminal_states();
                 return active;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let sleep_for = remaining.min(Duration::from_millis(50));
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
         }
+    }
+
+    fn in_flight_admissions(&self) -> usize {
+        self.inner
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+    }
+
+    fn pending_terminal_ids(&self) -> HashSet<String> {
+        self.inner
+            .unpersisted_terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn has_pending_terminal(&self, job_id: &str) -> bool {
+        self.inner
+            .unpersisted_terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .contains_key(job_id)
+    }
+
+    fn is_terminal_committing_or_pending(&self, job_id: &str) -> bool {
+        let guard = self
+            .inner
+            .unpersisted_terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.committing.contains(job_id) || guard.pending.contains_key(job_id)
+    }
+
+    fn mark_terminal_committing(&self, job_id: &str) {
+        self.inner
+            .unpersisted_terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .committing
+            .insert(job_id.to_owned());
+    }
+
+    fn clear_terminal_tracking(&self, job_id: &str) {
+        let mut guard = self
+            .inner
+            .unpersisted_terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.committing.remove(job_id);
+        guard.pending.remove(job_id);
+    }
+
+    #[cfg(test)]
+    fn run_after_terminal_persist_hook(&self, job_id: &str) {
+        let hook = self
+            .inner
+            .after_terminal_persist_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(job_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn run_after_job_claim_hook(&self, job_id: &str) {
+        let hook = self
+            .inner
+            .after_job_claim_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(job_id);
+        }
+    }
+
+    async fn lock_idempotency_key(&self, key: &str) -> IdempotencyKeyGuard<'_> {
+        let mutex = self
+            .inner
+            .idempotency_key_locks
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value()
+            .clone();
+        // Built before waiting, so a caller cancelled while waiting still runs
+        // the pruning Drop. The pending lock future, declared later, is
+        // dropped first and releases its own reference.
+        let mut entry = IdempotencyKeyGuard {
+            state: self,
+            key: key.to_owned(),
+            mutex,
+            _guard: None,
+        };
+        entry._guard = Some(Arc::clone(&entry.mutex).lock_owned().await);
+        entry
+    }
+
+    fn is_creating_job(&self, job_id: &str) -> bool {
+        self.inner
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .creating_ids
+            .contains(job_id)
+    }
+
+    /// True once `job_id` has exited pre-acceptance admission and is live in
+    /// `self.inner.jobs` (so `GET /api/jobs/{id}` and idempotent receipts agree).
+    fn is_accepted_idempotent_job(&self, job_id: &str) -> bool {
+        let creating = self.is_creating_job(job_id);
+        !creating && self.inner.jobs.contains_key(job_id)
+    }
+
+    /// Publishes an already-persisted terminal transition into in-memory state
+    /// and closes the job's live progress channel.
+    fn publish_terminal_transition(&self, transition: &PendingTerminalTransition) {
+        if let Some(mut job) = self.inner.jobs.get_mut(&transition.job_id) {
+            apply_pending_terminal(&mut job, transition);
+            self.clear_terminal_tracking(&transition.job_id);
+        } else {
+            self.clear_terminal_tracking(&transition.job_id);
+        }
+        self.inner.progress_senders.remove(&transition.job_id);
+    }
+
+    /// Writes the terminal states that failed to persist; returns how many
+    /// are still unwritten.
+    fn write_unpersisted_terminal_states(&self) -> usize {
+        let pending: Vec<(String, PendingTerminalTransition)> = {
+            let mut guard = self
+                .inner
+                .unpersisted_terminal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retry_passes = guard.retry_passes.saturating_add(1);
+            guard
+                .pending
+                .iter()
+                .map(|(id, transition)| (id.clone(), transition.clone()))
+                .collect()
+        };
+        for (job_id, transition) in pending {
+            let snapshot = self.inner.jobs.get(&job_id).map(|job| {
+                let mut terminal_job = job.clone();
+                apply_pending_terminal(&mut terminal_job, &transition);
+                terminal_job
+            });
+            match snapshot {
+                // A job deleted since then has no row left to fix.
+                None => {
+                    if let Ok(store) = self.job_store() {
+                        store.remove_pending_terminal_sidecar(&job_id);
+                    }
+                    self.clear_terminal_tracking(&job_id);
+                }
+                Some(job) => match self.persist_job_transition(&job) {
+                    Ok(()) => {
+                        if let Ok(store) = self.job_store() {
+                            store.remove_pending_terminal_sidecar(&job_id);
+                        }
+                        self.publish_terminal_transition(&transition);
+                        info!(%job_id, status = ?transition.status, "Persisted terminal transition on retry");
+                    }
+                    Err(err) => {
+                        if let Ok(store) = self.job_store() {
+                            if !store.pending_terminal_sidecar_path(&job_id).exists() {
+                                if let Err(sidecar_err) =
+                                    store.write_pending_terminal_sidecar(&transition)
+                                {
+                                    warn!(
+                                        %job_id,
+                                        error = ?sidecar_err,
+                                        "Failed to write pending terminal sidecar during retry"
+                                    );
+                                }
+                            }
+                        }
+                        warn!(%job_id, error = ?err, "Terminal transition still not persisted");
+                    }
+                },
+            }
+        }
+        self.inner.unpersisted_terminal.lock().map_or_else(
+            |poisoned| poisoned.into_inner().pending.len(),
+            |state| state.pending.len(),
+        )
+    }
+
+    /// Records that `transition` did not reach `jobs.db` and spawns (or resets)
+    /// a background retry task with capped backoff that keeps retrying until
+    /// persisted, shut down, or `AppState` is dropped.
+    fn retry_terminal_write(&self, transition: PendingTerminalTransition) {
+        let should_spawn = {
+            let mut guard = self
+                .inner
+                .unpersisted_terminal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.committing.remove(&transition.job_id);
+            guard.pending.insert(transition.job_id.clone(), transition);
+            if guard.worker_running {
+                guard.reset_backoff = true;
+                false
+            } else {
+                guard.worker_running = true;
+                guard.reset_backoff = false;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let mut guard = self
+                .inner
+                .unpersisted_terminal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.worker_running = false;
+            return;
+        };
+        let weak: Weak<AppStateInner> = Arc::downgrade(&self.inner);
+        runtime.spawn(async move {
+            let mut step: usize = 0;
+            loop {
+                let delay = {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let reset = {
+                        let mut guard = inner
+                            .unpersisted_terminal
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        std::mem::replace(&mut guard.reset_backoff, false)
+                    };
+                    if reset {
+                        step = 0;
+                    }
+                    let delays = inner
+                        .terminal_retry_delays_ms
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let ms = delays
+                        .get(step)
+                        .copied()
+                        .or_else(|| delays.last().copied())
+                        .unwrap_or(1_000);
+                    Duration::from_millis(ms)
+                };
+                step = step.saturating_add(1);
+                tokio::time::sleep(delay).await;
+
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if inner
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    let mut guard = inner
+                        .unpersisted_terminal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.worker_running = false;
+                    return;
+                }
+                let state = AppState { inner };
+                state.write_unpersisted_terminal_states();
+                let stop = {
+                    let mut guard = state
+                        .inner
+                        .unpersisted_terminal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.pending.is_empty() {
+                        guard.worker_running = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                drop(state);
+                if stop {
+                    return;
+                }
+            }
+        });
     }
 
     fn ensure_not_shutting_down(&self) -> Result<(), AppError> {
@@ -409,15 +884,166 @@ impl AppState {
         Ok(())
     }
 
-    /// Refuses `additional` new jobs when they would exceed [`MAX_ACTIVE_JOBS`].
-    fn ensure_queue_capacity(&self, additional: usize) -> Result<(), AppError> {
-        self.ensure_not_shutting_down()?;
+    /// Reserves `additional` queue slots without holding a mutex across disk I/O.
+    /// Dropping the returned [`AdmissionGuard`] releases any uncommitted slots.
+    fn admit_jobs(&self, additional: usize) -> Result<AdmissionGuard<'_>, AppError> {
+        let mut guard = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.shutting_down
+            || self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(
+                AppError::ServiceUnavailable("worker is shutting down".to_owned())
+                    .with_code(ErrorCode::ShuttingDown),
+            );
+        }
         let (running, queued, _) = self.active_job_counts();
-        if running + queued + additional > MAX_ACTIVE_JOBS {
+        let queued_or_admitted = queued.saturating_add(guard.in_flight);
+        if running
+            .saturating_add(queued_or_admitted)
+            .saturating_add(additional)
+            > MAX_ACTIVE_JOBS
+        {
             return Err(AppError::ServiceUnavailable(format!(
-                "job queue is full ({running} running, {queued} queued, limit {MAX_ACTIVE_JOBS}); retry after some jobs finish"
+                "job queue is full ({running} running, {queued_or_admitted} queued, limit {MAX_ACTIVE_JOBS}); retry after some jobs finish"
             ))
             .with_code(ErrorCode::QueueFull));
+        }
+        guard.in_flight = guard.in_flight.saturating_add(additional);
+        drop(guard);
+        Ok(AdmissionGuard {
+            state: self,
+            reserved: additional,
+            creating_ids: Vec::new(),
+        })
+    }
+
+    fn rollback_unpublished_jobs(&self, unpublished_jobs: &[Job]) {
+        if let Ok(persistence) = &self.inner.jobs_persistence {
+            for job in unpublished_jobs {
+                if let Err(rollback_error) = persistence.delete_job(&job.id) {
+                    error!(
+                        job_id = %job.id,
+                        error = ?rollback_error,
+                        "Failed to roll back in-flight job after abort/shutdown"
+                    );
+                    let shutdown_cancel = CancelRequest {
+                        requested_at: Utc::now(),
+                        reason: CancelReason::Shutdown,
+                    };
+                    let _ = persistence.record_cancel_request(&job.id, &shutdown_cancel);
+                }
+            }
+        }
+    }
+
+    /// Promotes `admitting` database rows to `queued`, publishes `jobs` into
+    /// runtime state, and spawns their executors — or rolls back their
+    /// unpublished database rows and returns 503 when shutdown started while
+    /// database persistence was in flight.
+    fn commit_admitted_jobs(
+        &self,
+        mut admission: AdmissionGuard<'_>,
+        jobs: Vec<Job>,
+    ) -> Result<(), AppError> {
+        let already_shutting_down = {
+            let guard = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.shutting_down
+                || self
+                    .inner
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        if already_shutting_down {
+            self.rollback_unpublished_jobs(&jobs);
+            drop(admission);
+            return Err(
+                AppError::ServiceUnavailable("worker is shutting down".to_owned())
+                    .with_code(ErrorCode::ShuttingDown),
+            );
+        }
+
+        let job_ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+        if let Err(error) = self
+            .job_store()
+            .and_then(|store| store.activate_admitted_jobs(&job_ids))
+        {
+            self.rollback_unpublished_jobs(&jobs);
+            drop(admission);
+            return Err(AppError::Internal(format!(
+                "failed to activate admitted job: {error:#}"
+            )));
+        }
+
+        let outcome = {
+            let mut guard = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.shutting_down
+                || self
+                    .inner
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(jobs)
+            } else {
+                let mut spawn_list = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    let id = job.id.clone();
+                    let workflow_source = job.workflow_source.clone();
+                    let (sender, _receiver) = broadcast::channel::<JobWsEvent>(64);
+                    self.inner.progress_senders.insert(id.clone(), sender);
+                    self.inner.jobs.insert(id.clone(), job);
+                    guard.creating_ids.remove(&id);
+                    spawn_list.push((id, workflow_source));
+                }
+                for id in admission.creating_ids.drain(..) {
+                    guard.creating_ids.remove(&id);
+                }
+                guard.in_flight = guard.in_flight.saturating_sub(admission.reserved);
+                admission.reserved = 0;
+                let drained = guard.in_flight == 0;
+                drop(guard);
+                if drained {
+                    self.inner.admission_notify.notify_waiters();
+                }
+                Ok(spawn_list)
+            }
+        };
+
+        let spawn_list = match outcome {
+            Ok(spawn_list) => spawn_list,
+            Err(unpublished_jobs) => {
+                // Keep `admission` alive across rollback so `wait_for_jobs_to_stop`
+                // waits until unpublished rows are cleaned up before returning.
+                self.rollback_unpublished_jobs(&unpublished_jobs);
+                drop(admission);
+                return Err(
+                    AppError::ServiceUnavailable("worker is shutting down".to_owned())
+                        .with_code(ErrorCode::ShuttingDown),
+                );
+            }
+        };
+
+        for (id, workflow_source) in spawn_list {
+            let state_clone = self.clone();
+            let job_id = id.clone();
+            tokio::spawn(async move {
+                run_job(state_clone, job_id).await;
+            });
+            info!(job_id = %id, workflow_source, "Job created");
         }
         Ok(())
     }
@@ -786,6 +1412,7 @@ pub struct FsListQuery {
 #[derive(Deserialize)]
 pub struct FsBrowseQuery {
     pub path: Option<String>,
+    pub prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -841,6 +1468,11 @@ pub struct SaveWorkflowRequest {
 }
 
 // ─── Embedded frontend assets (release builds only) ──────────────────────────
+
+// Debug builds serve `web/dist` from disk, so nothing references rust-embed
+// there; this keeps Cargo's `unused_dependencies` lint from flagging it.
+#[cfg(debug_assertions)]
+use rust_embed as _;
 
 #[cfg(not(debug_assertions))]
 #[derive(rust_embed::RustEmbed)]
@@ -1015,11 +1647,33 @@ struct CpuTimes {
     idle_ticks: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct NvidiaSmiGpuSnapshot {
     gpu_util_percent: f64,
     vram_used_bytes: u64,
     vram_total_bytes: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+struct NvidiaSmiGpuRow {
+    index: u32,
+    uuid: String,
+    snapshot: NvidiaSmiGpuSnapshot,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NvidiaSmiComputeAppRow {
+    pid: u32,
+    gpu_uuid: String,
+    vram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SelectedNvidiaSmiMetrics {
+    snapshot: NvidiaSmiGpuSnapshot,
+    process_vram_used_bytes: Option<u64>,
 }
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -1141,116 +1795,252 @@ fn read_cpu_util_percent() -> Option<f64> {
     util_percent
 }
 
-fn parse_nvidia_smi_gpu_snapshot(stdout: &str) -> Option<NvidiaSmiGpuSnapshot> {
-    let line = stdout.lines().find(|raw| !raw.trim().is_empty())?;
-    let mut columns = line.split(',').map(|raw| raw.trim());
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_nvidia_smi_gpu_rows(stdout: &str) -> Vec<NvidiaSmiGpuRow> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mut columns = line.split(',').map(str::trim);
+        let Some(index_raw) = columns.next() else {
+            continue;
+        };
+        let Some(uuid_raw) = columns.next() else {
+            continue;
+        };
+        let Some(gpu_util_raw) = columns.next() else {
+            continue;
+        };
+        let Some(vram_used_mib_raw) = columns.next() else {
+            continue;
+        };
+        let Some(vram_total_mib_raw) = columns.next() else {
+            continue;
+        };
 
-    let gpu_util_raw = columns.next()?;
-    let vram_used_mib_raw = columns.next()?;
-    let vram_total_mib_raw = columns.next()?;
+        if uuid_raw.is_empty()
+            || uuid_raw.eq_ignore_ascii_case("N/A")
+            || gpu_util_raw.eq_ignore_ascii_case("N/A")
+            || vram_used_mib_raw.eq_ignore_ascii_case("N/A")
+            || vram_total_mib_raw.eq_ignore_ascii_case("N/A")
+        {
+            continue;
+        }
 
-    if gpu_util_raw.eq_ignore_ascii_case("N/A")
-        || vram_used_mib_raw.eq_ignore_ascii_case("N/A")
-        || vram_total_mib_raw.eq_ignore_ascii_case("N/A")
-    {
+        let Ok(index) = index_raw.parse::<u32>() else {
+            continue;
+        };
+        let Ok(gpu_util_raw_val) = gpu_util_raw.parse::<f64>() else {
+            continue;
+        };
+        if !gpu_util_raw_val.is_finite() {
+            continue;
+        }
+        let Ok(vram_used_mib) = vram_used_mib_raw.parse::<u64>() else {
+            continue;
+        };
+        let Ok(vram_total_mib) = vram_total_mib_raw.parse::<u64>() else {
+            continue;
+        };
+
+        rows.push(NvidiaSmiGpuRow {
+            index,
+            uuid: uuid_raw.to_string(),
+            snapshot: NvidiaSmiGpuSnapshot {
+                gpu_util_percent: gpu_util_raw_val.clamp(0.0, 100.0),
+                vram_used_bytes: vram_used_mib.saturating_mul(BYTES_PER_MIB),
+                vram_total_bytes: vram_total_mib.saturating_mul(BYTES_PER_MIB),
+            },
+        });
+    }
+    rows
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_nvidia_smi_compute_app_rows(stdout: &str) -> Vec<NvidiaSmiComputeAppRow> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mut columns = line.split(',').map(str::trim);
+        let Some(pid) = columns.next().and_then(|raw| raw.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(gpu_uuid) = columns.next() else {
+            continue;
+        };
+        if gpu_uuid.is_empty() || gpu_uuid.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+
+        let vram_bytes = columns
+            .next()
+            .filter(|raw| !raw.eq_ignore_ascii_case("N/A"))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map(|mib| mib.saturating_mul(BYTES_PER_MIB));
+
+        rows.push(NvidiaSmiComputeAppRow {
+            pid,
+            gpu_uuid: gpu_uuid.to_string(),
+            vram_bytes,
+        });
+    }
+    rows
+}
+
+/// Select the GPU row matching this process:
+/// 1. The GPU UUID where `pid` appears in `--query-compute-apps` (if present on
+///    multiple GPUs, the one where `pid` uses the most VRAM).
+/// 2. The first GPU selected by `CUDA_VISIBLE_DEVICES` (by numeric index or UUID/prefix).
+/// 3. Fallback to the first available GPU row.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_nvidia_smi_gpu_metrics(
+    gpu_rows: &[NvidiaSmiGpuRow],
+    compute_apps: &[NvidiaSmiComputeAppRow],
+    pid: u32,
+    cuda_visible_devices: Option<&str>,
+) -> Option<SelectedNvidiaSmiMetrics> {
+    if gpu_rows.is_empty() {
         return None;
     }
 
-    let gpu_util_percent = gpu_util_raw.parse::<f64>().ok()?.clamp(0.0, 100.0);
-    let vram_used_bytes = vram_used_mib_raw
-        .parse::<u64>()
-        .ok()?
-        .saturating_mul(BYTES_PER_MIB);
-    let vram_total_bytes = vram_total_mib_raw
-        .parse::<u64>()
-        .ok()?
-        .saturating_mul(BYTES_PER_MIB);
+    let mut pid_gpus: Vec<(&str, Option<u64>)> = Vec::new();
+    for app in compute_apps.iter().filter(|row| row.pid == pid) {
+        if let Some((_, total)) = pid_gpus
+            .iter_mut()
+            .find(|(uuid, _)| uuid.eq_ignore_ascii_case(&app.gpu_uuid))
+        {
+            if let Some(bytes) = app.vram_bytes {
+                *total = Some(total.unwrap_or(0).saturating_add(bytes));
+            }
+        } else {
+            pid_gpus.push((&app.gpu_uuid, app.vram_bytes));
+        }
+    }
 
-    Some(NvidiaSmiGpuSnapshot {
-        gpu_util_percent,
-        vram_used_bytes,
-        vram_total_bytes,
+    let mut best_match: Option<(&NvidiaSmiGpuRow, Option<u64>)> = None;
+    for (app_uuid, vram_bytes) in pid_gpus {
+        let Some(gpu_row) = gpu_rows
+            .iter()
+            .find(|row| row.uuid.eq_ignore_ascii_case(app_uuid))
+        else {
+            continue;
+        };
+        let replace = match best_match {
+            None => true,
+            Some((_, current_vram)) => match (current_vram, vram_bytes) {
+                (None, Some(_)) => true,
+                (Some(curr), Some(next)) => next > curr,
+                _ => false,
+            },
+        };
+        if replace {
+            best_match = Some((gpu_row, vram_bytes));
+        }
+    }
+
+    if let Some((gpu_row, process_vram_used_bytes)) = best_match {
+        return Some(SelectedNvidiaSmiMetrics {
+            snapshot: gpu_row.snapshot,
+            process_vram_used_bytes,
+        });
+    }
+
+    if let Some(selected) = cuda_visible_devices.and_then(|raw| {
+        let first = raw
+            .split(',')
+            .map(str::trim)
+            .find(|token| !token.is_empty())?;
+        if let Ok(index) = first.parse::<u32>() {
+            gpu_rows.iter().find(|row| row.index == index)
+        } else {
+            let needle = first.to_ascii_lowercase();
+            gpu_rows
+                .iter()
+                .find(|row| row.uuid.eq_ignore_ascii_case(first))
+                .or_else(|| {
+                    gpu_rows
+                        .iter()
+                        .find(|row| row.uuid.to_ascii_lowercase().starts_with(&needle))
+                })
+        }
+    }) {
+        return Some(SelectedNvidiaSmiMetrics {
+            snapshot: selected.snapshot,
+            process_vram_used_bytes: None,
+        });
+    }
+
+    let first = gpu_rows.first()?;
+    Some(SelectedNvidiaSmiMetrics {
+        snapshot: first.snapshot,
+        process_vram_used_bytes: None,
     })
 }
 
-fn parse_nvidia_smi_compute_apps_vram(stdout: &str, pid: u32) -> Option<u64> {
-    let mut total_vram_bytes = 0_u64;
-    let mut matched = false;
+/// nvidia-smi hangs when the driver does; a sample then goes without GPU data.
+#[cfg(target_os = "linux")]
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
 
-    for line in stdout.lines().map(str::trim).filter(|raw| !raw.is_empty()) {
-        let mut columns = line.split(',').map(|raw| raw.trim());
-        let process_pid = columns.next().and_then(|raw| raw.parse::<u32>().ok());
-        let used_mib_raw = columns.next();
-
-        if process_pid != Some(pid) {
-            continue;
-        }
-
-        let Some(raw) = used_mib_raw else {
-            continue;
-        };
-        if raw.eq_ignore_ascii_case("N/A") {
-            continue;
-        }
-
-        let Some(used_mib) = raw.parse::<u64>().ok() else {
-            continue;
-        };
-
-        matched = true;
-        total_vram_bytes = total_vram_bytes.saturating_add(used_mib.saturating_mul(BYTES_PER_MIB));
+/// Runs an nvidia-smi query and returns its stdout if it succeeds in time.
+#[cfg(target_os = "linux")]
+fn nvidia_smi_stdout(command: &mut Command, timeout: Duration) -> Option<String> {
+    let output = crate::subprocess::output_with_timeout(command, None, timeout).ok()?;
+    if !output.status?.success() {
+        return None;
     }
-
-    matched.then_some(total_vram_bytes)
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn query_nvidia_smi_gpu_snapshot() -> Option<NvidiaSmiGpuSnapshot> {
-    #[cfg(target_os = "linux")]
-    {
-        let output = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_nvidia_smi_gpu_snapshot(stdout.as_ref())
+#[cfg(target_os = "linux")]
+fn query_nvidia_smi_gpu_metrics_with(
+    mut build_command: impl FnMut(&[&str]) -> Command,
+    pid: u32,
+    cuda_visible_devices: Option<&str>,
+) -> Option<SelectedNvidiaSmiMetrics> {
+    let mut gpu_cmd = build_command(&[
+        "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let gpu_stdout = nvidia_smi_stdout(&mut gpu_cmd, NVIDIA_SMI_TIMEOUT)?;
+    let gpu_rows = parse_nvidia_smi_gpu_rows(&gpu_stdout);
+    if gpu_rows.is_empty() {
+        return None;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+
+    let mut apps_cmd = build_command(&[
+        "--query-compute-apps=pid,gpu_uuid,used_gpu_memory",
+        "--format=csv,noheader,nounits",
+    ]);
+    let compute_apps = nvidia_smi_stdout(&mut apps_cmd, NVIDIA_SMI_TIMEOUT)
+        .map(|stdout| parse_nvidia_smi_compute_app_rows(&stdout))
+        .unwrap_or_default();
+
+    select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, pid, cuda_visible_devices)
 }
 
-fn query_nvidia_smi_process_vram_bytes(pid: u32) -> Option<u64> {
+fn query_nvidia_smi_gpu_metrics(pid: u32) -> Option<SelectedNvidiaSmiMetrics> {
     #[cfg(target_os = "linux")]
     {
-        let output = Command::new("nvidia-smi")
-            .args([
-                "--query-compute-apps=pid,used_gpu_memory",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_nvidia_smi_compute_apps_vram(stdout.as_ref(), pid)
+        let cuda_visible_devices = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        query_nvidia_smi_gpu_metrics_with(
+            |args| {
+                let mut cmd = Command::new("nvidia-smi");
+                cmd.args(args);
+                cmd
+            },
+            pid,
+            cuda_visible_devices.as_deref(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
     }
+}
+
+/// Takes a sample off the async workers: it reads /proc and runs nvidia-smi.
+async fn runtime_performance_sample() -> RuntimePerformanceSample {
+    tokio::task::spawn_blocking(collect_runtime_performance_sample)
+        .await
+        .expect("performance sampling panicked")
 }
 
 fn collect_runtime_performance_sample() -> RuntimePerformanceSample {
@@ -1265,12 +2055,9 @@ fn collect_runtime_performance_sample() -> RuntimePerformanceSample {
         .map(|(total, available)| total.saturating_sub(available));
     let process_rss_bytes = read_process_rss_kib().map(|value| value.saturating_mul(1024));
 
-    let gpu_snapshot = query_nvidia_smi_gpu_snapshot();
-    let process_vram_used_bytes = if gpu_snapshot.is_some() {
-        query_nvidia_smi_process_vram_bytes(std::process::id())
-    } else {
-        None
-    };
+    let gpu_metrics = query_nvidia_smi_gpu_metrics(std::process::id());
+    let gpu_snapshot = gpu_metrics.map(|metrics| metrics.snapshot);
+    let process_vram_used_bytes = gpu_metrics.and_then(|metrics| metrics.process_vram_used_bytes);
 
     let has_cpu_metrics = cpu_util_percent.is_some();
     let has_memory_metrics = mem_used_bytes.is_some() && mem_total_bytes.is_some();
@@ -1452,7 +2239,7 @@ async fn get_performance_current(State(state): State<AppState>) -> Json<serde_js
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let mut payload = enabled_performance_envelope(&sample);
     if let serde_json::Value::Object(ref mut object) = payload {
         object.insert(
@@ -1478,7 +2265,7 @@ async fn get_performance_overview(State(state): State<AppState>) -> Json<serde_j
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let mut payload = enabled_performance_envelope(&sample);
     if let serde_json::Value::Object(ref mut object) = payload {
         object.insert(
@@ -1504,7 +2291,7 @@ async fn get_performance_export(State(state): State<AppState>) -> Json<serde_jso
         return Json(payload);
     }
 
-    let sample = collect_runtime_performance_sample();
+    let sample = runtime_performance_sample().await;
     let now_ms = Utc::now().timestamp_millis();
     record_runtime_performance_series_sample(&state, now_ms, &sample);
 
@@ -1554,7 +2341,7 @@ fn config_etag(config: &AppConfig) -> String {
     use sha2::{Digest, Sha256};
 
     let bytes = serde_json::to_vec(config).unwrap_or_default();
-    format!("\"{:x}\"", Sha256::digest(bytes))
+    format!("\"{}\"", hex::encode(Sha256::digest(bytes)))
 }
 
 fn with_config_etag(config: AppConfig) -> Response {
@@ -1573,9 +2360,11 @@ async fn get_config(State(state): State<AppState>) -> Response {
 /// header the write is unconditional, as before.
 async fn update_config(
     State(state): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     Json(payload): Json<AppConfig>,
 ) -> Result<Response, AppError> {
+    state.refuse_through_iroh(peer.map(|v| v.0 .0))?;
     let _settings = state.inner.settings_lock.lock().await;
     if let Some(if_match) = headers.get(axum::http::header::IF_MATCH) {
         let current = config_etag(&*state.inner.config.read().await);
@@ -1678,14 +2467,17 @@ async fn run_workflow_by_name(
         .map_err(|_| AppError::Internal("failed to fingerprint run request".to_string()))?;
     if let Some(key) = idempotency_key.as_ref() {
         let persistence = jobs_persistence(&state)?;
+        state.ensure_not_shutting_down()?;
         match persistence
             .lookup_idempotent_job(key.as_str(), fingerprint.as_str())
             .map_err(|error| {
                 AppError::Internal(format!("failed to inspect idempotent job: {error:#}"))
             })? {
-            IdempotentJobLookup::Missing => {}
+            IdempotentJobLookup::Missing | IdempotentJobLookup::InFlight => {}
             IdempotentJobLookup::Replayed(existing) => {
-                return Ok((StatusCode::OK, Json(existing)));
+                if state.is_accepted_idempotent_job(&existing.id) {
+                    return Ok((StatusCode::OK, Json(existing)));
+                }
             }
             IdempotentJobLookup::Conflict => return Err(AppError::IdempotencyConflict),
         }
@@ -1699,7 +2491,7 @@ async fn run_workflow_by_name(
         rerun_of_job_id: None,
     };
     match idempotency_key {
-        Some(key) => create_idempotent_job(&state, submission, &key, &fingerprint),
+        Some(key) => create_idempotent_job(&state, submission, &key, &fingerprint).await,
         None => create_and_spawn_job(&state, submission)
             .map(|created| (StatusCode::CREATED, Json(created))),
     }
@@ -1774,34 +2566,84 @@ fn create_and_spawn_job(
     state: &AppState,
     submission: JobSubmission,
 ) -> Result<CreateJobResponse, AppError> {
-    state.ensure_queue_capacity(1)?;
+    let mut admission = state.admit_jobs(1)?;
     let (job, response) = prepare_job(submission);
+    admission.register_creating_ids([job.id.clone()]);
     state
-        .persist_job_snapshot(&job)
+        .job_store()
+        .and_then(|store| store.insert_admitting_job(&job))
         .map_err(|error| AppError::Internal(format!("failed to persist new job: {error:#}")))?;
-    spawn_job(state, job);
+    state.commit_admitted_jobs(admission, vec![job])?;
     Ok(response)
 }
 
-fn create_idempotent_job(
+async fn create_idempotent_job(
     state: &AppState,
     submission: JobSubmission,
     key: &IdempotencyKey,
     fingerprint: &RequestFingerprint,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), AppError> {
+    let _key_guard = state.lock_idempotency_key(key.as_str()).await;
     let persistence = jobs_persistence(state)?;
-    state.ensure_queue_capacity(1)?;
+
+    let mut admission = match state.admit_jobs(1) {
+        Ok(admission) => admission,
+        Err(queue_err) => {
+            if !state
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                match persistence
+                    .lookup_idempotent_job(key.as_str(), fingerprint.as_str())
+                    .map_err(|error| {
+                        AppError::Internal(format!("failed to inspect idempotent job: {error:#}"))
+                    })? {
+                    IdempotentJobLookup::Missing | IdempotentJobLookup::InFlight => {}
+                    IdempotentJobLookup::Replayed(existing) => {
+                        if state.is_accepted_idempotent_job(&existing.id) {
+                            return Ok((StatusCode::OK, Json(existing)));
+                        }
+                    }
+                    IdempotentJobLookup::Conflict => return Err(AppError::IdempotencyConflict),
+                }
+            }
+            return Err(queue_err);
+        }
+    };
+
     let (job, response) = prepare_job(submission);
+    admission.register_creating_ids([job.id.clone()]);
     match persistence
         .claim_idempotent_job(key.as_str(), fingerprint.as_str(), &job)
         .map_err(|error| {
             AppError::Internal(format!("failed to persist idempotent job: {error:#}"))
         })? {
         IdempotentJobClaim::Created => {
-            spawn_job(state, job);
+            #[cfg(test)]
+            state.run_after_job_claim_hook(&job.id);
+            state.commit_admitted_jobs(admission, vec![job])?;
             Ok((StatusCode::CREATED, Json(response)))
         }
-        IdempotentJobClaim::Replayed(existing) => Ok((StatusCode::OK, Json(existing))),
+        IdempotentJobClaim::Replayed(existing) => {
+            drop(admission);
+            if !state.is_accepted_idempotent_job(&existing.id) {
+                state.ensure_not_shutting_down()?;
+                // For example, its stored row could not be decoded at startup.
+                return Err(AppError::Internal(
+                    "the job for this idempotency key is stored but not loaded".to_owned(),
+                )
+                .with_code(ErrorCode::JobStoreUnavailable));
+            }
+            Ok((StatusCode::OK, Json(existing)))
+        }
+        IdempotentJobClaim::InFlight => {
+            drop(admission);
+            Err(
+                AppError::ServiceUnavailable("idempotent job submission is in progress".to_owned())
+                    .with_code(ErrorCode::ShuttingDown),
+            )
+        }
         IdempotentJobClaim::Conflict => Err(AppError::IdempotencyConflict),
     }
 }
@@ -1840,20 +2682,6 @@ fn prepare_job(submission: JobSubmission) -> (Job, CreateJobResponse) {
         created_at: now,
     };
     (job, response)
-}
-
-fn spawn_job(state: &AppState, job: Job) {
-    let id = job.id.clone();
-    let workflow_source = job.workflow_source.clone();
-    let (sender, _receiver) = broadcast::channel::<JobWsEvent>(64);
-    state.inner.progress_senders.insert(id.clone(), sender);
-    state.inner.jobs.insert(id.clone(), job);
-    let state_clone = state.clone();
-    let job_id = id.clone();
-    tokio::spawn(async move {
-        run_job(state_clone, job_id).await;
-    });
-    info!(job_id = %id, workflow_source, "Job created");
 }
 
 struct ResolvedWorkflowFile {
@@ -1905,9 +2733,18 @@ fn validate_run_workflow_name(raw_name: Option<&str>) -> Result<String, AppError
         ));
     }
 
-    if workflow_name.contains('/') || workflow_name.contains('\\') {
+    if workflow_name.contains('/')
+        || workflow_name.contains('\\')
+        || files::path::has_windows_drive_prefix(workflow_name)
+    {
         return Err(AppError::BadRequest(
             "workflow_name must not contain path separators".to_string(),
+        ));
+    }
+
+    if has_ntfs_stream_colon(workflow_name) {
+        return Err(AppError::BadRequest(
+            "workflow_name must not contain ':'".to_string(),
         ));
     }
 
@@ -1928,6 +2765,15 @@ async fn create_batch(
         return Err(AppError::BadRequest(
             "file_paths must not be empty".to_string(),
         ));
+    }
+
+    // A batch the queue can never hold is refused before any per-entry work.
+    if payload.file_paths.len() > MAX_ACTIVE_JOBS {
+        return Err(AppError::ServiceUnavailable(format!(
+            "batch of {} files exceeds the job queue limit of {MAX_ACTIVE_JOBS}",
+            payload.file_paths.len()
+        ))
+        .with_code(ErrorCode::QueueFull));
     }
 
     let base_workflow: serde_json::Value = payload.workflow;
@@ -2009,11 +2855,15 @@ async fn create_batch(
         prepared.push((file_path, job, response));
     }
 
-    state.ensure_queue_capacity(prepared.len())?;
+    let mut admission = state.admit_jobs(prepared.len())?;
+    admission.register_creating_ids(prepared.iter().map(|(_, job, _)| job.id.clone()));
     // Persist all jobs before spawning any; on a storage failure remove the
     // ones already stored so the batch leaves nothing behind.
     for (index, (_, job, _)) in prepared.iter().enumerate() {
-        if let Err(error) = state.persist_job_snapshot(job) {
+        if let Err(error) = state
+            .job_store()
+            .and_then(|store| store.insert_admitting_job(job))
+        {
             if let Ok(persistence) = &state.inner.jobs_persistence {
                 for (_, stored, _) in &prepared[..index] {
                     if let Err(rollback_error) = persistence.delete_job(&stored.id) {
@@ -2031,11 +2881,18 @@ async fn create_batch(
         }
     }
 
-    let mut job_ids = Vec::with_capacity(prepared.len());
+    let mut jobs = Vec::with_capacity(prepared.len());
+    let mut batch_meta = Vec::with_capacity(prepared.len());
     for (file_path, job, response) in prepared {
-        spawn_job(&state, job);
-        info!(job_id = %response.id, file_path = %file_path, "Batch job created");
-        job_ids.push(response.id);
+        jobs.push(job);
+        batch_meta.push((file_path, response.id));
+    }
+    state.commit_admitted_jobs(admission, jobs)?;
+
+    let mut job_ids = Vec::with_capacity(batch_meta.len());
+    for (file_path, id) in batch_meta {
+        info!(job_id = %id, file_path = %file_path, "Batch job created");
+        job_ids.push(id);
     }
 
     let total = job_ids.len();
@@ -2074,11 +2931,13 @@ async fn get_job_by_idempotency_key(
     Path(key): Path<String>,
 ) -> Result<Json<CreateJobResponse>, AppError> {
     let key = IdempotencyKey::parse(&key).map_err(|_| AppError::InvalidIdempotencyKey)?;
+    let _key_guard = state.lock_idempotency_key(key.as_str()).await;
     jobs_persistence(&state)?
         .idempotent_job(key.as_str())
         .map_err(|error| {
             AppError::Internal(format!("failed to look up idempotent job: {error:#}"))
         })?
+        .filter(|existing| state.is_accepted_idempotent_job(&existing.id))
         .map(Json)
         .ok_or_else(|| {
             AppError::NotFound("no job was created with this idempotency key".to_owned())
@@ -2128,6 +2987,13 @@ async fn rerun_job(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+enum ActiveDeleteAction {
+    /// Already transitioning to terminal (`committing` or `pending`).
+    AlreadyFinishing { has_unpersisted_retry: bool },
+    /// Active job marked cancelled in memory; persist the cancel metadata conditionally.
+    RequestCancel(CancelRequest),
+}
+
 /// Deletes a finished job's history, or cancels a queued or running job.
 ///
 /// A cancelled job is not removed: it keeps its status and the GPU permit
@@ -2139,44 +3005,103 @@ async fn delete_job_history(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     let persistence = jobs_persistence(&state)?;
-    let mut entry = match state.inner.jobs.entry(id.clone()) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => entry,
-        dashmap::mapref::entry::Entry::Vacant(_) => {
+
+    // Inspect active jobs without holding any DashMap shard guard across SQLite I/O.
+    let active_action = {
+        match state.inner.jobs.get_mut(&id) {
+            Some(mut job) if !job.status.is_terminal() => {
+                let (is_committing, has_unpersisted_retry) = {
+                    let guard = state
+                        .inner
+                        .unpersisted_terminal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (
+                        guard.committing.contains(&id),
+                        guard.pending.contains_key(&id),
+                    )
+                };
+                if is_committing || has_unpersisted_retry {
+                    Some(ActiveDeleteAction::AlreadyFinishing {
+                        has_unpersisted_retry,
+                    })
+                } else {
+                    job.request_cancel(CancelReason::User);
+                    let request = job
+                        .cancel_request
+                        .expect("request_cancel populates cancel_request on non-terminal job");
+                    Some(ActiveDeleteAction::RequestCancel(request))
+                }
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(action) = active_action {
+        match action {
+            ActiveDeleteAction::AlreadyFinishing {
+                has_unpersisted_retry,
+            } => {
+                if has_unpersisted_retry {
+                    state.write_unpersisted_terminal_states();
+                }
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            ActiveDeleteAction::RequestCancel(request) => {
+                // Conditional SQL update on active rows only: never overwrites
+                // a concurrent terminal transition in `jobs.db`.
+                if let Err(err) = persistence.record_cancel_request(&id, &request) {
+                    error!(job_id = %id, error = ?err, "Failed to persist cancel request");
+                }
+                info!(job_id = %id, "Job cancellation requested");
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+    }
+
+    // Serialize terminal/unloaded history deletions without holding a DashMap
+    // guard across blocking SQLite I/O.
+    let _delete_guard = state.inner.job_delete_lock.lock().await;
+    let in_memory_terminal = state
+        .inner
+        .jobs
+        .get(&id)
+        .map(|job| job.status.is_terminal());
+
+    match in_memory_terminal {
+        None => {
+            if state.is_creating_job(&id) {
+                return Err(AppError::NotFound(format!("job not found: {id}")));
+            }
             // A row that could not be loaded at startup is not listed, but it
-            // can still be removed. Every active job is in memory, so this
-            // never deletes one.
-            let rows = persistence.delete_job(&id).map_err(|e| {
+            // can still be removed. Pre-acceptance `admitting` rows are guarded
+            // both in memory (`creating_ids`) and in SQL (`status != 'admitting'`).
+            let rows = persistence.delete_unloaded_job(&id).map_err(|e| {
                 AppError::Internal(format!("failed to delete job history row: {e:#}"))
             })?;
             if rows == 0 {
                 return Err(AppError::NotFound(format!("job not found: {id}")));
             }
             info!(job_id = %id, "Unloadable job history row deleted");
-            return Ok(StatusCode::NO_CONTENT);
+            Ok(StatusCode::NO_CONTENT)
         }
-    };
-    if !entry.get().status.is_terminal() {
-        entry.get_mut().request_cancel(CancelReason::User);
-        // Recorded so a restart before the executor exits keeps the reason.
-        if let Err(err) = persistence.update_job(entry.get()) {
-            error!(job_id = %id, error = ?err, "Failed to persist cancel request");
+        Some(true) => {
+            let rows = persistence.delete_job(&id).map_err(|e| {
+                AppError::Internal(format!("failed to delete job history row: {e:#}"))
+            })?;
+            if rows != 1 {
+                return Err(AppError::Internal(format!(
+                    "expected exactly one persisted row deleted for job {id}, deleted {rows}"
+                )));
+            }
+            state.inner.jobs.remove(&id);
+            state.clear_terminal_tracking(&id);
+            state.inner.progress_senders.remove(&id);
+            info!(job_id = %id, "Job history row deleted");
+            Ok(StatusCode::NO_CONTENT)
         }
-        info!(job_id = %id, "Job cancellation requested");
-        return Ok(StatusCode::NO_CONTENT);
+        Some(false) => Ok(StatusCode::NO_CONTENT),
     }
-    // Hold the runtime entry until durable deletion succeeds.
-    let rows = persistence
-        .delete_job(&id)
-        .map_err(|e| AppError::Internal(format!("failed to delete job history row: {e:#}")))?;
-    if rows != 1 {
-        return Err(AppError::Internal(format!(
-            "expected exactly one persisted row deleted for job {id}, deleted {rows}"
-        )));
-    }
-    entry.remove();
-    state.inner.progress_senders.remove(&id);
-    info!(job_id = %id, "Job history row deleted");
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn job_ws(
@@ -2207,15 +3132,33 @@ async fn job_ws(
 }
 
 async fn handle_ws(
-    mut socket: WebSocket,
-    mut rx: broadcast::Receiver<JobWsEvent>,
+    socket: WebSocket,
+    rx: broadcast::Receiver<JobWsEvent>,
     replay: Vec<JobWsEvent>,
 ) {
+    handle_ws_with(socket, rx, replay, Duration::from_secs(15)).await;
+}
+
+async fn handle_ws_with<S>(
+    mut socket: S,
+    mut rx: broadcast::Receiver<JobWsEvent>,
+    replay: Vec<JobWsEvent>,
+    send_timeout: Duration,
+) where
+    S: futures_util::Sink<Message, Error = axum::Error>
+        + futures_util::Stream<Item = std::result::Result<Message, axum::Error>>
+        + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+
     for event in replay {
         let Ok(json) = serde_json::to_string(&event) else {
             continue;
         };
-        if socket.send(Message::Text(json.into())).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(send_timeout, socket.send(Message::Text(json.into()))).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
     }
@@ -2228,7 +3171,10 @@ async fn handle_ws(
                             Ok(j) => j,
                             Err(_) => break,
                         };
-                        if socket.send(Message::Text(json.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(send_timeout, socket.send(Message::Text(json.into()))).await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -2240,7 +3186,7 @@ async fn handle_ws(
                     }
                 }
             }
-            msg = socket.recv() => {
+            msg = socket.next() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
@@ -2254,27 +3200,43 @@ async fn list_nodes() -> Json<Vec<NodeDescriptor>> {
     Json(all_node_descriptors())
 }
 
+/// Models are discovered from the configured `models_dir` on every request so
+/// newly added files and `models_dir` changes take effect without a restart.
 async fn list_models(State(state): State<AppState>) -> Json<Vec<ModelEntry>> {
-    let models = state.inner.model_registry.list().to_vec();
-    Json(models)
+    let models_dir = state.inner.config.read().await.paths.resolved_models_dir();
+    let mut registry = ModelRegistry::with_builtin_models(models_dir);
+    if let Err(err) = registry.discover() {
+        warn!(error = %err, "Failed to discover models on disk");
+    }
+    Json(registry.list().to_vec())
 }
 
 async fn inspect_model(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> Result<Json<ModelInspection>, AppError> {
+    inspect_model_with(state, filename, model_inspect::inspect_onnx).await
+}
+
+async fn inspect_model_with<F>(
+    state: AppState,
+    filename: String,
+    inspect: F,
+) -> Result<Json<ModelInspection>, AppError>
+where
+    F: FnOnce(&StdPath) -> Result<ModelInspection> + Send + 'static,
+{
     model_inspect::sanitize_model_filename(&filename)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let config = state.inner.config.read().await;
-    let models_dir = config.paths.resolved_models_dir();
+    let models_dir = state.inner.config.read().await.paths.resolved_models_dir();
     let path = models_dir.join(&filename);
 
-    if !path.exists() {
+    if !path.is_file() {
         return Err(AppError::NotFound(format!("model not found: {filename}")));
     }
 
-    let inspection = tokio::task::spawn_blocking(move || model_inspect::inspect_onnx(&path))
+    let inspection = tokio::task::spawn_blocking(move || inspect(&path))
         .await
         .map_err(|e| AppError::Internal(format!("task join error: {e}")))?
         .map_err(|e| AppError::Internal(format!("failed to inspect model: {e}")))?;
@@ -2286,7 +3248,7 @@ async fn inspect_model(
 /// same live lookup `/api/run` resolves preset names against, so the list
 /// cannot drift from what runs after `presets_dir` changes.
 async fn list_presets(State(state): State<AppState>) -> Json<Vec<PresetResponse>> {
-    let presets_dir = state.inner.config.read().await.paths.presets_dir.clone();
+    let presets_dir = state.inner.config.read().await.paths.resolved_presets_dir();
     let mut presets: Vec<PresetResponse> = load_builtin_presets(&presets_dir)
         .into_iter()
         .map(|(id, preset)| PresetResponse {
@@ -2304,16 +3266,29 @@ async fn list_presets(State(state): State<AppState>) -> Json<Vec<PresetResponse>
 // Workflow CRUD (user-saved workflows on disk)
 // ---------------------------------------------------------------------------
 
-/// Sanitize a workflow filename: reject path separators, `..`, and empty names.
+/// On Windows a `:` in a file name addresses an NTFS alternate data stream
+/// (`anime: 2x.json` writes stream ` 2x.json` of file `anime`).
+fn has_ntfs_stream_colon(name: &str) -> bool {
+    cfg!(windows) && name.contains(':')
+}
+
+/// Sanitize a workflow filename: reject path separators, drive prefixes,
+/// `..`, empty names, and on Windows any `:`.
 fn sanitize_workflow_filename(filename: &str) -> Result<(), AppError> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
         return Err(AppError::BadRequest("filename must not be empty".into()));
     }
-    if trimmed.contains('/') || trimmed.contains('\\') {
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || files::path::has_windows_drive_prefix(trimmed)
+    {
         return Err(AppError::BadRequest(
             "filename must not contain path separators".into(),
         ));
+    }
+    if has_ntfs_stream_colon(trimmed) {
+        return Err(AppError::BadRequest("filename must not contain ':'".into()));
     }
     if trimmed.contains("..") {
         return Err(AppError::BadRequest(
@@ -2371,6 +3346,30 @@ async fn list_workflows(State(state): State<AppState>) -> Json<Vec<WorkflowEntry
     Json(entries)
 }
 
+#[cfg(unix)]
+fn parse_proc_status_umask(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Umask:") {
+            let raw = rest.trim();
+            if !raw.is_empty() {
+                return u32::from_str_radix(raw, 8).ok().map(|mask| mask & 0o777);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn default_new_workflow_mode() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(umask) = parse_proc_status_umask(&status) {
+            return 0o666 & !umask;
+        }
+    }
+    0o600
+}
+
 /// Create `path` and write `bytes`, failing with `AlreadyExists` instead of
 /// replacing a file that is already there.
 fn write_new_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
@@ -2380,7 +3379,38 @@ fn write_new_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> 
         .write(true)
         .create_new(true)
         .open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Replaces a saved workflow by writing a hidden file beside it and renaming
+/// it over the old one, so a failed or interrupted write keeps the old file.
+fn replace_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| StdPath::new("."));
+    let mut builder = tempfile::Builder::new();
+    // No `.json` suffix, so the workflow list never shows the staging file.
+    // Default `tempfile` permissions keep the staging file private (0600 on Unix)
+    // while contents are written.
+    builder.prefix(".videnoa-save.").suffix(".videnoa-save");
+    let mut staged = builder.tempfile_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match std::fs::metadata(path) {
+            Ok(meta) => meta.permissions().mode() & 0o777,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => default_new_workflow_mode(),
+            Err(err) => return Err(err),
+        };
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 async fn save_workflow(
@@ -2396,6 +3426,11 @@ async fn save_workflow(
     if trimmed.contains('/') || trimmed.contains('\\') {
         return Err(AppError::BadRequest(
             "workflow name must not contain path separators".into(),
+        ));
+    }
+    if has_ntfs_stream_colon(&trimmed) {
+        return Err(AppError::BadRequest(
+            "workflow name must not contain ':'".into(),
         ));
     }
     if trimmed.contains("..") {
@@ -2422,7 +3457,7 @@ async fn save_workflow(
 
     // `/api/run` resolves a name in `workflows_dir` before `presets_dir`, so a
     // saved workflow with a preset's run name would silently replace it.
-    let presets_dir = state.inner.config.read().await.paths.presets_dir.clone();
+    let presets_dir = state.inner.config.read().await.paths.resolved_presets_dir();
     if presets_dir.join(&filename).exists() {
         let run_name = filename.trim_end_matches(".json");
         return Err(AppError::Conflict {
@@ -2448,7 +3483,7 @@ async fn save_workflow(
     let bytes = serde_json::to_vec_pretty(&doc)
         .map_err(|e| AppError::Internal(format!("failed to serialize workflow: {e}")))?;
     if payload.overwrite {
-        std::fs::write(&path, bytes)
+        replace_workflow_file(&path, &bytes)
             .map_err(|e| AppError::Internal(format!("failed to write workflow file: {e}")))?;
     } else {
         write_new_workflow_file(&path, &bytes).map_err(|e| {
@@ -2622,7 +3657,8 @@ async fn list_fs(
             }
         }
 
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        // Follow symlinks so symlinked directories are reported as directories.
+        let is_dir = entry.path().is_dir();
 
         let rel = canonical_list
             .join(&file_name)
@@ -2710,6 +3746,12 @@ async fn browse_fs(
         Err(_) => return Ok(Json(vec![])),
     };
 
+    let prefix_lower = params
+        .prefix
+        .as_deref()
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_lowercase);
+
     let mut entries: Vec<FsEntry> = Vec::new();
     for entry in read_dir.flatten() {
         let file_name = entry.file_name().to_string_lossy().to_string();
@@ -2718,12 +3760,19 @@ async fn browse_fs(
             continue;
         }
 
+        if let Some(ref prefix) = prefix_lower {
+            if !file_name.to_lowercase().starts_with(prefix.as_str()) {
+                continue;
+            }
+        }
+
         let canonical_entry = match dunce::canonicalize(entry.path()) {
             Ok(path) => path,
             Err(_) => continue,
         };
 
-        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        // Check the resolved target so symlinked directories report as directories.
+        let is_dir = canonical_entry.is_dir();
 
         entries.push(FsEntry {
             name: file_name,
@@ -2746,6 +3795,7 @@ async fn extract_frames(
     State(state): State<AppState>,
     Json(payload): Json<ExtractFramesRequest>,
 ) -> Result<(StatusCode, Json<ExtractFramesResponse>), AppError> {
+    state.ensure_not_shutting_down()?;
     if payload.count == 0 || payload.count > 100 {
         return Err(AppError::BadRequest(
             "count must be between 1 and 100".to_string(),
@@ -2843,7 +3893,10 @@ async fn extract_frames(
 /// can pick the stream a job decodes. The probe reads container metadata
 /// only: `-count_frames` would decode the whole file, which alone can exceed
 /// the extraction budget on long or 4K sources.
-fn preview_probe_args(video_path: &str) -> [&str; 9] {
+fn preview_probe_args(video_path: &str) -> Vec<String> {
+    let video_path = crate::subprocess::positional_path(StdPath::new(video_path))
+        .to_string_lossy()
+        .into_owned();
     [
         "-v",
         "error",
@@ -2854,8 +3907,10 @@ fn preview_probe_args(video_path: &str) -> [&str; 9] {
          stream_disposition=default,attached_pic:format=duration",
         "-of",
         "json",
-        video_path,
+        &video_path,
     ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// Frame count used when the preview probe gives nothing usable.
@@ -3284,7 +4339,17 @@ async fn run_job(state: AppState, job_id: String) {
             (job.cancel_token.clone(), needs_gpu(&job.workflow))
         };
 
+        if cancel_token.is_cancelled() {
+            finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
+            return;
+        }
+
         tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
+                return;
+            }
             permit = state.inner.gpu_semaphore.clone().acquire_owned(), if needs_gpu => {
                 match permit {
                     Ok(p) => Some(p),
@@ -3292,27 +4357,30 @@ async fn run_job(state: AppState, job_id: String) {
                 }
             }
             () = std::future::ready(()), if !needs_gpu => None,
-            _ = cancel_token.cancelled() => {
-                finish_job(&state, &job_id, Ok(()));
-                return;
-            }
         }
     };
 
     let running_snapshot = {
-        if let Some(mut job) = state.inner.jobs.get_mut(&job_id) {
+        let Some(mut job) = state.inner.jobs.get_mut(&job_id) else {
+            return;
+        };
+        if job.cancel_token.is_cancelled() {
+            None
+        } else {
             job.status = JobStatus::Running;
             job.started_at = Some(Utc::now());
             Some(job.clone())
-        } else {
-            None
         }
     };
 
-    if let Some(snapshot) = running_snapshot {
-        if let Err(err) = state.persist_job_transition(&snapshot) {
-            error!(job_id = %job_id, error = ?err, "Failed to persist running transition");
-        }
+    let Some(snapshot) = running_snapshot else {
+        drop(permit);
+        finish_job(&state, &job_id, Err(WorkflowCancelled.into()));
+        return;
+    };
+
+    if let Err(err) = state.persist_job_transition(&snapshot) {
+        error!(job_id = %job_id, error = ?err, "Failed to persist running transition");
     }
 
     let result = {
@@ -3346,7 +4414,21 @@ async fn run_job(state: AppState, job_id: String) {
                     workflow.inject_workflow_input_params(params);
                 }
                 let workflow = resolve_workflow_model_paths(&workflow, &paths)?;
-                let compile_ctx = VideoCompileContext::new(trt_cache_dir);
+                // Staged output names carry the job, and runtime output/staged
+                // paths are recorded in `jobs.db` before or as they are created.
+                let staged_output_hook = {
+                    let inner_for_stage = Arc::clone(&inner);
+                    let job_id_for_stage = job_id_for_closure.clone();
+                    crate::node::StagedOutputHook::new(move |path: &StdPath| {
+                        if let Ok(persistence) = &inner_for_stage.jobs_persistence {
+                            persistence.record_staged_file(&job_id_for_stage, path)?;
+                        }
+                        Ok(())
+                    })
+                };
+                let compile_ctx = VideoCompileContext::new(trt_cache_dir)
+                    .with_staging_owner(job_id_for_closure.clone())
+                    .with_staged_output_hook(staged_output_hook.clone());
                 let fps_baseline = Mutex::new(None::<ProgressFpsBaseline>);
                 let ws_tx_for_progress = ws_tx.clone();
                 let ws_tx_for_debug = ws_tx.clone();
@@ -3408,13 +4490,18 @@ async fn run_job(state: AppState, job_id: String) {
                 };
 
                 let (cancel_watch_rx, _cancel_bridge) = job_cancellation_watch(cancel_token);
+                let exec_ctx = crate::node::ExecutionContext {
+                    cancellation: Some(cancel_watch_rx),
+                    staged_output_hook: Some(staged_output_hook),
+                    ..Default::default()
+                };
 
-                SequentialExecutor::execute_with_context_and_debug_hook(
+                SequentialExecutor::execute_with_execution_context_and_debug_hook(
                     &workflow,
                     &inner.node_registry,
                     Some(&compile_ctx),
                     Some(progress_cb),
-                    Some(cancel_watch_rx),
+                    exec_ctx,
                     Some(&mut node_debug_cb),
                 )
             }))
@@ -3433,52 +4520,102 @@ async fn run_job(state: AppState, job_id: String) {
     finish_job(&state, &job_id, result.map(drop));
 }
 
+fn apply_pending_terminal(job: &mut Job, transition: &PendingTerminalTransition) {
+    job.status = transition.status;
+    job.completed_at = Some(transition.completed_at);
+    job.error = transition.error.clone();
+    job.cancel_request = transition
+        .cancel_reason
+        .zip(transition.cancel_requested_at)
+        .map(|(reason, requested_at)| CancelRequest {
+            requested_at,
+            reason,
+        });
+}
+
 /// Records the terminal state of a job whose executor has exited (or never
 /// started). A job that was asked to stop ends `cancelled` whether the
 /// executor returned an error or ran to the end.
+///
+/// The terminal status is published to `state.inner.jobs` (and live progress
+/// channels closed) only once `jobs.db` commits the update; if `jobs.db`
+/// fails, the active status is held in memory while an atomic sidecar is
+/// written to disk and background retries run until `jobs.db` recovers.
 fn finish_job(state: &AppState, job_id: &str, result: Result<()>) {
-    let mut snapshot = None;
-    if let Some(mut job) = state.inner.jobs.get_mut(job_id) {
-        if job.cancel_token.is_cancelled() {
-            let reason = job
-                .cancel_request
-                .get_or_insert(CancelRequest {
-                    requested_at: Utc::now(),
-                    reason: CancelReason::User,
-                })
-                .reason;
+    let prepared = {
+        let Some(job) = state.inner.jobs.get(job_id) else {
+            return;
+        };
+        let completed_at = Utc::now();
+        // A cancel that arrives after the pipeline already succeeded came too
+        // late to stop it: the output exists, so the job completed.
+        let (status, error, cancel_request) = if job.cancel_token.is_cancelled() && result.is_err()
+        {
+            let request = job.cancel_request.unwrap_or(CancelRequest {
+                requested_at: completed_at,
+                reason: CancelReason::User,
+            });
             if let Err(err) = &result {
                 info!(job_id = %job_id, error = %format!("{err:#}"), "Cancelled job stopped with an error");
             }
-            job.status = JobStatus::Cancelled;
-            job.error = Some(reason.message().to_owned());
+            (
+                JobStatus::Cancelled,
+                Some(request.reason.message().to_owned()),
+                Some(request),
+            )
         } else {
             match &result {
-                Ok(()) => job.status = JobStatus::Completed,
+                Ok(()) => (JobStatus::Completed, None, None),
                 Err(err) => {
                     error!(job_id = %job_id, error = ?err, "Job execution failed");
-                    job.status = JobStatus::Failed;
-                    job.error = Some(format!("{err:#}"));
+                    (JobStatus::Failed, Some(format!("{err:#}")), None)
                 }
             }
-        }
-        job.completed_at = Some(Utc::now());
-        snapshot = Some(job.clone());
-    }
+        };
+        let transition = PendingTerminalTransition {
+            job_id: job_id.to_owned(),
+            status,
+            completed_at,
+            error,
+            cancel_requested_at: cancel_request.map(|req| req.requested_at),
+            cancel_reason: cancel_request.map(|req| req.reason),
+        };
+        let mut snapshot = job.clone();
+        apply_pending_terminal(&mut snapshot, &transition);
+        state.mark_terminal_committing(job_id);
+        (transition, snapshot)
+    };
 
-    if let Some(snapshot) = snapshot {
-        if let Err(err) = state.persist_job_transition(&snapshot) {
+    let (transition, snapshot) = prepared;
+    match state.persist_job_transition(&snapshot) {
+        Ok(()) => {
+            if let Ok(store) = state.job_store() {
+                store.remove_pending_terminal_sidecar(job_id);
+            }
+            #[cfg(test)]
+            state.run_after_terminal_persist_hook(job_id);
+            state.publish_terminal_transition(&transition);
+            info!(job_id = %job_id, status = ?transition.status, "Job finished");
+        }
+        Err(err) => {
             error!(
                 job_id = %job_id,
-                status = ?snapshot.status,
+                status = ?transition.status,
                 error = ?err,
-                "Failed to persist terminal transition"
+                "Failed to persist terminal transition; holding active status until durable retry succeeds"
             );
+            if let Ok(store) = state.job_store() {
+                if let Err(sidecar_err) = store.write_pending_terminal_sidecar(&transition) {
+                    error!(
+                        job_id = %job_id,
+                        error = ?sidecar_err,
+                        "Failed to write pending terminal sidecar"
+                    );
+                }
+            }
+            state.retry_terminal_write(transition);
         }
-        info!(job_id = %job_id, status = ?snapshot.status, "Job finished");
     }
-
-    state.inner.progress_senders.remove(job_id);
 }
 
 #[derive(Debug)]
@@ -3664,10 +4801,7 @@ pub fn app_state_with_config(
 ) -> AppState {
     let mut node_registry = NodeRegistry::new();
     register_all_nodes(&mut node_registry);
-    let mut model_registry = ModelRegistry::with_builtin_models(config.paths.resolved_models_dir());
-    if let Err(e) = model_registry.discover() {
-        tracing::warn!(error = %e, "Failed to discover models on disk");
-    }
+    let model_registry = ModelRegistry::with_builtin_models(config.paths.resolved_models_dir());
     let presets = load_builtin_presets(&config.paths.resolved_presets_dir());
     AppState::new(
         node_registry,
@@ -3861,7 +4995,7 @@ mod tests {
     #[test]
     fn preview_probe_reads_container_metadata_without_decoding() {
         let args = preview_probe_args("/media/input.mkv");
-        assert!(!args.contains(&"-count_frames"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-count_frames"), "{args:?}");
         assert!(
             args.windows(2).any(|pair| pair
                 == [
@@ -3873,8 +5007,15 @@ mod tests {
         );
         // Every video stream is listed so the preview can pick the one jobs decode.
         assert!(args.windows(2).any(|pair| pair == ["-select_streams", "v"]));
-        assert_eq!(args.last(), Some(&"/media/input.mkv"));
+        assert_eq!(args.last().map(String::as_str), Some("/media/input.mkv"));
         assert!(PREVIEW_PROBE_TIMEOUT < preview_cache::EXTRACTION_TIMEOUT);
+    }
+
+    #[test]
+    fn preview_probe_keeps_an_option_like_relative_path_a_path() {
+        let args = preview_probe_args("-clip.mkv");
+        let anchored = StdPath::new(".").join("-clip.mkv");
+        assert_eq!(args.last().map(String::as_str), anchored.to_str());
     }
 
     #[test]
@@ -4417,6 +5558,34 @@ mod tests {
         state.inner.jobs.insert(job.id.clone(), job);
     }
 
+    #[test]
+    fn a_cancel_that_arrives_after_the_job_succeeded_reports_completed() {
+        let state = test_state();
+        let job = build_test_job("late-cancel".to_owned(), JobStatus::Running, None);
+        job.cancel_token.cancel();
+        insert_test_job(&state, job);
+
+        finish_job(&state, "late-cancel", Ok(()));
+
+        let job = state.inner.jobs.get("late-cancel").expect("job is kept");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(job.error.is_none(), "{:?}", job.error);
+        assert!(job.cancel_request.is_none());
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_ran_reports_cancelled() {
+        let state = test_state();
+        let job = build_test_job("early-cancel".to_owned(), JobStatus::Queued, None);
+        job.cancel_token.cancel();
+        insert_test_job(&state, job);
+
+        finish_job(&state, "early-cancel", Err(WorkflowCancelled.into()));
+
+        let job = state.inner.jobs.get("early-cancel").expect("job is kept");
+        assert_eq!(job.status, JobStatus::Cancelled);
+    }
+
     struct TestNode {
         node_type: String,
         inputs: Vec<crate::node::PortDefinition>,
@@ -4735,6 +5904,58 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            state
+                .inner
+                .jobs
+                .iter()
+                .filter(|job| !job.status.is_terminal())
+                .count(),
+            MAX_ACTIVE_JOBS
+        );
+    }
+
+    /// The capacity check and the insert are one step, so submissions that
+    /// arrive together cannot all pass the check for the last free slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_submissions_do_not_overfill_the_queue() {
+        let state = test_state();
+        let mut app = app_router(state.clone());
+        let _gate = state
+            .inner
+            .gpu_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        for _ in 0..MAX_ACTIVE_JOBS - 1 {
+            create_job_id(&mut app, delay_workflow_json(0)).await;
+        }
+
+        let submissions: Vec<_> = (0..16)
+            .map(|_| {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let request = Request::builder()
+                        .method("POST")
+                        .uri("/api/jobs")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "workflow": delay_workflow_json(0) }).to_string(),
+                        ))
+                        .unwrap();
+                    app.oneshot(request).await.unwrap().status()
+                })
+            })
+            .collect();
+        let mut created = 0;
+        for submission in submissions {
+            if submission.await.unwrap() == StatusCode::CREATED {
+                created += 1;
+            }
+        }
+
+        assert_eq!(created, 1);
         assert_eq!(
             state
                 .inner
@@ -6787,6 +8008,251 @@ mod tests {
         );
     }
 
+    async fn wait_for_pending_terminal(state: &AppState, job_id: &str) {
+        const POLL_INTERVAL_MS: u64 = 10;
+        const MAX_POLLS: usize = (WAIT_BUDGET.as_millis() / POLL_INTERVAL_MS as u128) as usize;
+
+        for _ in 0..MAX_POLLS {
+            if state.has_pending_terminal(job_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+        }
+        panic!("job {job_id} did not enter pending terminal state within timeout");
+    }
+
+    /// A terminal write that fails holds the public status at `running` until
+    /// `jobs.db` commits on retry, so `/api/jobs` never advertises `completed`
+    /// while durable state is still `running`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_failed_terminal_write_is_retried() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let conn = Connection::open(data_dir.join("jobs.db")).expect("open jobs db");
+        // Deliberate database fault injection: the terminal write fails.
+        conn.execute_batch(
+            "CREATE TRIGGER reject_terminal BEFORE UPDATE ON jobs \
+             WHEN NEW.status = 'completed' \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let mut app = app_router(state.clone());
+        let body = serde_json::json!({"workflow": delay_workflow_json(10)});
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/jobs")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp_body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let job_id = serde_json::from_slice::<serde_json::Value>(&resp_body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        wait_for_pending_terminal(&state, &job_id).await;
+        let (_, api_while_failing) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(
+            api_while_failing["status"], "running",
+            "public API must not claim completed before durable persistence: {api_while_failing}"
+        );
+        assert!(state.inner.progress_senders.contains_key(&job_id));
+        let stored: String = conn
+            .query_row("SELECT status FROM jobs WHERE id = ?1", [&job_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, "running", "the injected fault should have hit");
+        assert!(
+            state
+                .job_store()
+                .unwrap()
+                .pending_terminal_sidecar_path(&job_id)
+                .exists(),
+            "failed terminal write should record a durable sidecar"
+        );
+
+        conn.execute_batch("DROP TRIGGER reject_terminal;").unwrap();
+        assert!(
+            wait_for_persisted_status(&data_dir, &job_id, "completed").await,
+            "the terminal write should be retried"
+        );
+        assert_eq!(
+            wait_for_job_terminal_status(&state, &job_id).await,
+            JobStatus::Completed
+        );
+        let (_, api_after_recovery) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(api_after_recovery["status"], "completed");
+        assert!(!state.inner.progress_senders.contains_key(&job_id));
+        assert!(!state
+            .job_store()
+            .unwrap()
+            .pending_terminal_sidecar_path(&job_id)
+            .exists());
+    }
+
+    /// Background retries keep running past 6 backoff steps with capped delay
+    /// and heal automatically without a new job submission or shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_terminal_write_retries_past_six_attempts_and_heals() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        *state
+            .inner
+            .terminal_retry_delays_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = vec![5, 10];
+        let conn = Connection::open(data_dir.join("jobs.db")).expect("open jobs db");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_terminal BEFORE UPDATE ON jobs \
+             WHEN NEW.status = 'completed' \
+             BEGIN SELECT RAISE(ABORT, 'injected prolonged failure'); END;",
+        )
+        .unwrap();
+        let mut app = app_router(state.clone());
+        let job_id = create_job_id(&mut app, delay_workflow_json(0)).await;
+
+        wait_for_pending_terminal(&state, &job_id).await;
+        tokio::time::timeout(WAIT_BUDGET, async {
+            loop {
+                let passes = state
+                    .inner
+                    .unpersisted_terminal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retry_passes;
+                if passes >= 10 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retry loop should continue past 6 attempts");
+
+        let (_, still_running) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(still_running["status"], "running");
+        assert_eq!(
+            persisted_job_status(&data_dir, &job_id).as_deref(),
+            Some("running")
+        );
+
+        conn.execute_batch("DROP TRIGGER reject_terminal;").unwrap();
+        assert!(
+            wait_for_persisted_status(&data_dir, &job_id, "completed").await,
+            "prolonged failure should still heal automatically once SQLite recovers"
+        );
+        assert_eq!(
+            wait_for_job_terminal_status(&state, &job_id).await,
+            JobStatus::Completed
+        );
+        let (_, recovered) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(recovered["status"], "completed");
+    }
+
+    /// A hard stop while `jobs.db` rejected the terminal update recovers the
+    /// completed state on the next start via the atomic sidecar instead of
+    /// turning the finished job into `cancelled`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_hard_restart_after_failed_terminal_write_recovers_from_sidecar() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let conn = Connection::open(data_dir.join("jobs.db")).expect("open jobs db");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_terminal BEFORE UPDATE ON jobs \
+             WHEN NEW.status = 'completed' \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let mut app = app_router(state.clone());
+        let job_id = create_job_id(&mut app, delay_workflow_json(0)).await;
+        wait_for_pending_terminal(&state, &job_id).await;
+        assert_eq!(get_job_json(&mut app, &job_id).await.1["status"], "running");
+        assert_eq!(
+            persisted_job_status(&data_dir, &job_id).as_deref(),
+            Some("running")
+        );
+
+        // Simulate an ungraceful stop (no begin_shutdown / wait_for_jobs_to_stop)
+        // followed by DB recovery before the next process starts.
+        let weak = Arc::downgrade(&state.inner);
+        drop(app);
+        drop(state);
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while weak.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("previous instance tasks should release state");
+        conn.execute_batch("DROP TRIGGER reject_terminal;").unwrap();
+        drop(conn);
+
+        let restarted = test_state_with_data_dir(data_dir.clone());
+        restarted.ensure_jobs_ready().unwrap();
+        let mut restarted_app = app_router(restarted.clone());
+        let (http_status, job_json) = get_job_json(&mut restarted_app, &job_id).await;
+        assert_eq!(http_status, StatusCode::OK);
+        assert_eq!(job_json["status"], "completed", "{job_json}");
+        assert_eq!(
+            persisted_job_status(&data_dir, &job_id).as_deref(),
+            Some("completed")
+        );
+    }
+
+    /// A terminal write still failing at shutdown is tried once more then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_shutdown_writes_a_terminal_state_that_failed_to_persist() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let conn = Connection::open(data_dir.join("jobs.db")).expect("open jobs db");
+        conn.execute_batch(
+            "CREATE TRIGGER reject_terminal BEFORE UPDATE ON jobs \
+             WHEN NEW.status = 'completed' \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let mut app = app_router(state.clone());
+        let body = serde_json::json!({"workflow": delay_workflow_json(10)});
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/jobs")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        let resp_body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let job_id = serde_json::from_slice::<serde_json::Value>(&resp_body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_for_pending_terminal(&state, &job_id).await;
+        assert_eq!(get_job_json(&mut app, &job_id).await.1["status"], "running");
+
+        conn.execute_batch("DROP TRIGGER reject_terminal;").unwrap();
+        state.begin_shutdown();
+        assert!(state
+            .wait_for_jobs_to_stop(Duration::from_millis(100))
+            .await
+            .is_empty());
+        let stored: String = conn
+            .query_row("SELECT status FROM jobs WHERE id = ?1", [&job_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, "completed");
+        assert_eq!(
+            get_job_json(&mut app, &job_id).await.1["status"],
+            "completed"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_job_lifecycle_is_persisted_to_data_dir_jobs_db() {
         let data_dir = test_data_dir();
@@ -7225,15 +8691,30 @@ mod tests {
     fn a_restart_removes_staged_outputs_of_jobs_that_were_running() {
         // Given: a job that was running when the worker stopped, writing
         // "Episode 01.mkv" (wired in from a workflow input), with its staged
-        // file left beside the output, and a finished job's staged file.
+        // file left beside the output. Beside it: a finished job's staged
+        // file, another job's (or another worker's) staged file for the same
+        // name, an encode kept after a failed mux, and a staged file from a
+        // release that did not name the owning job.
         let data_dir = test_data_dir();
         let media = data_dir.join("media");
         std::fs::create_dir_all(&media).unwrap();
-        let staged = media.join(".Episode 01.a1B2c3.videnoa-video.mkv");
+        let running_id = format!("running-{}", Uuid::new_v4());
+        let finished_id = format!("finished-{}", Uuid::new_v4());
+        let staged = media.join(format!(".Episode 01.{running_id}.a1B2c3.videnoa-video.mkv"));
         let kept = [
             media.join("Episode 01.mkv"),
-            media.join(".Episode 02.a1B2c3.videnoa-video.mkv"),
-            media.join(".Episode 01.a1B2c3.videnoa-video.mkv.part"),
+            media.join(format!(
+                ".Episode 02.{finished_id}.a1B2c3.videnoa-video.mkv"
+            )),
+            media.join(format!(
+                ".Episode 01.{running_id}.a1B2c3.videnoa-video.mkv.part"
+            )),
+            media.join(format!(
+                ".Episode 01.{}.a1B2c3.videnoa-video.mkv",
+                Uuid::new_v4()
+            )),
+            media.join(format!(".Episode 01.{running_id}.Zz9900.videnoa-kept.mkv")),
+            media.join(".Episode 01.a1B2c3.videnoa-video.mkv"),
         ];
         for file in kept.iter().chain([&staged]) {
             std::fs::write(file, b"partial").unwrap();
@@ -7258,7 +8739,7 @@ mod tests {
         };
         let state = test_state_with_data_dir(data_dir.clone());
         let mut running = build_test_job(
-            format!("running-{}", Uuid::new_v4()),
+            running_id.clone(),
             JobStatus::Running,
             Some(HashMap::from([(
                 "output".to_string(),
@@ -7266,11 +8747,7 @@ mod tests {
             )])),
         );
         running.workflow = workflow(None);
-        let mut finished = build_test_job(
-            format!("finished-{}", Uuid::new_v4()),
-            JobStatus::Failed,
-            None,
-        );
+        let mut finished = build_test_job(finished_id.clone(), JobStatus::Failed, None);
         finished.workflow = workflow(Some(&media.join("Episode 02.mkv")));
         state.persist_job_snapshot(&running).unwrap();
         state.persist_job_snapshot(&finished).unwrap();
@@ -7531,7 +9008,7 @@ mod tests {
             .await
             .unwrap();
         let json: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json.len(), 20);
+        assert_eq!(json.len(), crate::descriptor::all_node_descriptors().len());
         let node_types: Vec<&str> = json
             .iter()
             .map(|n| n["node_type"].as_str().unwrap())
@@ -7567,7 +9044,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_models() {
-        let mut app = test_router();
+        let dir = unique_temp_dir("videnoa-list-models-empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state();
+        state.inner.config.write().await.paths.models_dir = dir.clone();
+        let mut app = app_router(state);
         let req = Request::builder()
             .uri("/api/models")
             .body(Body::empty())
@@ -7581,6 +9062,69 @@ mod tests {
             .unwrap();
         let json: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(json.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_list_models_discovers_per_request_and_follows_models_dir() {
+        let dir_a = unique_temp_dir("videnoa-list-models-a");
+        let dir_b = unique_temp_dir("videnoa-list-models-b");
+        let data_dir = unique_temp_dir("videnoa-list-models-data");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let mut config = AppConfig::default();
+        config.paths.models_dir = dir_a.clone();
+        let state = app_state_with_config(config, data_dir.join("config.toml"), data_dir.clone());
+        let mut app = app_router(state.clone());
+
+        async fn fetch_models(app: &mut Router) -> Vec<serde_json::Value> {
+            let req = Request::builder()
+                .uri("/api/models")
+                .body(Body::empty())
+                .unwrap();
+            let resp = send_request(app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+        }
+
+        assert_eq!(fetch_models(&mut app).await.len(), 3);
+
+        // Add models after startup; listing must see them without a restart.
+        std::fs::write(dir_a.join("custom_sr.onnx"), b"fake").unwrap();
+        std::fs::write(dir_a.join("custom_rife_v4.25.onnx"), b"fake").unwrap();
+        let models = fetch_models(&mut app).await;
+        assert_eq!(models.len(), 5);
+        let sr = models
+            .iter()
+            .find(|m| m["name"] == "custom_sr")
+            .expect("custom_sr should be discovered");
+        assert_eq!(sr["model_type"], "SuperResolution");
+        let rife = models
+            .iter()
+            .find(|m| m["name"] == "custom_rife_v4.25")
+            .expect("custom_rife_v4.25 should be discovered");
+        assert_eq!(rife["model_type"], "FrameInterpolation");
+
+        // Switch models_dir at runtime; listing must reflect the new directory.
+        std::fs::write(dir_b.join("switched_model.onnx"), b"fake").unwrap();
+        state.inner.config.write().await.paths.models_dir = dir_b.clone();
+        let models = fetch_models(&mut app).await;
+        assert_eq!(models.len(), 4);
+        assert!(models.iter().any(|m| m["name"] == "switched_model"));
+        assert!(!models.iter().any(|m| m["name"] == "custom_sr"));
+
+        // Removing a model file drops it from subsequent listings.
+        std::fs::remove_file(dir_b.join("switched_model.onnx")).unwrap();
+        assert_eq!(fetch_models(&mut app).await.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
@@ -7798,6 +9342,110 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["error"].as_str().unwrap().contains("not found"));
+    }
+
+    /// On Windows `dir.join("C:x.json")` escapes `dir` and any `:` (`anime: 2x.json`)
+    /// targets an NTFS alternate data stream instead of a `.json` file. Other
+    /// platforms keep accepting colons so existing workflows stay usable.
+    #[test]
+    fn workflow_names_reject_drive_prefixes_and_windows_colons() {
+        assert!(sanitize_workflow_filename("C:evil.json").is_err());
+        assert!(sanitize_workflow_filename(" c:evil.json").is_err());
+        assert!(validate_run_workflow_name(Some("C:evil")).is_err());
+        assert_eq!(
+            sanitize_workflow_filename("anime: 2x.json").is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            sanitize_workflow_filename("foo.json:stream").is_err(),
+            cfg!(windows)
+        );
+        assert_eq!(
+            validate_run_workflow_name(Some("anime: 2x")).is_err(),
+            cfg!(windows)
+        );
+        assert!(sanitize_workflow_filename("anime - 2x.json").is_ok());
+        assert!(validate_run_workflow_name(Some("anime - 2x")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_save_workflow_rejects_drive_prefix_and_windows_colons() {
+        let dir = unique_temp_dir("videnoa-wf-colon");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+
+        let drive_prefix = serde_json::json!({
+            "name": "C:evil",
+            "description": "",
+            "workflow": {"nodes": [], "connections": []}
+        });
+        let (status, _) = post_workflow(&mut app, drive_prefix).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        for body in [
+            serde_json::json!({
+                "name": "anime: 2x",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+            serde_json::json!({
+                "name": "valid",
+                "filename": "valid:stream.json",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+        ] {
+            let (status, _) = post_workflow(&mut app, body.clone()).await;
+            assert_eq!(status == StatusCode::BAD_REQUEST, cfg!(windows), "{body}");
+        }
+
+        if cfg!(windows) {
+            assert!(
+                !dir.exists(),
+                "rejected saves must not create workflow files or streams"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn extract_frames_is_refused_during_shutdown() {
+        let state = test_state();
+        let mut app = app_router(state.clone());
+        state.begin_shutdown();
+        let (status, json) = post_json(
+            &mut app,
+            "/api/preview/extract",
+            serde_json::json!({
+                "video_path": temp_path_str("nonexistent-video-file-12345.mkv"),
+                "count": 3
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "shutting_down", "{json}");
+    }
+
+    /// A batch larger than the queue is refused before any entry is cloned
+    /// and validated, so an oversized body costs no per-entry work.
+    #[tokio::test]
+    async fn oversized_batch_is_refused_before_validation() {
+        let mut app = test_router();
+        let file_paths: Vec<String> = (0..=MAX_ACTIVE_JOBS)
+            .map(|index| format!("/media/{index}.mkv"))
+            .collect();
+        // This workflow fails validation, so a 400 would show that entries
+        // were validated before the size check.
+        let (status, json) = post_json(
+            &mut app,
+            "/api/batch",
+            serde_json::json!({
+                "file_paths": file_paths,
+                "workflow": {"nodes": [{"id": "x", "node_type": "NoSuchNode", "params": {}}], "connections": []}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "queue_full", "{json}");
     }
 
     #[tokio::test]
@@ -8093,6 +9741,137 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_inspect_model_does_not_hold_config_read_lock_during_onnx_inspection() {
+        let dir = unique_temp_dir("videnoa-inspect-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test_model.onnx"), b"stub").unwrap();
+        let state = fs_test_state(dir.clone());
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let inspect_state = state.clone();
+        let task = tokio::spawn(async move {
+            inspect_model_with(inspect_state, "test_model.onnx".to_string(), move |_path| {
+                let _ = started_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Ok(ModelInspection {
+                    ir_version: 8,
+                    opset_version: 17,
+                    producer_name: "test".to_string(),
+                    producer_version: "1.0".to_string(),
+                    domain: String::new(),
+                    model_version: 1,
+                    doc_string: String::new(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    nodes: Vec::new(),
+                    param_count: 0,
+                    op_count: 0,
+                })
+            })
+            .await
+        });
+
+        started_rx.await.expect("inspection task should start");
+        let write_guard = state.inner.config.try_write();
+        let _ = release_tx.send(());
+        assert!(
+            write_guard.is_ok(),
+            "inspect_model must not hold config.read() across blocking ONNX inspection"
+        );
+        drop(write_guard);
+        assert!(task.await.unwrap().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct StalledWsSink;
+
+    impl futures_util::Sink<Message> for StalledWsSink {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: Message,
+        ) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl futures_util::Stream for StalledWsSink {
+        type Item = std::result::Result<Message, axum::Error>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_ws_times_out_stalled_replay_send() {
+        let (_tx, rx) = broadcast::channel(4);
+        let replay = vec![JobWsEvent::Progress {
+            current_frame: 1,
+            total_frames: Some(10),
+            fps: 1.0,
+            eta_seconds: None,
+        }];
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_ws_with(StalledWsSink, rx, replay, Duration::from_millis(30)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "stalled replay send must time out instead of hanging"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_ws_times_out_stalled_live_send() {
+        let (tx, rx) = broadcast::channel(4);
+        tx.send(JobWsEvent::Progress {
+            current_frame: 2,
+            total_frames: Some(10),
+            fps: 2.0,
+            eta_seconds: None,
+        })
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_ws_with(StalledWsSink, rx, Vec::new(), Duration::from_millis(30)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "stalled live send must time out instead of hanging"
+        );
     }
 
     #[tokio::test]
@@ -8396,6 +10175,201 @@ mod tests {
         assert!(entries.is_empty());
     }
 
+    fn percent_encode_query_value(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_browse_fs_filters_by_prefix_before_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..220 {
+            std::fs::write(dir.path().join(format!("a_{i:03}.txt")), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("Z_Folder")).unwrap();
+        std::fs::write(dir.path().join("z_target.mkv"), b"x").unwrap();
+        std::fs::write(dir.path().join(".z_hidden"), b"x").unwrap();
+
+        let encoded_dir = percent_encode_query_value(&dir.path().to_string_lossy());
+        let mut app = test_router();
+
+        // Without prefix: truncated to 200 entries, so z_target.mkv is cut off.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let all_entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(all_entries.len(), 200);
+        assert!(!all_entries.iter().any(|e| e.name == "z_target.mkv"));
+
+        // With prefix=z_: filtered case-insensitively BEFORE truncation, dirs first.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix=z_"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = filtered.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Z_Folder", "z_target.mkv"]);
+        assert!(filtered[0].is_dir);
+        assert!(!filtered[1].is_dir);
+
+        // Uppercase prefix matches lowercase filename.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix=Z_T"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let upper: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(upper.len(), 1);
+        assert_eq!(upper[0].name, "z_target.mkv");
+
+        // Empty prefix behaves like omitted prefix.
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}&prefix="))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let empty_prefix: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(empty_prefix.len(), 200);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_list_reports_symlinked_directory_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_subdir = dir.path().join("real_subdir");
+        let real_file = dir.path().join("real_file.onnx");
+        std::fs::create_dir(&real_subdir).unwrap();
+        std::fs::write(&real_file, b"fake").unwrap();
+        std::os::unix::fs::symlink(&real_subdir, dir.path().join("linked_subdir")).unwrap();
+        std::os::unix::fs::symlink(&real_file, dir.path().join("linked_file.onnx")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken_link"))
+            .unwrap();
+
+        let state = fs_test_state(dir.path().to_path_buf());
+        let mut app = app_router(state);
+
+        let req = Request::builder()
+            .uri("/api/fs/list?base=models")
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+
+        let linked_dir = entries
+            .iter()
+            .find(|e| e.name == "linked_subdir")
+            .expect("linked_subdir should be listed");
+        assert!(
+            linked_dir.is_dir,
+            "symlinked directory must report is_dir=true"
+        );
+
+        let linked_file = entries
+            .iter()
+            .find(|e| e.name == "linked_file.onnx")
+            .expect("linked_file.onnx should be listed");
+        assert!(!linked_file.is_dir);
+
+        let broken = entries
+            .iter()
+            .find(|e| e.name == "broken_link")
+            .expect("broken_link should not crash listing");
+        assert!(!broken.is_dir);
+
+        // Directories (including symlinked ones) sort ahead of files.
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(&names[..2], &["linked_subdir", "real_subdir"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_browse_fs_reports_symlinked_directory_as_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_subdir = dir.path().join("real_subdir");
+        let real_file = dir.path().join("real_file.mkv");
+        std::fs::create_dir(&real_subdir).unwrap();
+        std::fs::write(&real_file, b"fake").unwrap();
+        std::os::unix::fs::symlink(&real_subdir, dir.path().join("linked_subdir")).unwrap();
+        std::os::unix::fs::symlink(&real_file, dir.path().join("linked_file.mkv")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("broken_link"))
+            .unwrap();
+
+        let encoded_dir = percent_encode_query_value(&dir.path().to_string_lossy());
+        let mut app = test_router();
+
+        let req = Request::builder()
+            .uri(format!("/api/fs/browse?path={encoded_dir}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(&mut app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<FsEntry> = serde_json::from_slice(&body).unwrap();
+
+        let linked_dir = entries
+            .iter()
+            .find(|e| e.name == "linked_subdir")
+            .expect("linked_subdir should be listed");
+        assert!(
+            linked_dir.is_dir,
+            "symlinked directory must report is_dir=true"
+        );
+
+        let linked_file = entries
+            .iter()
+            .find(|e| e.name == "linked_file.mkv")
+            .expect("linked_file.mkv should be listed");
+        assert!(!linked_file.is_dir);
+
+        assert!(!entries.iter().any(|e| e.name == "broken_link"));
+
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "linked_subdir",
+                "real_subdir",
+                "linked_file.mkv",
+                "real_file.mkv"
+            ]
+        );
+    }
+
     fn workflow_test_state(workflows_dir: PathBuf) -> AppState {
         let mut node_registry = NodeRegistry::new();
         node_registry.register("test_source", |_params| {
@@ -8641,6 +10615,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Overwriting must not truncate the old file in place: a failed write
+    /// would otherwise destroy the only copy. A hard link to the old file
+    /// still reads the old content only if the new one was renamed over it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_workflow_overwrite_replaces_the_file_instead_of_truncating_it() {
+        let dir = unique_temp_dir("videnoa-wf-overwrite-atomic");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+        let body = |description: &str| {
+            serde_json::json!({
+                "name": "Atomic",
+                "description": description,
+                "workflow": {"nodes": [], "connections": []},
+                "overwrite": true
+            })
+        };
+
+        let (status, _) = post_workflow(&mut app, body("old")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let link = dir.join("old-copy.link");
+        std::fs::hard_link(dir.join("Atomic.json"), &link).unwrap();
+
+        let (status, _) = post_workflow(&mut app, body("new")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(saved_description(&dir.join("Atomic.json")), "new");
+        assert_eq!(saved_description(&link), "old");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".videnoa-save"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_save_workflow_overwrite_supports_245_byte_cjk_filename() {
+        let dir = unique_temp_dir("videnoa-wf-long-cjk");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+        let name = "测".repeat(80);
+        let filename = format!("{name}.json");
+        assert_eq!(filename.len(), 245);
+
+        let create_body = serde_json::json!({
+            "name": name,
+            "description": "first",
+            "workflow": {"nodes": [], "connections": []}
+        });
+        let (status, _) = post_workflow(&mut app, create_body).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let overwrite_body = serde_json::json!({
+            "name": name,
+            "description": "second",
+            "workflow": {"nodes": [], "connections": []},
+            "overwrite": true
+        });
+        let (status, _) = post_workflow(&mut app, overwrite_body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(saved_description(&dir.join(&filename)), "second");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `/api/run` looks a name up in `workflows_dir` before `presets_dir`, so a
     /// saved workflow named like a preset would silently run instead of it.
     #[tokio::test]
@@ -8677,6 +10716,57 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&presets_dir);
+    }
+
+    #[tokio::test]
+    async fn test_list_presets_and_save_workflow_resolve_relative_presets_dir_via_asset_base() {
+        let exe_dir = std::env::current_exe()
+            .expect("current exe")
+            .parent()
+            .expect("exe parent dir")
+            .to_path_buf();
+        let relative_presets = tempfile::Builder::new()
+            .prefix("videnoa-rel-presets-")
+            .tempdir_in(&exe_dir)
+            .expect("create temp presets dir under exe dir");
+        let relative_name = relative_presets
+            .path()
+            .file_name()
+            .expect("dir name")
+            .to_os_string();
+        assert!(
+            !std::path::Path::new(&relative_name).exists(),
+            "relative preset dir must not exist in cwd"
+        );
+        write_json_file(
+            &relative_presets.path().join("bundled-preset.json"),
+            &serde_json::json!({
+                "name": "Bundled Preset",
+                "description": "Resolved relative to exe dir",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+        );
+
+        let workflows_dir = unique_temp_dir("videnoa-rel-presets-wf");
+        let state = workflow_test_state(workflows_dir.clone());
+        state.inner.config.write().await.paths.presets_dir = PathBuf::from(&relative_name);
+        let mut app = app_router(state);
+
+        assert_eq!(list_preset_ids(&mut app).await, vec!["bundled-preset"]);
+
+        let (status, json) = post_workflow(
+            &mut app,
+            serde_json::json!({
+                "name": "bundled-preset",
+                "description": "",
+                "workflow": {"nodes": [], "connections": []}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "workflow_name_is_preset", "{json}");
+
+        let _ = std::fs::remove_dir_all(&workflows_dir);
     }
 
     /// Save targets the file the workflow was loaded from. A file copied on
@@ -9504,21 +11594,165 @@ mod tests {
         assert!((percent - 70.0).abs() < 1e-6);
     }
 
+    /// A waiter dropped after the lock was handed to it, before it ran again,
+    /// must not leave the key's entry behind.
+    #[tokio::test]
+    async fn cancelled_idempotency_key_waiter_does_not_leak_the_lock_entry() {
+        let state = test_state();
+        let holder = state.lock_idempotency_key("leak-key").await;
+        let mut waiter = Box::pin(state.lock_idempotency_key("leak-key"));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(waiter.as_mut(), &mut context).is_pending());
+        // Hands the lock to the queued waiter, which is never polled again.
+        drop(holder);
+        drop(waiter);
+        assert!(state.inner.idempotency_key_locks.is_empty());
+    }
+
+    /// A hung driver makes nvidia-smi hang; the query gives up instead.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_parse_nvidia_smi_gpu_snapshot_parses_util_and_vram() {
-        let snapshot = parse_nvidia_smi_gpu_snapshot("45, 1024, 8192\n")
-            .expect("nvidia-smi gpu row should parse");
-        assert_eq!(snapshot.gpu_util_percent, 45.0);
-        assert_eq!(snapshot.vram_used_bytes, 1024 * BYTES_PER_MIB);
-        assert_eq!(snapshot.vram_total_bytes, 8192 * BYTES_PER_MIB);
+    fn nvidia_smi_query_gives_up_at_its_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Test-only stand-in for a hung nvidia-smi.
+        let script = dir.path().join("hung-nvidia-smi");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(
+            nvidia_smi_stdout(&mut Command::new(&script), Duration::from_millis(200)).is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
-    fn test_parse_nvidia_smi_compute_apps_vram_sums_matching_pid_rows() {
-        let stdout = "111, 32\n222, 64\n111, 128\n111, N/A\n";
-        let vram_bytes = parse_nvidia_smi_compute_apps_vram(stdout, 111)
-            .expect("matching pid rows should produce a sum");
-        assert_eq!(vram_bytes, (32 + 128) * BYTES_PER_MIB);
+    fn test_parse_nvidia_smi_gpu_rows_parses_multiple_rows_and_skips_na() {
+        let stdout =
+            "0, GPU-aaaa-1111, N/A, 512, 8192\n1, GPU-bbbb-2222, 45, 1024, 8192\n2, GPU-cccc-3333, 80, 4096, 24576\n";
+        let rows = parse_nvidia_smi_gpu_rows(stdout);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].index, 1);
+        assert_eq!(rows[0].uuid, "GPU-bbbb-2222");
+        assert_eq!(rows[0].snapshot.gpu_util_percent, 45.0);
+        assert_eq!(rows[0].snapshot.vram_used_bytes, 1024 * BYTES_PER_MIB);
+        assert_eq!(rows[0].snapshot.vram_total_bytes, 8192 * BYTES_PER_MIB);
+        assert_eq!(rows[1].index, 2);
+        assert_eq!(rows[1].uuid, "GPU-cccc-3333");
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_matches_process_gpu_and_sums_vram() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 85, 4096, 24576\n",
+        );
+        let compute_apps = parse_nvidia_smi_compute_app_rows(
+            "222, GPU-aaaa-1111, 64\n111, GPU-bbbb-2222, 32\n111, GPU-bbbb-2222, 128\n111, GPU-bbbb-2222, N/A\n",
+        );
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, Some("0,1"))
+            .expect("matching process GPU row should be selected");
+        assert_eq!(selected.snapshot.gpu_util_percent, 85.0);
+        assert_eq!(selected.snapshot.vram_used_bytes, 4096 * BYTES_PER_MIB);
+        assert_eq!(selected.snapshot.vram_total_bytes, 24576 * BYTES_PER_MIB);
+        assert_eq!(
+            selected.process_vram_used_bytes,
+            Some((32 + 128) * BYTES_PER_MIB)
+        );
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_matches_process_with_na_vram() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 72, 2048, 16384\n",
+        );
+        let compute_apps = parse_nvidia_smi_compute_app_rows("111, GPU-bbbb-2222, N/A\n");
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, None)
+            .expect("process GPU should still match when used_gpu_memory is N/A");
+        assert_eq!(selected.snapshot.gpu_util_percent, 72.0);
+        assert_eq!(selected.snapshot.vram_total_bytes, 16384 * BYTES_PER_MIB);
+        assert_eq!(selected.process_vram_used_bytes, None);
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_prefers_highest_vram_when_pid_spans_gpus() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 10, 1024, 8192\n1, GPU-bbbb-2222, 90, 8192, 24576\n",
+        );
+        let compute_apps =
+            parse_nvidia_smi_compute_app_rows("111, GPU-aaaa-1111, 64\n111, GPU-bbbb-2222, 4096\n");
+
+        let selected = select_nvidia_smi_gpu_metrics(&gpu_rows, &compute_apps, 111, None)
+            .expect("should select GPU where this process uses more VRAM");
+        assert_eq!(selected.snapshot.gpu_util_percent, 90.0);
+        assert_eq!(selected.process_vram_used_bytes, Some(4096 * BYTES_PER_MIB));
+    }
+
+    #[test]
+    fn test_select_nvidia_smi_gpu_metrics_falls_back_to_cuda_visible_devices_then_first() {
+        let gpu_rows = parse_nvidia_smi_gpu_rows(
+            "0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 60, 2048, 24576\n",
+        );
+
+        let by_index = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("1,0")).unwrap();
+        assert_eq!(by_index.snapshot.gpu_util_percent, 60.0);
+        assert_eq!(by_index.process_vram_used_bytes, None);
+
+        let by_uuid =
+            select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("GPU-bbbb-2222")).unwrap();
+        assert_eq!(by_uuid.snapshot.gpu_util_percent, 60.0);
+
+        let by_prefix =
+            select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("GPU-bbbb")).unwrap();
+        assert_eq!(by_prefix.snapshot.gpu_util_percent, 60.0);
+
+        let unmatched = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, Some("99")).unwrap();
+        assert_eq!(unmatched.snapshot.gpu_util_percent, 5.0);
+
+        let default_first = select_nvidia_smi_gpu_metrics(&gpu_rows, &[], 111, None).unwrap();
+        assert_eq!(default_first.snapshot.gpu_util_percent, 5.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_query_nvidia_smi_gpu_metrics_with_selects_process_gpu_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-nvidia-smi.sh");
+        std::fs::write(
+            &script,
+            r#"case "$1" in
+  --query-gpu=index,uuid,utilization.gpu,memory.used,memory.total)
+    printf '0, GPU-aaaa-1111, 5, 512, 8192\n1, GPU-bbbb-2222, 88, 6144, 24576\n'
+    ;;
+  --query-compute-apps=pid,gpu_uuid,used_gpu_memory)
+    printf '99999, GPU-aaaa-1111, 256\n4242, GPU-bbbb-2222, 4096\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        let make_cmd = |args: &[&str]| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&script).args(args);
+            cmd
+        };
+
+        let metrics = query_nvidia_smi_gpu_metrics_with(make_cmd, 4242, None)
+            .expect("fake nvidia-smi should select GPU 1 for pid 4242");
+        assert_eq!(metrics.snapshot.gpu_util_percent, 88.0);
+        assert_eq!(metrics.snapshot.vram_used_bytes, 6144 * BYTES_PER_MIB);
+        assert_eq!(metrics.snapshot.vram_total_bytes, 24576 * BYTES_PER_MIB);
+        assert_eq!(metrics.process_vram_used_bytes, Some(4096 * BYTES_PER_MIB));
+
+        let idle_with_env = query_nvidia_smi_gpu_metrics_with(make_cmd, 7777, Some("1"))
+            .expect("idle pid should honor CUDA_VISIBLE_DEVICES=1");
+        assert_eq!(idle_with_env.snapshot.gpu_util_percent, 88.0);
+        assert_eq!(idle_with_env.process_vram_used_bytes, None);
     }
 
     #[test]
@@ -9589,5 +11823,898 @@ mod tests {
                 panic!("preset '{}' fails run validation: {error:?}", preset.key());
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_during_terminal_commit_to_publish_window_preserves_completed_state() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let (persisted_tx, persisted_rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        *state
+            .inner
+            .after_terminal_persist_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |job_id: &str| {
+            let _ = persisted_tx.send(job_id.to_owned());
+            tokio::task::block_in_place(|| {
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(Duration::from_secs(10));
+            });
+        }));
+
+        let mut app = app_router(state.clone());
+        let job_id = create_job_id(&mut app, delay_workflow_json(0)).await;
+
+        let paused_id = tokio::task::spawn_blocking(move || {
+            persisted_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("finish_job should reach after_terminal_persist_hook")
+        })
+        .await
+        .unwrap();
+        assert_eq!(paused_id, job_id);
+
+        // SQLite has committed `completed`, while public in-memory status is still `running`.
+        let conn = Connection::open(data_dir.join("jobs.db")).expect("open jobs db");
+        let query_row = |conn: &Connection, id: &str| -> (String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT status, cancel_reason, cancel_requested_at FROM jobs WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("job row should exist")
+        };
+        assert_eq!(
+            query_row(&conn, &job_id),
+            ("completed".to_owned(), None, None)
+        );
+        let (_, before_publish) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(before_publish["status"], "running", "{before_publish}");
+
+        // Concurrent DELETE arriving in this window must NOT revert SQLite to `running`
+        // or pollute `cancel_request` in either SQLite or memory.
+        assert_eq!(delete_job(&mut app, &job_id).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            query_row(&conn, &job_id),
+            ("completed".to_owned(), None, None),
+            "DELETE must never clobber a persisted completed row back to running"
+        );
+
+        // Clear the hook and let `finish_job` publish the terminal transition.
+        *state
+            .inner
+            .after_terminal_persist_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            wait_for_job_terminal_status(&state, &job_id).await,
+            JobStatus::Completed
+        );
+        let (_, after_publish) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(after_publish["status"], "completed", "{after_publish}");
+        assert!(
+            after_publish.get("cancel_requested").is_none(),
+            "{after_publish}"
+        );
+        assert!(
+            after_publish.get("cancel_reason").is_none(),
+            "{after_publish}"
+        );
+        assert!(after_publish["error"].is_null(), "{after_publish}");
+        assert_eq!(
+            query_row(&conn, &job_id),
+            ("completed".to_owned(), None, None)
+        );
+        {
+            let in_mem = state.inner.jobs.get(&job_id).expect("job in memory");
+            assert_eq!(in_mem.status, JobStatus::Completed);
+            assert!(in_mem.cancel_request.is_none());
+            assert!(!in_mem.cancel_token.is_cancelled());
+        }
+
+        // Restart `AppState` on the same `data_dir` and verify `Completed` survives intact.
+        drop(conn);
+        let weak = Arc::downgrade(&state.inner);
+        drop(app);
+        drop(state);
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while weak.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("previous state references should drop");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data_dir.join("instance.lock"))
+            .unwrap();
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while lock_file.try_lock().is_err() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("instance.lock should release");
+        drop(lock_file);
+
+        let restarted = test_state_with_data_dir(data_dir.clone());
+        restarted.ensure_jobs_ready().unwrap();
+        let mut restarted_app = app_router(restarted);
+        let (http_status, restored) = get_job_json(&mut restarted_app, &job_id).await;
+        assert_eq!(http_status, StatusCode::OK);
+        assert_eq!(restored["status"], "completed", "{restored}");
+        assert!(restored.get("cancel_requested").is_none(), "{restored}");
+
+        // Deleting the finished job now removes its history row cleanly.
+        assert_eq!(
+            delete_job(&mut restarted_app, &job_id).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            get_job_json(&mut restarted_app, &job_id).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(persisted_job_status(&data_dir, &job_id), None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_during_terminal_commit_to_publish_window_preserves_completed_state() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let (persisted_tx, persisted_rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        *state
+            .inner
+            .after_terminal_persist_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |job_id: &str| {
+            let _ = persisted_tx.send(job_id.to_owned());
+            tokio::task::block_in_place(|| {
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(Duration::from_secs(10));
+            });
+        }));
+
+        let mut app = app_router(state.clone());
+        let job_id = create_job_id(&mut app, delay_workflow_json(0)).await;
+        tokio::task::spawn_blocking(move || {
+            persisted_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        state.begin_shutdown();
+
+        *state
+            .inner
+            .after_terminal_persist_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        release_tx.send(()).unwrap();
+
+        assert!(state
+            .wait_for_jobs_to_stop(Duration::from_secs(5))
+            .await
+            .is_empty());
+        let (_, job_json) = get_job_json(&mut app, &job_id).await;
+        assert_eq!(job_json["status"], "completed", "{job_json}");
+        assert!(job_json.get("cancel_requested").is_none(), "{job_json}");
+        assert_eq!(
+            persisted_job_status(&data_dir, &job_id).as_deref(),
+            Some("completed")
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    struct CountingNode {
+        executions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::node::Node for CountingNode {
+        fn node_type(&self) -> &str {
+            "test_count"
+        }
+        fn input_ports(&self) -> Vec<crate::node::PortDefinition> {
+            vec![]
+        }
+        fn output_ports(&self) -> Vec<crate::node::PortDefinition> {
+            vec![]
+        }
+        fn execute(
+            &mut self,
+            _inputs: &std::collections::HashMap<String, crate::types::PortData>,
+            _ctx: &crate::node::ExecutionContext,
+        ) -> Result<std::collections::HashMap<String, crate::types::PortData>> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(std::collections::HashMap::new())
+        }
+    }
+
+    fn counting_test_state(
+        data_dir: PathBuf,
+        workflows_dir: PathBuf,
+    ) -> (AppState, Arc<std::sync::atomic::AtomicUsize>) {
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executions_for_node = Arc::clone(&executions);
+        let mut node_registry = NodeRegistry::new();
+        node_registry.register("test_count", move |_params| {
+            Ok(Box::new(CountingNode {
+                executions: Arc::clone(&executions_for_node),
+            }))
+        });
+        let config = AppConfig {
+            paths: crate::config::PathsConfig {
+                models_dir: test_models_dir(),
+                trt_cache_dir: temp_path("trt_cache"),
+                presets_dir: temp_path("videnoa-test-presets-nonexistent"),
+                workflows_dir,
+            },
+            ..AppConfig::default()
+        };
+        let state = AppState::new(
+            node_registry,
+            ModelRegistry::with_builtin_models(test_models_dir()),
+            DashMap::new(),
+            config,
+            test_config_path(),
+            data_dir,
+        );
+        (state, executions)
+    }
+
+    struct StalledStore {
+        release_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StalledStore {
+        fn acquire(store: JobsPersistence) -> Self {
+            let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let thread = std::thread::spawn(move || {
+                let _guard = store.lock_connection();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().expect("store connection locked on thread");
+            Self {
+                release_tx: Some(release_tx),
+                thread: Some(thread),
+            }
+        }
+
+        fn release(mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.thread.take() {
+                handle.join().expect("stall thread exited cleanly");
+            }
+        }
+    }
+
+    impl Drop for StalledStore {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_rejects_in_flight_submissions_after_db_lock_releases() {
+        // Variant 1: `wait_for_jobs_to_stop` runs while SQLite is still locked,
+        // then SQLite unlocks afterwards (exact sequence from review #2).
+        let data_dir = test_data_dir();
+        let workflows_dir = unique_temp_dir("videnoa-shutdown-inflight-wf");
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        let workflow = serde_json::json!({
+            "nodes": [{"id": "count", "node_type": "test_count", "params": {}}],
+            "connections": []
+        });
+        let (state, executions) = counting_test_state(data_dir.clone(), workflows_dir.clone());
+        let app = app_router(state.clone());
+
+        let store = state.job_store().unwrap().clone();
+        let stall = StalledStore::acquire(store);
+
+        let app_post = app.clone();
+        let wf_post = workflow.clone();
+        let post_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "workflow": wf_post }).to_string(),
+                ))
+                .unwrap();
+            let resp = app_post.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        });
+
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while state.in_flight_admissions() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("POST /api/jobs should pass admission and block on SQLite");
+
+        state.begin_shutdown();
+        let wait_started = Instant::now();
+        let grace = Duration::from_millis(60);
+        let remaining = state.wait_for_jobs_to_stop(grace).await;
+        assert!(
+            wait_started.elapsed() >= Duration::from_millis(50),
+            "wait_for_jobs_to_stop must not return immediately while an admitted submission is in flight"
+        );
+        assert!(remaining.is_empty());
+
+        stall.release();
+        let (post_status, post_body) = post_handle.await.unwrap();
+        assert_eq!(post_status, StatusCode::SERVICE_UNAVAILABLE, "{post_body}");
+        assert_eq!(post_body["code"], "shutting_down", "{post_body}");
+        assert_eq!(state.in_flight_admissions(), 0);
+        assert!(state.inner.jobs.is_empty());
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no uncancelled workflow node may run after shutdown"
+        );
+        let conn = Connection::open(data_dir.join("jobs.db")).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "rolled-back submission must leave zero DB rows");
+        drop(conn);
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&workflows_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn wait_for_jobs_to_stop_drains_in_flight_single_idempotent_and_batch_submissions() {
+        let data_dir = test_data_dir();
+        let workflows_dir = unique_temp_dir("videnoa-shutdown-drain-wf");
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        let workflow = serde_json::json!({
+            "nodes": [{"id": "count", "node_type": "test_count", "params": {}}],
+            "connections": []
+        });
+        write_json_file(
+            &workflows_dir.join("saved-count.json"),
+            &serde_json::json!({
+                "name": "saved-count",
+                "description": "",
+                "workflow": workflow
+            }),
+        );
+
+        let (state, executions) = counting_test_state(data_dir.clone(), workflows_dir.clone());
+        let app = app_router(state.clone());
+
+        let store = state.job_store().unwrap().clone();
+        let stall = StalledStore::acquire(store);
+
+        // 1. POST /api/jobs (1 slot)
+        let app_jobs = app.clone();
+        let wf_jobs = workflow.clone();
+        let jobs_task = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/jobs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "workflow": wf_jobs }).to_string(),
+                ))
+                .unwrap();
+            app_jobs.oneshot(req).await.unwrap().status()
+        });
+
+        // 2. POST /api/run (1 slot)
+        let app_run = app.clone();
+        let run_task = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/run")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"workflow_name":"saved-count"}"#))
+                .unwrap();
+            app_run.oneshot(req).await.unwrap().status()
+        });
+
+        // 3. POST /api/batch with 2 files (2 slots)
+        let app_batch = app.clone();
+        let wf_batch = workflow.clone();
+        let batch_task = tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "file_paths": ["/tmp/a.mkv", "/tmp/b.mkv"],
+                        "workflow": wf_batch
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            app_batch.oneshot(req).await.unwrap().status()
+        });
+
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while state.in_flight_admissions() != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all 4 admitted slots should be in flight while SQLite is stalled");
+
+        state.begin_shutdown();
+        let state_wait = state.clone();
+        let wait_task = tokio::spawn(async move {
+            state_wait
+                .wait_for_jobs_to_stop(Duration::from_secs(5))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !wait_task.is_finished(),
+            "wait_for_jobs_to_stop must stay parked while admitted submissions are still draining"
+        );
+
+        stall.release();
+
+        let left = tokio::time::timeout(WAIT_BUDGET, wait_task)
+            .await
+            .expect("wait_for_jobs_to_stop should complete once SQLite unblocks")
+            .unwrap();
+        assert!(left.is_empty());
+        assert_eq!(jobs_task.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(run_task.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(batch_task.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.in_flight_admissions(), 0);
+        assert!(state.inner.jobs.is_empty());
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let conn = Connection::open(data_dir.join("jobs.db")).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(conn);
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&workflows_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_rolls_back_in_flight_idempotent_claim_without_leaving_key_receipt() {
+        let data_dir = test_data_dir();
+        let workflows_dir = unique_temp_dir("videnoa-shutdown-idempotent-wf");
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        let workflow = serde_json::json!({
+            "nodes": [{"id": "count", "node_type": "test_count", "params": {}}],
+            "connections": []
+        });
+        let parsed_workflow: PipelineGraph = serde_json::from_value(workflow).unwrap();
+        let (state, executions) = counting_test_state(data_dir.clone(), workflows_dir.clone());
+
+        let store = state.job_store().unwrap().clone();
+        let stall = StalledStore::acquire(store.clone());
+
+        let state_claim = state.clone();
+        let runtime_handle = tokio::runtime::Handle::current();
+        let claim_task = tokio::task::spawn_blocking(move || {
+            let key = IdempotencyKey::parse("inflight-shutdown-key").unwrap();
+            let fp = RequestFingerprint::for_run("saved-count", None).unwrap();
+            runtime_handle.block_on(create_idempotent_job(
+                &state_claim,
+                JobSubmission {
+                    workflow: parsed_workflow,
+                    params: None,
+                    workflow_name: "saved-count".to_owned(),
+                    workflow_source: WORKFLOW_SOURCE_API_RUN_WORKFLOWS.to_owned(),
+                    rerun_of_job_id: None,
+                },
+                &key,
+                &fp,
+            ))
+        });
+
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while state.in_flight_admissions() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idempotent submission should hold 1 in-flight slot while blocked on SQLite");
+
+        state.begin_shutdown();
+        let state_wait = state.clone();
+        let wait_task = tokio::spawn(async move {
+            state_wait
+                .wait_for_jobs_to_stop(Duration::from_secs(5))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!wait_task.is_finished());
+
+        stall.release();
+
+        assert!(wait_task.await.unwrap().is_empty());
+        let claim_resp = claim_task
+            .await
+            .unwrap()
+            .expect_err("in-flight idempotent claim should reject with 503 after shutdown")
+            .into_response();
+        assert_eq!(claim_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.in_flight_admissions(), 0);
+        assert!(state.inner.jobs.is_empty());
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store
+            .idempotent_job("inflight-shutdown-key")
+            .unwrap()
+            .is_none());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&workflows_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_proc_status_umask_handles_valid_and_missing_lines() {
+        assert_eq!(
+            parse_proc_status_umask("Name:\tvidenoa\nUmask:\t0022\nState:\tR (running)\n"),
+            Some(0o022)
+        );
+        assert_eq!(parse_proc_status_umask("Umask:\t0077\n"), Some(0o077));
+        assert_eq!(parse_proc_status_umask("Umask:\t0002\n"), Some(0o002));
+        assert_eq!(parse_proc_status_umask("Name:\tvidenoa\n"), None);
+        assert_eq!(parse_proc_status_umask("Umask:\tnot-octal\n"), None);
+    }
+
+    #[tokio::test]
+    async fn idempotent_claim_window_hides_uncommitted_receipt_and_rolls_back_cleanly_on_shutdown()
+    {
+        let data_dir = test_data_dir();
+        let workflows_dir = test_data_dir();
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        let workflow = serde_json::json!({
+            "nodes": [{"id": "count", "node_type": "test_count", "params": {}}],
+            "connections": []
+        });
+        std::fs::write(
+            workflows_dir.join("saved-count.json"),
+            serde_json::to_vec(&workflow).unwrap(),
+        )
+        .unwrap();
+        let parsed_workflow: PipelineGraph = serde_json::from_value(workflow).unwrap();
+        let (state, executions) = counting_test_state(data_dir.clone(), workflows_dir.clone());
+        let mut app = app_router(state.clone());
+
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<String>();
+        let claimed_tx = Arc::new(std::sync::Mutex::new(Some(claimed_tx)));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let release_hook = Arc::clone(&release);
+        *state.inner.after_job_claim_hook.lock().unwrap() = Some(Arc::new(move |job_id| {
+            if let Some(tx) = claimed_tx.lock().unwrap().take() {
+                let _ = tx.send(job_id.to_owned());
+            }
+            release_hook.wait();
+        }));
+
+        let state_claim = state.clone();
+        let handle = tokio::runtime::Handle::current();
+        let claim_task = tokio::task::spawn_blocking(move || {
+            let key = IdempotencyKey::parse("window-shutdown-key").unwrap();
+            let fp = RequestFingerprint::for_run("saved-count", None).unwrap();
+            handle.block_on(create_idempotent_job(
+                &state_claim,
+                JobSubmission {
+                    workflow: parsed_workflow,
+                    params: None,
+                    workflow_name: "saved-count".to_owned(),
+                    workflow_source: WORKFLOW_SOURCE_API_RUN_WORKFLOWS.to_owned(),
+                    rerun_of_job_id: None,
+                },
+                &key,
+                &fp,
+            ))
+        });
+
+        let claimed_id = tokio::time::timeout(WAIT_BUDGET, claimed_rx)
+            .await
+            .expect("idempotent claim should reach post-SQLite barrier")
+            .unwrap();
+
+        // While the job is between SQLite claim and runtime queue acceptance,
+        // ID lookup hides the uncommitted job immediately and key lookup blocks
+        // behind the per-key lock rather than publishing a premature 200 receipt
+        // or a premature 404 before the commit/rollback decision completes.
+        assert_eq!(
+            get_job_json(&mut app, &claimed_id).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let lookup_app = app.clone();
+        let key_lookup_task = tokio::spawn(async move {
+            lookup_app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/jobs/by-idempotency-key/window-shutdown-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !key_lookup_task.is_finished(),
+            "key lookup must wait for the in-flight claim to commit or roll back"
+        );
+
+        // Shutting down during this window rolls back the uncommitted claim with 503.
+        state.begin_shutdown();
+        let release_bg = tokio::task::spawn_blocking(move || {
+            release.wait();
+        });
+        release_bg.await.unwrap();
+
+        let claim_resp = claim_task
+            .await
+            .unwrap()
+            .expect_err("uncommitted claim must fail with 503 when shutdown intervenes")
+            .into_response();
+        assert_eq!(claim_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let key_lookup = tokio::time::timeout(WAIT_BUDGET, key_lookup_task)
+            .await
+            .expect("key lookup should finish after rollback")
+            .unwrap();
+        assert_eq!(key_lookup.status(), StatusCode::NOT_FOUND);
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(state
+            .job_store()
+            .unwrap()
+            .idempotent_job("window-shutdown-key")
+            .unwrap()
+            .is_none());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&workflows_dir);
+    }
+
+    #[tokio::test]
+    async fn delete_during_idempotent_claim_window_returns_404_and_preserves_idempotency_record() {
+        let data_dir = test_data_dir();
+        let workflows_dir = test_data_dir();
+        std::fs::create_dir_all(&workflows_dir).unwrap();
+        let workflow = serde_json::json!({
+            "nodes": [{"id": "count", "node_type": "test_count", "params": {}}],
+            "connections": []
+        });
+        std::fs::write(
+            workflows_dir.join("saved-count.json"),
+            serde_json::to_vec(&workflow).unwrap(),
+        )
+        .unwrap();
+        let parsed_workflow: PipelineGraph = serde_json::from_value(workflow).unwrap();
+        let (state, _executions) = counting_test_state(data_dir.clone(), workflows_dir.clone());
+        let mut app = app_router(state.clone());
+
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<String>();
+        let claimed_tx = Arc::new(std::sync::Mutex::new(Some(claimed_tx)));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let release_hook = Arc::clone(&release);
+        *state.inner.after_job_claim_hook.lock().unwrap() = Some(Arc::new(move |job_id| {
+            if let Some(tx) = claimed_tx.lock().unwrap().take() {
+                let _ = tx.send(job_id.to_owned());
+            }
+            release_hook.wait();
+        }));
+
+        let state_claim = state.clone();
+        let handle = tokio::runtime::Handle::current();
+        let claim_task = tokio::task::spawn_blocking(move || {
+            let key = IdempotencyKey::parse("window-delete-key").unwrap();
+            let fp = RequestFingerprint::for_run("saved-count", None).unwrap();
+            handle.block_on(create_idempotent_job(
+                &state_claim,
+                JobSubmission {
+                    workflow: parsed_workflow,
+                    params: None,
+                    workflow_name: "saved-count".to_owned(),
+                    workflow_source: WORKFLOW_SOURCE_API_RUN_WORKFLOWS.to_owned(),
+                    rerun_of_job_id: None,
+                },
+                &key,
+                &fp,
+            ))
+        });
+
+        let claimed_id = tokio::time::timeout(WAIT_BUDGET, claimed_rx)
+            .await
+            .expect("idempotent claim should reach post-SQLite barrier")
+            .unwrap();
+
+        // Attempting DELETE /api/jobs/{id} before formal queue acceptance must
+        // return 404 rather than deleting the in-flight persisted row as "unloadable".
+        assert_eq!(
+            delete_job(&mut app, &claimed_id).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let release_bg = tokio::task::spawn_blocking(move || {
+            release.wait();
+        });
+        release_bg.await.unwrap();
+
+        let (status, Json(created)) = claim_task
+            .await
+            .unwrap()
+            .expect("original creation should succeed cleanly");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created.id, claimed_id);
+
+        // Durable idempotency receipt and runtime job must both exist and agree.
+        let key_lookup = app
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/jobs/by-idempotency-key/window-delete-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(key_lookup.status(), StatusCode::OK);
+        assert_eq!(get_job_json(&mut app, &claimed_id).await.0, StatusCode::OK);
+        assert_eq!(
+            state
+                .job_store()
+                .unwrap()
+                .idempotent_job("window-delete-key")
+                .unwrap()
+                .map(|r| r.id),
+            Some(claimed_id)
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&workflows_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_workflow_overwrite_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("videnoa-wf-preserve-perms");
+        let mut app = app_router(workflow_test_state(dir.clone()));
+
+        for (name, target_mode) in [
+            ("Private", 0o600_u32),
+            ("GroupRead", 0o640_u32),
+            ("WorldRead", 0o644_u32),
+        ] {
+            let create_body = serde_json::json!({
+                "name": name,
+                "description": "initial",
+                "workflow": {"nodes": [], "connections": []}
+            });
+            let (status, _) = post_workflow(&mut app, create_body).await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let path = dir.join(format!("{name}.json"));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(target_mode)).unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                target_mode
+            );
+
+            let link = dir.join(format!("{name}.old.link"));
+            std::fs::hard_link(&path, &link).unwrap();
+
+            let overwrite_body = serde_json::json!({
+                "name": name,
+                "description": "updated",
+                "workflow": {"nodes": [], "connections": []},
+                "overwrite": true
+            });
+            let (status, _) = post_workflow(&mut app, overwrite_body).await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let actual_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual_mode, target_mode,
+                "overwriting {name}.json must preserve mode {target_mode:04o}, got {actual_mode:04o}"
+            );
+            assert_eq!(saved_description(&path), "updated");
+            assert_eq!(saved_description(&link), "initial");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_replace_workflow_file_preserves_0600_under_umask_022_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_ENV: &str = "VIDENOA_TEST_UMASK_022_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let dir = unique_temp_dir("videnoa-wf-umask022-child");
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("secret.json");
+            std::fs::write(&target, br#"{"name":"secret","v":1}"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            replace_workflow_file(&target, br#"{"name":"secret","v":2}"#).unwrap();
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "0600 workflow file must stay 0600 under umask 022, got {mode:04o}"
+            );
+
+            // Also verify creating a new file via replace_workflow_file under umask 022
+            // respects the process umask (0644 on Linux) without calling libc::umask.
+            let fresh = dir.join("fresh.json");
+            replace_workflow_file(&fresh, br#"{"name":"fresh"}"#).unwrap();
+            let fresh_mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            if cfg!(target_os = "linux") {
+                assert_eq!(fresh_mode, 0o644, "got {fresh_mode:04o}");
+            } else {
+                assert_eq!(fresh_mode, 0o600, "got {fresh_mode:04o}");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("umask 022 && exec \"$1\" --exact server::tests::test_replace_workflow_file_preserves_0600_under_umask_022_subprocess --nocapture")
+            .arg("sh")
+            .arg(&exe)
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn sh child with umask 022");
+        assert!(
+            output.status.success(),
+            "umask 022 child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

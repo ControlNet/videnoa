@@ -1,3 +1,5 @@
+import { z } from "zod"
+
 import {
   type FailureStage,
   failureStageSchema,
@@ -94,7 +96,7 @@ export function loadTaskQuery(storage: Pick<Storage, "getItem">): TaskQuery {
     source: value["source"] === "all" ? "all" : parsedSource.success ? parsedSource.data : defaults.source,
     failureStage: value["failureStage"] === "all" ? "all" : parsedFailureStage.success ? parsedFailureStage.data : defaults.failureStage,
     workflow: typeof value["workflow"] === "string" ? value["workflow"] : defaults.workflow,
-    worker: typeof value["worker"] === "string" ? value["worker"] : defaults.worker,
+    worker: parseWorker(value["worker"]),
     search: defaults.search,
     sort: parseMember(value["sort"], taskSorts, defaults.sort),
     order: parseMember(value["order"], taskOrders, defaults.order),
@@ -140,7 +142,7 @@ export function parseTaskQuery(parameters: URLSearchParams): TaskQuery {
     source: parsedSource.success ? parsedSource.data : defaults.source,
     failureStage: parsedFailureStage.success ? parsedFailureStage.data : defaults.failureStage,
     workflow: parameters.get("workflow") ?? defaults.workflow,
-    worker: parameters.get("worker") ?? defaults.worker,
+    worker: parseWorker(parameters.get("worker")),
     search: parameters.get("search") ?? defaults.search,
     sort: parseMember(parameters.get("sort"), taskSorts, defaults.sort),
     order: parseMember(parameters.get("order"), taskOrders, defaults.order),
@@ -148,6 +150,14 @@ export function parseTaskQuery(parameters: URLSearchParams): TaskQuery {
     offset: Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : defaults.offset,
     columns,
   }
+}
+
+// The Controller filters on a worker ID and answers anything else with 400.
+const workerIdSchema = z.string().uuid()
+
+function parseWorker(value: unknown): string {
+  const parsed = workerIdSchema.safeParse(value)
+  return parsed.success ? parsed.data : defaults.worker
 }
 
 export function taskPagePath(query: TaskQuery): string {

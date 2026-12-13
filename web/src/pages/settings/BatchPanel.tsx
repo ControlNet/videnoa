@@ -1,5 +1,5 @@
 import { CheckCircle2, Loader2, Send, Workflow } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { submitJob, submitJobWithParams } from "@/api/client";
@@ -125,13 +125,32 @@ function normalizeRows(value: string): string[] {
 	return rows;
 }
 
+const STRICT_INT_PATTERN = /^[+-]?\d+$/;
+const STRICT_FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictNumber(
+	portType: "Int" | "Float",
+	rawValue: string,
+): number | null {
+	const trimmed = rawValue.trim();
+	if (portType === "Int") {
+		if (!STRICT_INT_PATTERN.test(trimmed)) return null;
+		const parsed = Number(trimmed);
+		if (!Number.isSafeInteger(parsed)) return null;
+		return parsed === 0 ? 0 : parsed;
+	}
+	if (!STRICT_FLOAT_PATTERN.test(trimmed)) return null;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed)) return null;
+	return parsed === 0 ? 0 : parsed;
+}
+
 function isValidTypedCell(port: WorkflowPort, rawValue: string): boolean {
 	const trimmed = rawValue.trim();
 	if (!trimmed) return true;
 
 	if (port.port_type === "Int" || port.port_type === "Float") {
-		const converted = convertParam(port, trimmed);
-		return typeof converted === "number" && !Number.isNaN(converted);
+		return parseStrictNumber(port.port_type, trimmed) !== null;
 	}
 
 	if (port.port_type === "Bool") {
@@ -196,7 +215,7 @@ function validateWorkflowRows(
 			const row = rowMatrix[rowIndex];
 			for (const port of inputs) {
 				const value = row[port.name] ?? "";
-				if (port.default_value === undefined && value.trim().length === 0) {
+				if (port.default_value == null && value.trim().length === 0) {
 					requiredCount += 1;
 					issues.push({
 						portName: port.name,
@@ -243,7 +262,7 @@ function buildParamsForRow(
 			const trimmedRowValue = rawRowValue.trim();
 
 			const resolvedValue =
-				trimmedRowValue.length === 0 && port.default_value !== undefined
+				trimmedRowValue.length === 0 && port.default_value != null
 					? String(port.default_value)
 					: rawRowValue;
 
@@ -257,6 +276,13 @@ function buildParamsForRow(
 				}
 				if (normalized === "false") {
 					return [port.name, false];
+				}
+			}
+
+			if (port.port_type === "Int" || port.port_type === "Float") {
+				const parsed = parseStrictNumber(port.port_type, resolvedValue);
+				if (parsed !== null) {
+					return [port.name, parsed];
 				}
 			}
 
@@ -302,13 +328,17 @@ export function BatchPanel() {
 	const [result, setResult] = useState<BatchResponse | null>(null);
 	const repeatPlanMetadataRef = useRef<RepeatSubmissionPlanMetadata | null>(null);
 
-	useEffect(() => {
+	// Follow the editor's workflow inputs, keeping text typed for ports that
+	// still exist. Adjusted during render instead of in an effect.
+	const [draftInputs, setDraftInputs] = useState(workflowInputs);
+	if (draftInputs !== workflowInputs) {
+		setDraftInputs(workflowInputs);
 		setBatchDraft((prev) => ({
 			...prev,
 			mode: detectedMode,
 			workflowInputs: buildWorkflowInputTextMap(workflowInputs, prev.workflowInputs),
 		}));
-	}, [detectedMode, workflowInputs]);
+	}
 
 	const rowValidation = useMemo(
 		() => validateWorkflowRows(workflowInputs, batchDraft.workflowInputs),
@@ -601,7 +631,7 @@ export function BatchPanel() {
 							</div>
 							<Link
 								to="/jobs"
-								onClick={() => closeModal()}
+								onClick={() => handleOpenChange(false)}
 								className="inline-block text-xs text-primary hover:underline"
 							>
 								{t("batch.actions.viewJobsPage")}
@@ -611,7 +641,7 @@ export function BatchPanel() {
 				</div>
 
 				<DialogFooter>
-					<Button variant="secondary" onClick={() => closeModal()}>
+					<Button variant="secondary" onClick={() => handleOpenChange(false)}>
 						{t("batch.actions.close")}
 					</Button>
 					<Button

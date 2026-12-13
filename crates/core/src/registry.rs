@@ -107,9 +107,11 @@ pub fn register_all_nodes(registry: &mut NodeRegistry) {
         Ok(Box::new(PathDividerNode::new()))
     });
     registry.register("PathJoiner", |_params| Ok(Box::new(PathJoinerNode::new())));
-    registry.register("Print", |_params| Ok(Box::new(PrintNode::new())));
+    registry.register("Print", |params| {
+        Ok(Box::new(PrintNode::from_params(&params)?))
+    });
     registry.register("StringTemplate", |params| {
-        Ok(Box::new(StringTemplateNode::from_params(&params)))
+        Ok(Box::new(StringTemplateNode::from_params(&params)?))
     });
     registry.register("StringReplace", |_params| {
         Ok(Box::new(StringReplaceNode::new()))

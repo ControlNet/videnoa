@@ -93,7 +93,7 @@ test("operates workers and runtime settings with safe failures", async ({ page }
   await deleteWorker.click()
   await confirmation.getByRole("button", { name: "Delete Worker" }).click()
   const deleteAlert = page.getByRole("alert")
-  await expect(deleteAlert).toContainText("still referenced by durable tasks")
+  await expect(deleteAlert).toContainText("still has unfinished tasks")
   await expect(deleteWorker).toBeFocused()
   api.allowNextWorkerDelete()
   const deletableWorker = page.getByRole("button", { name: "Delete render-west" })
@@ -213,7 +213,7 @@ test("operates workers and runtime settings with safe failures", async ({ page }
   await expect(page.getByRole("alertdialog", { name: "Delete render-east?" })).toBeVisible()
   await page.screenshot({ path: `${evidenceDir}/workers-narrow-delete-confirmation.png` })
   await page.getByRole("button", { name: "Delete Worker" }).click()
-  await expect(page.getByRole("alert")).toContainText("still referenced by durable tasks")
+  await expect(page.getByRole("alert")).toContainText("still has unfinished tasks")
   await page.locator(".worker-table-frame").evaluate((element) => { element.scrollLeft = 0 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false)
   await page.screenshot({ path: `${evidenceDir}/workers-narrow.png` })
@@ -238,7 +238,7 @@ test("operates workers and runtime settings with safe failures", async ({ page }
   expect(api.journal).toContain("unauthorized:POST:/api/workers/d2719a65-16d5-4e97-a756-d8f782769144/enable")
   await writeFile("../.omo/evidence/videnoa-controller/task-19/playwright-report/screenshots/task-18/workers-settings-errors.txt", [
     "Deterministic Playwright API fixtures were used.",
-    "Delete conflict: worker is referenced by tasks -> safe disable guidance rendered.",
+    "Delete conflict: worker still has unfinished tasks -> safe disable guidance rendered.",
     "Rejected deletion restored the invoking row action; successful deletion removed the row and focused Add Worker.",
     "Capacity conflict: worker capacity is below durable usage -> safe capacity guidance rendered.",
     "Duplicate worker name conflict -> adjacent unique name guidance rendered from the production OperationsError shape.",

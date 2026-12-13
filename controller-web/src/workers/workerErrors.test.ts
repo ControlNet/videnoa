@@ -5,7 +5,7 @@ import { workerActionMessage } from "./workerErrors"
 
 const cases = [
   ["worker changed since it was read", "current row was reloaded"],
-  ["worker is referenced by tasks", "Disable it instead"],
+  ["worker still has unfinished tasks", "Disable it instead"],
   ["worker capacity is below durable usage", "currently used durable capacity"],
   ["worker name is already registered", "unique name"],
   ["worker API URL is already registered", "unique base URL"],

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { CheckField, Field, TextAreaField } from "../ui/Field"
 
 import type { ApiClientError } from "../api/client"
-import { type SettingsResponse, type SettingsUpdateRequest, settingsUpdateRequestSchema } from "../api/settingsSchemas"
+import { MAX_DURATION_SECONDS, type SettingsResponse, type SettingsUpdateRequest, settingsUpdateRequestSchema } from "../api/settingsSchemas"
 
 type SettingsEditorProps = {
   readonly settings: SettingsResponse
@@ -41,6 +41,7 @@ const settingsFieldOrder = [
   "serverPort",
   "sessionAbsolute",
   "sessionIdle",
+  "secureCookie",
   "defaultSlots",
   "prefetch",
   "uploads",
@@ -105,29 +106,29 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
       },
       server: {
         host: fields.serverHost.trim(),
-        port: Number(fields.serverPort),
+        port: parseStrictInt(fields.serverPort),
       },
       auth: {
         secure_cookie: fields.secureCookie,
-        session_absolute_seconds: Number(fields.sessionAbsolute),
-        session_idle_seconds: Number(fields.sessionIdle),
+        session_absolute_seconds: parseStrictInt(fields.sessionAbsolute),
+        session_idle_seconds: parseStrictInt(fields.sessionIdle),
       },
       scheduler: {
         paused: settings.scheduler.paused,
-        default_compute_slots: Number(fields.defaultSlots),
-        prefetch_per_worker: Number(fields.prefetch),
-        max_concurrent_uploads: Number(fields.uploads),
-        max_concurrent_downloads: Number(fields.downloads),
+        default_compute_slots: parseStrictInt(fields.defaultSlots),
+        prefetch_per_worker: parseStrictInt(fields.prefetch),
+        max_concurrent_uploads: parseStrictInt(fields.uploads),
+        max_concurrent_downloads: parseStrictInt(fields.downloads),
       },
       timeouts: {
-        health_seconds: Number(fields.health),
-        poll_seconds: Number(fields.poll),
-        transfer_seconds: Number(fields.transfer),
+        health_seconds: parseStrictInt(fields.health),
+        poll_seconds: parseStrictInt(fields.poll),
+        transfer_seconds: parseStrictInt(fields.transfer),
       },
       retry: {
-        initial_seconds: Number(fields.retryInitial),
-        maximum_seconds: Number(fields.retryMaximum),
-        max_attempts: Number(fields.retryAttempts),
+        initial_seconds: parseStrictInt(fields.retryInitial),
+        maximum_seconds: parseStrictInt(fields.retryMaximum),
+        max_attempts: parseStrictInt(fields.retryAttempts),
       },
       iroh: {
         relay_urls: relayLines(fields.relayUrls),
@@ -135,12 +136,18 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
         use_public_relays: fields.usePublicRelays && relayLines(fields.relayUrls).length > 0,
       },
     })
+    const errors: Partial<Record<keyof SettingsFields, string>> = {}
     if (!parsed.success) {
-      const errors: Partial<Record<keyof SettingsFields, string>> = {}
       for (const issue of parsed.error.issues) {
         const field = fieldForPath(issue.path.map(String))
-        if (field !== null) errors[field] = issue.message
+        // parseStrictInt turns a blank or non-integer entry into NaN.
+        if (field !== null) errors[field] = issue.code === "invalid_type" && issue.expected === "number" ? "Enter a whole number." : issue.message
       }
+    }
+    if (fields.secureCookie && !settings.secure_cookie && window.location.protocol === "http:") {
+      errors.secureCookie = "Cannot enable secure session cookies over plain HTTP. Open the Controller over HTTPS first."
+    }
+    if (!parsed.success || Object.keys(errors).length > 0) {
       setFieldErrors(errors)
       focusFirstError(errors)
       return
@@ -174,10 +181,26 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           <NumberField label="Server port" name="port" value={fields.serverPort} min={1} max={65_535} error={fieldErrors.serverPort ?? serverErrors.serverPort} onChange={(serverPort) => setFields({ ...fields, serverPort })} />
         </SettingsSection>
         <SettingsSection id="settings-auth" title="Authentication policy">
-          <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
-          <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
+          <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
+          <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
           <div className="settings-span-2">
-            <CheckField id="settings-secure_cookie" name="secure_cookie" label="Require secure session cookie" checked={fields.secureCookie} onChange={(secureCookie) => setFields({ ...fields, secureCookie })} />
+            <CheckField
+              id="settings-secure_cookie"
+              name="secure_cookie"
+              label="Require secure session cookie"
+              checked={fields.secureCookie}
+              error={fieldErrors.secureCookie ?? serverErrors.secureCookie}
+              onChange={(secureCookie) => {
+                setFields({ ...fields, secureCookie })
+                if (!secureCookie && fieldErrors.secureCookie !== undefined) {
+                  setFieldErrors((current) => {
+                    const next = { ...current }
+                    delete next.secureCookie
+                    return next
+                  })
+                }
+              }}
+            />
           </div>
         </SettingsSection>
         <SettingsSection id="settings-scheduler" title="Scheduler capacity">
@@ -187,14 +210,14 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           <NumberField label="Concurrent downloads" name="max_concurrent_downloads" value={fields.downloads} min={1} max={65_535} error={fieldErrors.downloads ?? serverErrors.downloads} onChange={(downloads) => setFields({ ...fields, downloads })} />
         </SettingsSection>
         <SettingsSection id="settings-timeouts" title="Timeouts">
-          <NumberField label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={604_800} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
-          <NumberField label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={604_800} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
-          <NumberField label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={604_800} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
+          <NumberField label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
+          <NumberField label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
+          <NumberField label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
         </SettingsSection>
         <SettingsSection id="settings-retry" title="Retry policy">
-          <NumberField label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={604_800} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
-          <NumberField label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={604_800} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
-          <NumberField label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={100} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
+          <NumberField label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
+          <NumberField label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
+          <NumberField label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={4_294_967_295} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
         </SettingsSection>
         <SettingsSection id="settings-iroh" title="iroh relays" layout="stack">
           {!settings.iroh.restart_required ? null : (
@@ -309,6 +332,11 @@ function fieldsFrom(settings: SettingsResponse): SettingsFields {
   }
 }
 
+function parseStrictInt(raw: string): number {
+  const trimmed = raw.trim()
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+}
+
 function relayLines(text: string): string[] {
   return text.split("\n").map((line) => line.trim()).filter((line) => line !== "")
 }
@@ -322,6 +350,7 @@ function fieldForPath(path: readonly string[]): keyof SettingsFields | null {
   if (field === "port") return "serverPort"
   if (field === "session_absolute_seconds") return "sessionAbsolute"
   if (field === "session_idle_seconds" || field === "auth") return "sessionIdle"
+  if (field === "secure_cookie") return "secureCookie"
   if (field === "default_compute_slots") return "defaultSlots"
   if (field === "prefetch_per_worker") return "prefetch"
   if (field === "max_concurrent_uploads") return "uploads"

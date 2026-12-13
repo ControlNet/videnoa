@@ -186,6 +186,14 @@ through an untrusted network. Browser sessions use an HttpOnly,
 SameSite=Strict cookie plus CSRF proof. Never put passwords, Authorization
 headers, cookies, or CSRF values in URLs, configuration, logs, or source control.
 
+Outbound HTTPS to Workers prefers the hybrid post-quantum key exchange
+`X25519MLKEM768` and verifies certificates against the operating system's
+certificate store (`ca-certificates` on Linux, included in the container
+image). The listener is plain HTTP/1.1, so enable `X25519MLKEM768` on any
+reverse proxy that terminates HTTPS in front of it. Caddy 2.10 or later offers
+it by default, as does Nginx built against OpenSSL 3.5 or later unless
+`ssl_ecdh_curve` replaces the default list.
+
 The listener closes an HTTP/1.1 connection whose request head (request line and
 headers) does not arrive within 30 seconds, including the next request on an
 idle keep-alive connection. Request bodies, uploads, and SSE streams are not
@@ -341,7 +349,7 @@ Environment variables:
 | Variable | When | Effect |
 |---|---|---|
 | `RUST_LOG` | Runtime | Console log filter (stderr). Default `warn,videnoa_controller=info`; an invalid value falls back to the default with a warning. |
-| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
+| `VIDENOA_CONTROLLER_WEB_PREBUILT` | Build time (`cargo build`) | When set to `1`, the build skips `npm ci` and `npm run build` and embeds the existing `controller-web/dist`, which must already contain `index.html`. The Docker image sets it after building the frontend in its own stage. |
 
 ## Troubleshooting
 

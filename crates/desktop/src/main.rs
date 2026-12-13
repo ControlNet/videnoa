@@ -17,6 +17,8 @@ use videnoa_core::server::{app_router_with_static, app_state_with_config, AppSta
 
 /// How long closing the app waits for running jobs to stop.
 const JOB_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
+/// How long closing the app then waits for iroh to tell its peers.
+const IROH_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn init_logging(data_dir: std::path::PathBuf) {
     let panic_hook_plan = install_panic_hook(Some(data_dir.as_path()));
@@ -43,7 +45,9 @@ fn init_logging(data_dir: std::path::PathBuf) {
     });
 
     let console_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(videnoa_core::logging::redacting_make_writer(
+            std::io::stderr,
+        ))
         .with_filter(parse_env_filter_with_fallback(
             &init_plan.filters.console_filter,
             "console",
@@ -167,10 +171,56 @@ fn select_startup_window_size<R: tauri::Runtime>(app: &tauri::App<R>) -> (f64, f
     (window_width, window_height)
 }
 
+/// The URL of the local server, which listens on IPv4 loopback only.
+fn local_server_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
 fn detect_startup_locale() -> String {
     sys_locale::get_locale()
         .map(|locale| videnoa_core::config::normalize_supported_locale(&locale))
         .unwrap_or_else(|| videnoa_core::config::FALLBACK_LOCALE.to_string())
+}
+
+trait FocusableWindow {
+    fn unminimize_window(&self) -> tauri::Result<()>;
+    fn show_window(&self) -> tauri::Result<()>;
+    fn focus_window(&self) -> tauri::Result<()>;
+}
+
+impl<R: tauri::Runtime> FocusableWindow for tauri::WebviewWindow<R> {
+    fn unminimize_window(&self) -> tauri::Result<()> {
+        self.unminimize()
+    }
+
+    fn show_window(&self) -> tauri::Result<()> {
+        self.show()
+    }
+
+    fn focus_window(&self) -> tauri::Result<()> {
+        self.set_focus()
+    }
+}
+
+fn focus_existing_window<W: FocusableWindow>(window: Option<&W>) {
+    let Some(window) = window else {
+        warn!("Second desktop launch received before main window was ready");
+        return;
+    };
+    if let Err(err) = window.unminimize_window() {
+        warn!(error = %err, "Failed to unminimize existing desktop window");
+    }
+    if let Err(err) = window.show_window() {
+        warn!(error = %err, "Failed to show existing desktop window");
+    }
+    if let Err(err) = window.focus_window() {
+        warn!(error = %err, "Failed to focus existing desktop window");
+    }
+}
+
+fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let window = app.get_webview_window("main");
+    focus_existing_window(window.as_ref());
 }
 
 fn main() {
@@ -182,6 +232,9 @@ fn main() {
     videnoa_core::runtime::log_runtime_lib_status();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
         .setup(move |app| {
             let data_dir = startup_data_dir.clone();
             let cfg_path = config_path(&data_dir);
@@ -255,7 +308,7 @@ fn main() {
                 }
             });
 
-            let local_server_url = format!("http://localhost:{port}");
+            let local_server_url = local_server_url(port);
             info!(
                 mode = "desktop",
                 pid = std::process::id(),
@@ -299,5 +352,71 @@ fn stop_jobs(state: AppState) {
                 "Jobs still running at exit; the next start marks them cancelled and removes their staged outputs"
             );
         }
+        // Tell tunnel peers this worker is gone instead of leaving them a
+        // connection that only times out.
+        let _ = tokio::time::timeout(IROH_SHUTDOWN_GRACE, state.shutdown_iroh()).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The WebView must reach the IPv4 listener it was given, not whatever
+    /// `localhost` resolves to first (possibly `::1`, which another local
+    /// user could bind).
+    #[test]
+    fn the_webview_opens_the_ipv4_loopback_listener() {
+        assert_eq!(local_server_url(4321), "http://127.0.0.1:4321");
+        let capability = include_str!("../capabilities/main-window-controls.json");
+        assert!(!capability.contains("localhost"), "{capability}");
+    }
+
+    #[test]
+    fn focus_existing_window_restores_shows_and_focuses_in_order() {
+        use std::cell::RefCell;
+
+        struct FakeWindow {
+            calls: RefCell<Vec<&'static str>>,
+            fail_unminimize: bool,
+        }
+
+        impl FocusableWindow for FakeWindow {
+            fn unminimize_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("unminimize");
+                if self.fail_unminimize {
+                    return Err(tauri::Error::WindowNotFound);
+                }
+                Ok(())
+            }
+
+            fn show_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("show");
+                Ok(())
+            }
+
+            fn focus_window(&self) -> tauri::Result<()> {
+                self.calls.borrow_mut().push("focus");
+                Ok(())
+            }
+        }
+
+        let window = FakeWindow {
+            calls: RefCell::new(Vec::new()),
+            fail_unminimize: false,
+        };
+        focus_existing_window(Some(&window));
+        assert_eq!(*window.calls.borrow(), vec!["unminimize", "show", "focus"]);
+
+        // An error on one step does not panic or skip focusing.
+        let failing = FakeWindow {
+            calls: RefCell::new(Vec::new()),
+            fail_unminimize: true,
+        };
+        focus_existing_window(Some(&failing));
+        assert_eq!(*failing.calls.borrow(), vec!["unminimize", "show", "focus"]);
+
+        // Missing window during early startup does not panic.
+        focus_existing_window::<FakeWindow>(None);
+    }
 }

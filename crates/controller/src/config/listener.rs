@@ -109,7 +109,9 @@ pub async fn serve_reconfigurable(
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let mut servers = JoinSet::new();
-    let mut generation = CancellationToken::new();
+    // Each generation is a child of `shutdown`, so shutdown stops accepting
+    // even while this loop is not being polled.
+    let mut generation = shutdown.child_token();
     spawn_server(&mut servers, initial, router.clone(), generation.clone());
     loop {
         tokio::select! {
@@ -123,7 +125,7 @@ pub async fn serve_reconfigurable(
             }
             Some(rebind) = rebinds.receiver.recv() => {
                 generation.cancel();
-                generation = CancellationToken::new();
+                generation = shutdown.child_token();
                 spawn_server(&mut servers, rebind.prepared, router.clone(), generation.clone());
                 let _ = rebind.applied.send(());
             }

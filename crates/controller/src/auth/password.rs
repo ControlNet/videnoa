@@ -1,9 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, Semaphore};
 
@@ -132,9 +131,8 @@ impl LoadedPasswordHash {
 /// # Errors
 /// Returns [`AuthError::PasswordHashing`] when secure hash generation fails.
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|_| AuthError::PasswordHashing)
 }

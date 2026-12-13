@@ -37,12 +37,11 @@ COPY web/ ./
 COPY presets/ /build/presets/
 RUN npm run build
 
-FROM rust:1.98.0-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         cmake \
-        libssl-dev \
         libclang-dev \
         protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
@@ -68,9 +67,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certifi
     && rm -rf /var/lib/apt/lists/*
 
 ARG ORT_VERSION=1.23.2
-RUN wget -q "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
+ARG ORT_SHA256=2083e361072a79ce16a90dcd5f5cb3ab92574a82a3ce0ac01e5cfa3158176f53
+RUN wget -q --tries=4 --timeout=120 "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
+    && echo "${ORT_SHA256}  onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" | sha256sum -c - \
     && tar xzf "onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
     && mv "onnxruntime-linux-x64-gpu-${ORT_VERSION}/lib" /ort-lib \
+    && mkdir -p /ort-licenses \
+    && cp "onnxruntime-linux-x64-gpu-${ORT_VERSION}/LICENSE" \
+          "onnxruntime-linux-x64-gpu-${ORT_VERSION}/ThirdPartyNotices.txt" \
+          /ort-licenses/ \
     && rm -rf "onnxruntime-linux-x64-gpu-${ORT_VERSION}"*
 
 # ---------------------------------------------------------------------------
@@ -79,12 +84,13 @@ RUN wget -q "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_V
 FROM python:3.12-slim-bookworm AS trt-download
 
 ARG TRT_VERSION=10.9.0.34
-RUN pip install --no-cache-dir "tensorrt-cu12-libs==${TRT_VERSION}" \
-    && mkdir /trt-lib \
+RUN pip install --no-cache-dir --no-deps "tensorrt-cu12-libs==${TRT_VERSION}" \
+    && mkdir -p /trt-lib /trt-licenses \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer.so.10 /trt-lib/ \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer_plugin.so.10 /trt-lib/ \
     && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvinfer_builder_resource.so.* /trt-lib/ \
-    && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvonnxparser.so.10 /trt-lib/
+    && cp /usr/local/lib/python3.12/site-packages/tensorrt_libs/libnvonnxparser.so.10 /trt-lib/ \
+    && cp "/usr/local/lib/python3.12/site-packages/tensorrt_cu12_libs-${TRT_VERSION}.dist-info/LICENSE.txt" /trt-licenses/LICENSE.txt
 
 # ---------------------------------------------------------------------------
 # Stage 4: Download the release media tools bundle (FFmpeg 8.1, ffprobe,
@@ -147,7 +153,9 @@ WORKDIR /app
 COPY --from=builder /build/target/release/videnoa /usr/local/bin/videnoa
 
 COPY --from=ort-download /ort-lib/ /usr/local/lib/
+COPY --from=ort-download /ort-licenses/ /usr/share/licenses/onnxruntime/
 COPY --from=trt-download /trt-lib/ /usr/local/lib/
+COPY --from=trt-download /trt-licenses/ /usr/share/licenses/tensorrt/
 
 RUN ldconfig
 
@@ -156,7 +164,7 @@ RUN ldconfig
 COPY --from=media-tools /media-tools/ /app/bin/
 ENV PATH="/app/bin:${PATH}"
 
-RUN mkdir -p /app/models /app/trt_cache /app/config /app/presets /data
+RUN mkdir -p /app/models /app/trt_cache /app/data /app/presets /data
 
 COPY presets/ /app/presets/
 
@@ -165,7 +173,7 @@ ENV RUST_LOG=info
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:3000/api/health || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
 
 # tini runs as PID 1: it forwards `docker stop`'s SIGTERM to videnoa, which
 # then stops its jobs (see README), and reaps exited child processes.

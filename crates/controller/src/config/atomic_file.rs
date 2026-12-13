@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -58,12 +58,24 @@ pub(super) fn replace(path: &Path, contents: &str) -> Result<(), ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })
+    sync_directory(parent).map_err(|source| ConfigError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })
+}
+
+/// Makes a rename or create inside `directory` durable.
+#[cfg(unix)]
+pub(super) fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    fs::File::open(directory)?.sync_all()
+}
+
+// Windows cannot flush a directory: `FlushFileBuffers` needs write access,
+// which directory handles do not have. Each file is synced before its rename,
+// as in `paths::publication_finalizer::sync_directory`.
+#[cfg(not(unix))]
+pub(super) fn sync_directory(_directory: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn reject_symlink(path: &Path, field: &'static str) -> Result<(), ConfigError> {

@@ -51,7 +51,7 @@ impl Node for ConstantNode {
                 name: "value".to_string(),
                 port_type: PortType::Str,
                 required: false,
-                default_value: Some(serde_json::json!("0")),
+                default_value: Some(serde_json::json!(default_value_for_type(&self.output_type))),
             },
         ]
     }
@@ -83,7 +83,13 @@ impl Node for ConstantNode {
 
         let value_str = match inputs.get("value") {
             Some(PortData::Str(s)) => s.clone(),
-            _ => "0".to_string(),
+            Some(other) => {
+                bail!(
+                    "Constant: input 'value' must be Str, got {}",
+                    port_data_kind(other)
+                )
+            }
+            None => default_value_for_type(&self.output_type).to_string(),
         };
 
         let port_data = match self.output_type {
@@ -100,7 +106,15 @@ impl Node for ConstantNode {
                 PortData::Float(v)
             }
             PortType::Str => PortData::Str(value_str),
-            PortType::Bool => PortData::Bool(value_str == "true"),
+            // "0" is the palette default for every Constant type.
+            PortType::Bool => match value_str.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => PortData::Bool(true),
+                "false" | "0" => PortData::Bool(false),
+                _ => bail!(
+                    "failed to parse '{}' as Bool: expected 'true' or 'false'",
+                    value_str
+                ),
+            },
             PortType::Path => PortData::Path(PathBuf::from(value_str)),
             _ => bail!("unsupported constant output type: {:?}", self.output_type),
         };
@@ -133,6 +147,13 @@ fn parse_supported_type(raw: &str) -> Result<PortType> {
         other => {
             bail!("Constant: unsupported type '{other}', expected one of Int|Float|Str|Bool|Path")
         }
+    }
+}
+
+fn default_value_for_type(port_type: &PortType) -> &'static str {
+    match port_type {
+        PortType::Bool => "false",
+        _ => "0",
     }
 }
 
@@ -242,14 +263,67 @@ mod tests {
         let mut node = ConstantNode::new();
         let ctx = ExecutionContext::default();
 
-        let mut inputs = HashMap::new();
-        inputs.insert("type".to_string(), PortData::Str("Bool".to_string()));
-        inputs.insert("value".to_string(), PortData::Str("true".to_string()));
+        for (raw, expected) in [
+            ("true", true),
+            ("false", false),
+            ("True", true),
+            ("FALSE", false),
+            ("1", true),
+            ("0", false),
+        ] {
+            let mut inputs = HashMap::new();
+            inputs.insert("type".to_string(), PortData::Str("Bool".to_string()));
+            inputs.insert("value".to_string(), PortData::Str(raw.to_string()));
 
-        let outputs = node.execute(&inputs, &ctx).unwrap();
+            let outputs = node.execute(&inputs, &ctx).unwrap();
+            match outputs.get("value") {
+                Some(PortData::Bool(v)) => assert_eq!(*v, expected, "for raw value '{raw}'"),
+                _ => panic!("expected PortData::Bool({expected})"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_constant_bool_rejects_invalid_values() {
+        let mut node = ConstantNode::new();
+        let ctx = ExecutionContext::default();
+
+        for invalid in ["yes", "flase", "2", ""] {
+            let inputs = HashMap::from([
+                ("type".to_string(), PortData::Str("Bool".to_string())),
+                ("value".to_string(), PortData::Str(invalid.to_string())),
+            ]);
+
+            let err = node
+                .execute(&inputs, &ctx)
+                .err()
+                .unwrap_or_else(|| panic!("invalid Bool '{invalid}' must fail"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("failed to parse")
+                    && msg.contains("as Bool")
+                    && msg.contains("'true' or 'false'"),
+                "unexpected error for '{invalid}': {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_constant_bool_default_value_is_false() {
+        let params = HashMap::from([("type".to_string(), serde_json::json!("Bool"))]);
+        let mut node = ConstantNode::from_params(&params).expect("Bool Constant should build");
+        assert_eq!(
+            node.input_ports()[1].default_value,
+            Some(serde_json::json!("false"))
+        );
+
+        let ctx = ExecutionContext::default();
+        let outputs = node
+            .execute(&HashMap::new(), &ctx)
+            .expect("Bool Constant with omitted value should default to false");
         match outputs.get("value") {
-            Some(PortData::Bool(v)) => assert!(*v),
-            _ => panic!("expected PortData::Bool(true)"),
+            Some(PortData::Bool(v)) => assert!(!*v),
+            _ => panic!("expected PortData::Bool(false)"),
         }
     }
 

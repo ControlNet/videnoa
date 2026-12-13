@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Duration;
 
 use crate::persistence::WorkerRecord;
 use crate::recovery::StagePermit;
@@ -8,18 +9,17 @@ use crate::remote::{
 };
 use crate::scheduler::RuntimeSettings;
 
-pub(super) struct ProbedWorker {
-    pub(super) record: WorkerRecord,
-    pub(super) stage: StagePermit,
-}
-
 pub(super) enum ProbeOutcome {
     Healthy {
-        worker: ProbedWorker,
+        worker: WorkerRecord,
         catalog: CompatibilityCatalog,
+        /// Whether the catalog was fetched now rather than taken from the cache.
+        fetched: bool,
+        /// Monotonic cache timestamp recorded when this probe started.
+        observed_at: Duration,
     },
     Failed {
-        worker: ProbedWorker,
+        worker: WorkerRecord,
         failure: ProbeFailure,
     },
 }
@@ -79,16 +79,19 @@ impl ProbeFailure {
 pub(super) async fn probe(
     record: WorkerRecord,
     cached: Option<CompatibilityCatalog>,
+    observed_at: Duration,
     settings: RuntimeSettings,
     limits: PayloadLimits,
-    stage: StagePermit,
+    // Held only while the probe runs: a finished probe waiting to be joined
+    // must not hold up the shutdown drain.
+    _stage: StagePermit,
 ) -> ProbeOutcome {
-    let worker = ProbedWorker { record, stage };
+    let worker = record;
     let Ok(client) = VidenoaClient::new_with_password(
-        worker.record.api_url.clone(),
+        worker.api_url.clone(),
         settings.remote_timeouts(),
         limits,
-        worker.record.password.as_ref(),
+        worker.password.as_ref(),
     ) else {
         return ProbeOutcome::Failed {
             worker,
@@ -97,7 +100,7 @@ pub(super) async fn probe(
     };
     match client.health().await {
         Ok(health) if health.is_healthy() && !health.protocol_supported() => {
-            tracing::warn!(worker_id = %worker.record.id, protocol = health.protocol(), "Worker speaks an unsupported protocol");
+            tracing::warn!(worker_id = %worker.id, protocol = health.protocol(), "Worker speaks an unsupported protocol");
             return ProbeOutcome::Failed {
                 worker,
                 failure: ProbeFailure::Protocol {
@@ -107,7 +110,7 @@ pub(super) async fn probe(
         }
         Ok(health) if health.is_healthy() => {}
         Err(error) => {
-            tracing::warn!(worker_id = %worker.record.id, error = %error, "Worker health request failed");
+            tracing::warn!(worker_id = %worker.id, error = %error, "Worker health request failed");
             return ProbeOutcome::Failed {
                 worker,
                 failure: classify_error(&error, ProbeFailure::Health),
@@ -120,12 +123,13 @@ pub(super) async fn probe(
             };
         }
     }
+    let fetched = cached.is_none();
     let catalog = match cached {
         Some(catalog) => catalog,
         None => match client.capabilities().await {
             Ok(catalog) => catalog,
             Err(error) => {
-                tracing::warn!(worker_id = %worker.record.id, error = %error, "Worker capability request failed");
+                tracing::warn!(worker_id = %worker.id, error = %error, "Worker capability request failed");
                 return ProbeOutcome::Failed {
                     worker,
                     failure: classify_error(&error, ProbeFailure::Capabilities),
@@ -133,7 +137,12 @@ pub(super) async fn probe(
             }
         },
     };
-    ProbeOutcome::Healthy { worker, catalog }
+    ProbeOutcome::Healthy {
+        worker,
+        catalog,
+        fetched,
+        observed_at,
+    }
 }
 
 fn classify_error(error: &VidenoaClientError, fallback: ProbeFailure) -> ProbeFailure {

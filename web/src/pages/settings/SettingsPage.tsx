@@ -1,11 +1,12 @@
 import { Check, Loader2, RotateCcw, Save } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { apiErrorCode, getConfig, updateConfig } from "@/api/client";
 import { PasswordSettings, SessionSettings } from "@/auth/AccessSettings";
 import { toast } from "@/components/shared/Toaster";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { i18n } from "@/i18n";
 import { isDesktopRuntime } from "@/lib/runtime-desktop";
 import type { AppConfig } from "@/types";
 import { DEFAULT_AUTH_CONFIG } from "@/types";
@@ -34,17 +35,102 @@ const PATH_FIELDS = [
 	{ key: "workflows_dir", id: "workflows-dir", labelKey: "sections.paths.fields.workflows" },
 ] as const;
 
+interface ConfigDraft {
+	config: AppConfig;
+	/** Version of `config` on the server; a save is applied only on top of it. */
+	etag: string | null;
+	formState: AppConfig;
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (
+		typeof a !== typeof b ||
+		a === null ||
+		b === null ||
+		typeof a !== "object"
+	) {
+		return false;
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		return (
+			Array.isArray(a) &&
+			Array.isArray(b) &&
+			a.length === b.length &&
+			a.every((item, index) => jsonEqual(item, b[index]))
+		);
+	}
+	const aEntries = Object.entries(a as Record<string, unknown>).filter(
+		([, value]) => value !== undefined,
+	);
+	const bEntries = Object.entries(b as Record<string, unknown>).filter(
+		([, value]) => value !== undefined,
+	);
+	if (aEntries.length !== bEntries.length) return false;
+	const bRecord = b as Record<string, unknown>;
+	return aEntries.every(
+		([key, value]) => key in bRecord && jsonEqual(value, bRecord[key]),
+	);
+}
+
+function onlyIrohDisabled(prev: AppConfig, next: AppConfig): boolean {
+	if (!prev.iroh?.enabled || next.iroh?.enabled) return false;
+	const expected: AppConfig = {
+		...prev,
+		iroh: { ...prev.iroh, enabled: false },
+	};
+	return jsonEqual(expected, next);
+}
+
+function reconcilePasswordChangedReload(
+	prev: ConfigDraft | null,
+	nextConfig: AppConfig,
+	nextEtag: string | null,
+): ConfigDraft {
+	if (!prev || jsonEqual(prev.config, prev.formState)) {
+		return {
+			config: nextConfig,
+			etag: nextEtag,
+			formState: structuredClone(nextConfig),
+		};
+	}
+	if (jsonEqual(prev.config, nextConfig)) {
+		return { ...prev, etag: nextEtag };
+	}
+	if (onlyIrohDisabled(prev.config, nextConfig)) {
+		return {
+			config: nextConfig,
+			etag: nextEtag,
+			formState: prev.formState.iroh
+				? {
+						...prev.formState,
+						iroh: { ...prev.formState.iroh, enabled: false },
+					}
+				: prev.formState,
+		};
+	}
+	return prev;
+}
+
 export function SettingsPage() {
 	const { t } = useTranslation(["settings", "common"]);
-	const [config, setConfig] = useState<AppConfig | null>(null);
-	/** Version of `config` on the server; a save is applied only on top of it. */
-	const [etag, setEtag] = useState<string | null>(null);
-	const [formState, setFormState] = useState<AppConfig | null>(null);
+	const [draft, setDraft] = useState<ConfigDraft | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [saveSuccess, setSaveSuccess] = useState(false);
 	const isDesktop = useMemo(() => isDesktopRuntime(), []);
+	const requestIdRef = useRef(0);
+
+	const config = draft?.config ?? null;
+	const etag = draft?.etag ?? null;
+	const formState = draft?.formState ?? null;
+
+	const updateFormState = useCallback((updater: (prev: AppConfig) => AppConfig) => {
+		setDraft((prev) =>
+			prev ? { ...prev, formState: updater(prev.formState) } : prev,
+		);
+	}, []);
 
 	const normalizeConfig = useCallback((data: AppConfig): AppConfig => {
 		return {
@@ -57,45 +143,79 @@ export function SettingsPage() {
 	}, []);
 
 	useEffect(() => {
-		const reload = () => {
+		let cancelled = false;
+
+		const load = (preserveUnsaved: boolean) => {
+			const currentRequest = ++requestIdRef.current;
 			void (async () => {
 				try {
 					const data = await getConfig();
+					if (cancelled || currentRequest !== requestIdRef.current) return;
 					const normalized = normalizeConfig(data.config);
-					setConfig(normalized);
-					setEtag(data.etag);
-					setFormState(structuredClone(normalized));
+					setDraft((prev) =>
+						preserveUnsaved
+							? reconcilePasswordChangedReload(prev, normalized, data.etag)
+							: {
+									config: normalized,
+									etag: data.etag,
+									formState: structuredClone(normalized),
+								},
+					);
 				} catch (err) {
-					setError(err instanceof Error ? err.message : t("errors.loadConfig"));
+					if (cancelled || currentRequest !== requestIdRef.current) return;
+					// The shared `i18n.t`, not `t`: `t` changes with the language,
+					// and rerunning this effect then would drop unsaved edits.
+					setError(
+						err instanceof Error
+							? err.message
+							: i18n.t("errors.loadConfig", { ns: "settings" }),
+					);
 				} finally {
-					setLoading(false);
+					if (!cancelled && currentRequest === requestIdRef.current) {
+						setLoading(false);
+					}
 				}
 			})();
 		};
-		reload();
-		window.addEventListener("videnoa-password-changed", reload);
-		return () => {
-			window.removeEventListener("videnoa-password-changed", reload);
+
+		const onPasswordChanged = () => {
+			load(true);
 		};
-	}, [normalizeConfig, t]);
+
+		load(false);
+		window.addEventListener("videnoa-password-changed", onPasswordChanged);
+		return () => {
+			cancelled = true;
+			window.removeEventListener("videnoa-password-changed", onPasswordChanged);
+		};
+	}, [normalizeConfig]);
 
 	const isDirty = useMemo(() => {
 		if (!config || !formState) return false;
-		return JSON.stringify(config) !== JSON.stringify(formState);
+		return !jsonEqual(config, formState);
 	}, [config, formState]);
 
-	const reloadConfig = useCallback(async () => {
+	const reloadConfig = useCallback(async (): Promise<boolean> => {
+		const currentRequest = ++requestIdRef.current;
 		setLoading(true);
 		try {
 			const data = await getConfig();
+			if (currentRequest !== requestIdRef.current) return false;
 			const normalized = normalizeConfig(data.config);
-			setConfig(normalized);
-			setEtag(data.etag);
-			setFormState(structuredClone(normalized));
+			setDraft({
+				config: normalized,
+				etag: data.etag,
+				formState: structuredClone(normalized),
+			});
+			return true;
 		} catch (err) {
+			if (currentRequest !== requestIdRef.current) return false;
 			setError(err instanceof Error ? err.message : t("errors.loadConfig"));
+			return true;
 		} finally {
-			setLoading(false);
+			if (currentRequest === requestIdRef.current) {
+				setLoading(false);
+			}
 		}
 	}, [normalizeConfig, t]);
 
@@ -111,33 +231,48 @@ export function SettingsPage() {
 			setError(t("errors.invalidSessionLifetime"));
 			return;
 		}
+		if (
+			auth.secure_cookie &&
+			!(config?.auth?.secure_cookie ?? false) &&
+			window.location.protocol === "http:"
+		) {
+			setError(t("errors.secureCookieRequiresHttps"));
+			return;
+		}
+		const currentRequest = ++requestIdRef.current;
 		setSaving(true);
 		setSaveSuccess(false);
 		setError(null);
 		try {
 			const updated = await updateConfig(formState, etag);
+			if (currentRequest !== requestIdRef.current) return;
 			const normalized = normalizeConfig(updated.config);
-			setConfig(normalized);
-			setEtag(updated.etag);
-			setFormState(structuredClone(normalized));
+			setDraft({
+				config: normalized,
+				etag: updated.etag,
+				formState: structuredClone(normalized),
+			});
 			setSaveSuccess(true);
 			toast.success(t("toast.saveSuccess"));
 			setTimeout(() => {
 				setSaveSuccess(false);
 			}, 3000);
 		} catch (err) {
+			if (currentRequest !== requestIdRef.current) return;
 			if (apiErrorCode(err) === "config_changed") {
 				// Saving this form would revert what was written meanwhile (e.g.
 				// the language switch): show the current settings instead.
-				await reloadConfig();
-				setError(t("errors.configChanged"));
+				const reloaded = await reloadConfig();
+				if (reloaded) {
+					setError(t("errors.configChanged"));
+				}
 				return;
 			}
 			setError(err instanceof Error ? err.message : t("errors.saveConfig"));
 		} finally {
 			setSaving(false);
 		}
-	}, [etag, formState, normalizeConfig, reloadConfig, t]);
+	}, [config, etag, formState, normalizeConfig, reloadConfig, t]);
 
 	const handleReset = useCallback(async () => {
 		setError(null);
@@ -149,18 +284,20 @@ export function SettingsPage() {
 		key: K,
 		value: AppConfig["paths"][K],
 	) {
-		setFormState((prev) =>
-			prev ? { ...prev, paths: { ...prev.paths, [key]: value } } : prev,
-		);
+		updateFormState((prev) => ({
+			...prev,
+			paths: { ...prev.paths, [key]: value },
+		}));
 	}
 
 	function updatePerformance<K extends keyof AppConfig["performance"]>(
 		key: K,
 		value: AppConfig["performance"][K],
 	) {
-		setFormState((prev) =>
-			prev ? { ...prev, performance: { ...prev.performance, [key]: value } } : prev,
-		);
+		updateFormState((prev) => ({
+			...prev,
+			performance: { ...prev.performance, [key]: value },
+		}));
 	}
 
 	const commandRow = (
@@ -173,6 +310,23 @@ export function SettingsPage() {
 			</span>
 		</div>
 	);
+
+	if (!loading && !formState) {
+		return (
+			<div className="flex min-h-full flex-col">
+				{commandRow}
+				<div className="flex flex-1 flex-col items-center justify-center gap-3 py-20">
+					<p role="alert" className="text-sm text-destructive">
+						{error ?? t("errors.loadConfig")}
+					</p>
+					<Button variant="outline" size="sm" onClick={() => void handleReset()}>
+						<RotateCcw className="size-3.5" />
+						{t("errors.retry")}
+					</Button>
+				</div>
+			</div>
+		);
+	}
 
 	if (loading || !formState) {
 		return (
@@ -238,7 +392,7 @@ export function SettingsPage() {
 					<SessionSettings
 						config={formState.auth ?? DEFAULT_AUTH_CONFIG}
 						onChange={(auth) => {
-							setFormState((prev) => (prev ? { ...prev, auth } : prev));
+							updateFormState((prev) => ({ ...prev, auth }));
 						}}
 					/>
 
@@ -246,34 +400,34 @@ export function SettingsPage() {
 						enabled={formState.iroh?.enabled ?? false}
 						savedEnabled={config?.iroh?.enabled ?? false}
 						onChange={(enabled) => {
-							setFormState({ ...formState, iroh: { ...formState.iroh, enabled } });
+							updateFormState((prev) => ({ ...prev, iroh: { ...prev.iroh, enabled } }));
 						}}
 						relayUrls={formState.iroh?.relay_urls ?? []}
 						savedRelayUrls={config?.iroh?.relay_urls ?? []}
 						onRelayUrlsChange={(urls) => {
 							// The Worker omits an empty list and an unset flag; matching that
 							// keeps the form clean. Public relays are ignored without relays.
-							setFormState({
-								...formState,
+							updateFormState((prev) => ({
+								...prev,
 								iroh: {
-									...formState.iroh,
-									enabled: formState.iroh?.enabled ?? false,
+									...prev.iroh,
+									enabled: prev.iroh?.enabled ?? false,
 									relay_urls: urls.length === 0 ? undefined : urls,
 									use_public_relays:
-										urls.length === 0 ? undefined : formState.iroh?.use_public_relays,
+										urls.length === 0 ? undefined : prev.iroh?.use_public_relays,
 								},
-							});
+							}));
 						}}
 						usePublicRelays={formState.iroh?.use_public_relays ?? false}
 						onUsePublicRelaysChange={(usePublic) => {
-							setFormState({
-								...formState,
+							updateFormState((prev) => ({
+								...prev,
 								iroh: {
-									...formState.iroh,
-									enabled: formState.iroh?.enabled ?? false,
+									...prev.iroh,
+									enabled: prev.iroh?.enabled ?? false,
 									use_public_relays: usePublic ? true : undefined,
 								},
-							});
+							}));
 						}}
 					/>
 

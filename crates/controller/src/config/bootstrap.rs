@@ -72,13 +72,17 @@ impl ConfigBootstrap {
             )?;
             let data_root = config.paths.data_root.clone();
             if data_root == prepared_active_root {
-                root_locator::persist(&bootstrap_root, &data_root)?;
-                private::prepare_root(&config.paths.temp_root, "paths.cache_root")?;
                 let mut retained_private_roots = root_locator::retained_sources(&data_root)?;
                 if bootstrap_root != data_root && !retained_private_roots.contains(&bootstrap_root)
                 {
                     retained_private_roots.push(bootstrap_root.clone());
                 }
+                root_locator::prepare_cache_root(
+                    &config.paths.temp_root,
+                    &data_root,
+                    &retained_private_roots,
+                )?;
+                root_locator::persist(&bootstrap_root, &data_root)?;
                 return Ok(Self {
                     config,
                     workspace,

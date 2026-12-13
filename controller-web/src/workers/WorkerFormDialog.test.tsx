@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
+import { ApiClientError } from '../api/client'
 import { workerSchema } from '../api/workerSchemas'
 import { WorkerFormDialog } from './WorkerFormDialog'
 
@@ -70,4 +71,32 @@ it.each([false, true])('restores password editing after switching cleared HTTP c
   fireEvent.click(screen.getByRole('radio', { name: 'HTTP / HTTPS' }))
   expect(screen.getByLabelText('Clear saved password')).not.toBeChecked()
   expect(screen.getByLabelText('Access password (optional)')).toBeEnabled()
+})
+
+it('replaces fixed client errors with the server answer to the next submit', async () => {
+  const onCreate = vi.fn().mockResolvedValue(false)
+  const props = { worker: null, open: true, submitting: false, onClose: vi.fn(), onCreate, onUpdate: vi.fn() }
+  const { rerender } = render(<WorkerFormDialog {...props} actionError={null} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Save Worker' }))
+  expect(await screen.findByText('Enter a worker name.')).toBeInTheDocument()
+
+  fireEvent.change(screen.getByLabelText(/^Worker name/), { target: { value: 'test worker' } })
+  fireEvent.change(screen.getByLabelText(/^Worker API URL/), { target: { value: 'http://127.0.0.1:13000/' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Worker' }))
+  await waitFor(() => expect(onCreate).toHaveBeenCalledOnce())
+  rerender(<WorkerFormDialog {...props} actionError={new ApiClientError('conflict', 409, 'worker API URL is already registered')} />)
+
+  expect(await screen.findByText('Enter a unique worker API URL.')).toBeInTheDocument()
+  expect(screen.queryByText('Enter a worker name.')).not.toBeInTheDocument()
+  expect(screen.queryByText('Provide an HTTP(S) URL.')).not.toBeInTheDocument()
+})
+
+it('clears a field error once that field is edited', async () => {
+  render(<WorkerFormDialog worker={null} open submitting={false} actionError={null} onClose={vi.fn()} onCreate={vi.fn()} onUpdate={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Save Worker' }))
+  expect(await screen.findByText('Enter a worker name.')).toBeInTheDocument()
+
+  fireEvent.change(screen.getByLabelText(/^Worker name/), { target: { value: 'test worker' } })
+
+  expect(screen.queryByText('Enter a worker name.')).not.toBeInTheDocument()
 })

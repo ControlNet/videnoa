@@ -79,6 +79,7 @@ export function canMergeTaskUpdate(current: Task, incoming: Task, query: TaskQue
     case "worker":
       return true
     case "completed_at":
+      return current.completed_at === incoming.completed_at
     case "duration":
       return false
   }

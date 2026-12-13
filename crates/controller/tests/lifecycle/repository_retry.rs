@@ -1,11 +1,12 @@
 use videnoa_controller::domain::{AttemptId, RemoteJobId, SubmissionKey, TaskStatus};
 use videnoa_controller::lifecycle::{
-    AdvanceCommand, DownstreamFailure, DurableAction, LifecycleErrorCode, LifecycleFailure,
-    RemoteTerminalStatus, RequeueRetryCommand, ReserveCommand, TerminalRemoteEvidence,
-    WorkspaceCleaned,
+    AdvanceCommand, DownloadEvidence, DownstreamFailure, DurableAction, LifecycleErrorCode,
+    LifecycleFailure, PublicationIntent, RemoteTerminalStatus, RequeueRetryCommand, ReserveCommand,
+    TerminalRemoteEvidence, WorkspaceCleaned,
 };
+use videnoa_controller::persistence::Sha256Digest;
 
-use super::support::{fixture, reserve, upload_evidence, TestResult};
+use super::support::{fixture, load_attempt, load_task, reserve, upload_evidence, TestResult};
 
 #[tokio::test]
 async fn downstream_retry_resumes_same_attempt_without_repeating_compute() -> TestResult {
@@ -61,6 +62,8 @@ async fn downstream_retry_resumes_same_attempt_without_repeating_compute() -> Te
     assert_eq!(stored_task.attempt_count, 1);
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].attempt.id, attempt_id);
+    assert!(failed_attempt.attempt.completed_at.is_some());
+    assert_eq!(attempts[0].attempt.completed_at, None);
     Ok(())
 }
 
@@ -233,6 +236,127 @@ async fn processing_retry_requeues_and_next_reservation_uses_new_identity() -> T
     assert_eq!(new_attempt.attempt.status, TaskStatus::Reserved);
     assert_eq!(new_attempt.attempt.submission_key, new_key);
     assert_ne!(old_key, new_key);
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_cleanup_clears_its_retry_schedule() -> TestResult {
+    // Given: a remote cleanup that has a transfer retry scheduled.
+    let fixture = fixture().await?;
+    let attempt_id = reserve(&fixture).await?;
+    advance_to_downloading(&fixture, attempt_id).await?;
+    for command in [
+        AdvanceCommand::FinishDownload(DownloadEvidence {
+            size: 4,
+            sha256: Sha256Digest::new([1; 32]),
+        }),
+        AdvanceCommand::FinishVerification(PublicationIntent::new(".videnoa-retry.staging")),
+        AdvanceCommand::FinishPublication,
+    ] {
+        advance(&fixture, attempt_id, command).await?;
+    }
+    schedule_retry(&fixture, attempt_id).await?;
+
+    // When: the cleanup finishes.
+    advance(&fixture, attempt_id, AdvanceCommand::FinishCleanup).await?;
+
+    // Then: the completed task and attempt show no pending retry.
+    let task = load_task(&fixture).await?;
+    let attempt = load_attempt(&fixture, attempt_id).await?;
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(task.retry.next_retry_at, None);
+    assert_eq!(attempt.attempt.retry.next_retry_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn immediate_cancellation_clears_the_retry_schedule() -> TestResult {
+    // Given: a reserved attempt carrying a retry schedule.
+    let fixture = fixture().await?;
+    let attempt_id = reserve(&fixture).await?;
+    schedule_retry(&fixture, attempt_id).await?;
+    let task = load_task(&fixture).await?;
+    let attempt = load_attempt(&fixture, attempt_id).await?;
+
+    // When: it is cancelled before any Worker work started.
+    fixture
+        .service
+        .request_cancellation(&task, Some(&attempt), fixture.now)
+        .await?;
+
+    // Then: the cancelled task and attempt show no pending retry.
+    let task = load_task(&fixture).await?;
+    let attempt = load_attempt(&fixture, attempt_id).await?;
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(task.retry.next_retry_at, None);
+    assert_eq!(attempt.attempt.retry.next_retry_at, None);
+    Ok(())
+}
+
+/// Sets a pending retry on the task and its attempt, as a transfer retry does.
+async fn schedule_retry(fixture: &super::support::Fixture, attempt_id: AttemptId) -> TestResult {
+    let retry_at = fixture.now.timestamp_millis() + 60_000;
+    sqlx::query("UPDATE tasks SET retry_count = 1, next_retry_at_ms = ? WHERE id = ?")
+        .bind(retry_at)
+        .bind(fixture.task_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    sqlx::query("UPDATE task_attempts SET retry_count = 1, next_retry_at_ms = ? WHERE id = ?")
+        .bind(retry_at)
+        .bind(attempt_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    assert!(load_task(fixture).await?.retry.next_retry_at.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn requeue_for_a_deleted_worker_conflicts() -> TestResult {
+    // Given: a failed processing attempt, and a requested worker deleted meanwhile.
+    let fixture = fixture().await?;
+    let attempt_id = reserve(&fixture).await?;
+    let remote_job_id = fail_processing(&fixture, attempt_id).await?;
+    let failed_task = fixture
+        .store
+        .task(fixture.task_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("task missing"))?;
+    let failed_attempt = fixture
+        .store
+        .attempt(attempt_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("attempt missing"))?;
+
+    // When: the requeue commits against the missing worker.
+    let result = fixture
+        .service
+        .retry_requeue(
+            &failed_task,
+            &failed_attempt,
+            &RequeueRetryCommand {
+                requested_worker_id: videnoa_controller::domain::WorkerId::random(),
+                terminal: Some(TerminalRemoteEvidence::new(
+                    remote_job_id,
+                    RemoteTerminalStatus::Cancelled,
+                )),
+                workspace: WorkspaceCleaned::new(fixture.task_id),
+            },
+            fixture.now,
+        )
+        .await;
+
+    // Then: it is a stale-state conflict, not an internal error, and nothing changes.
+    assert_eq!(
+        result.expect_err("missing worker must conflict").code(),
+        LifecycleErrorCode::Conflict
+    );
+    let unchanged = fixture
+        .store
+        .task(fixture.task_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("task missing"))?;
+    assert_eq!(unchanged.status, TaskStatus::Failed);
+    assert_eq!(unchanged.version, failed_task.version);
     Ok(())
 }
 

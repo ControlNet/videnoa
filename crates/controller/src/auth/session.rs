@@ -1,10 +1,8 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
 
 use crate::domain::{AuthMethod, LoginResponse, SecretString, SessionId, SessionResponse};
@@ -21,8 +19,8 @@ impl AuthService {
         now: DateTime<Utc>,
     ) -> Result<IssuedSession, AuthError> {
         let policy = self.policy();
-        let absolute_expires_at = now + duration(policy.session_absolute)?;
-        let idle_expires_at = now + duration(policy.session_idle)?;
+        let absolute_expires_at = deadline(now, policy.session_absolute)?;
+        let idle_expires_at = deadline(now, policy.session_idle)?;
         let password_hash_fingerprint =
             policy_fingerprint(password_hash_fingerprint, policy.secure_cookie);
         let token = random_secret();
@@ -64,9 +62,9 @@ impl AuthService {
         now: DateTime<Utc>,
     ) -> Result<SessionRecord, AuthError> {
         let mut session = self.valid_session(token, now).await?;
-        let idle = duration(self.policy().session_idle)?;
+        let idle_expires_at = deadline(now, self.policy().session_idle)?;
         session.last_used_at = now;
-        session.idle_expires_at = std::cmp::min(now + idle, session.absolute_expires_at);
+        session.idle_expires_at = std::cmp::min(idle_expires_at, session.absolute_expires_at);
         if !self
             .inner
             .store
@@ -109,7 +107,11 @@ impl AuthService {
         let policy = self.policy();
         session.absolute_expires_at = std::cmp::min(
             session.absolute_expires_at,
-            session.created_at + duration(policy.session_absolute)?,
+            deadline(session.created_at, policy.session_absolute)?,
+        );
+        session.idle_expires_at = std::cmp::min(
+            session.idle_expires_at,
+            deadline(session.last_used_at, policy.session_idle)?,
         );
         let current_fingerprint = policy_fingerprint(current.fingerprint(), policy.secure_cookie);
         let fingerprint_matches = bool::from(
@@ -142,15 +144,7 @@ impl AuthService {
         if self.inner.limiter.is_limited(address, now) {
             return Err(AuthError::RateLimited);
         }
-        let Some(loaded) = self.inner.password.load(&self.inner.store).await? else {
-            return Err(AuthError::Unauthorized);
-        };
-        let password_matches = self
-            .inner
-            .password
-            .verify(Arc::clone(&loaded), SecretString::new(password))
-            .await?;
-        if password_matches {
+        if self.bearer_matches(password).await? {
             self.inner.limiter.clear(address);
             Ok(())
         } else if self.inner.limiter.record_failure(address, now) {
@@ -158,6 +152,30 @@ impl AuthService {
         } else {
             Err(AuthError::Unauthorized)
         }
+    }
+
+    /// Rechecks a raw bearer password for a stream that already authenticated.
+    /// Like cookie sessions, the recheck neither spends nor resets the peer's
+    /// login failure budget.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] when the password no longer matches.
+    pub(crate) async fn recheck_bearer(&self, password: &str) -> Result<(), AuthError> {
+        if self.bearer_matches(password).await? {
+            Ok(())
+        } else {
+            Err(AuthError::Unauthorized)
+        }
+    }
+
+    async fn bearer_matches(&self, password: &str) -> Result<bool, AuthError> {
+        let Some(loaded) = self.inner.password.load(&self.inner.store).await? else {
+            return Err(AuthError::Unauthorized);
+        };
+        self.inner
+            .password
+            .verify(loaded, SecretString::new(password))
+            .await
     }
 
     /// Replaces a session's CSRF digest and returns the new raw proof.
@@ -198,9 +216,19 @@ impl AuthService {
     }
 }
 
+/// `start + lifetime`, or [`AuthError::InvalidLifetime`] past chrono's date range.
+fn deadline(
+    start: DateTime<Utc>,
+    lifetime: std::time::Duration,
+) -> Result<DateTime<Utc>, AuthError> {
+    start
+        .checked_add_signed(duration(lifetime)?)
+        .ok_or(AuthError::InvalidLifetime)
+}
+
 fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

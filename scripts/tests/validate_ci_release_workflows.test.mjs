@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -36,6 +39,20 @@ function expectContractFailure(name, callback, expected) {
 
 validateRepositoryWorkflows(repoRoot);
 console.log("[workflow-contracts][positive] complete CI/release matrix: PASS");
+
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const summary = workflow.jobs["release-verify"].steps.find((step) => step.run?.includes("GITHUB_STEP_SUMMARY"));
+	assert.ok(summary, "release-verify: missing step summary");
+	summary.run = summary.run.replace("\\`${RELEASE_TAG}", "\\\\`${RELEASE_TAG}");
+	expectContractFailure("double-escaped backticks run as commands", () => validateReleaseWorkflow(workflow), /release-verify.*single backslash/);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const step = workflow.jobs["release-skipped"].steps[0];
+	step.run = step.run.replace("${RELEASE_TAG}", "${{ needs.version-gate.outputs.tag }}");
+	expectContractFailure("release-skipped interpolates outputs into run", () => validateReleaseWorkflow(workflow), /release-skipped.*env/);
+}
 
 {
 	const workflow = structuredClone(loadWorkflow(unitPath));
@@ -118,8 +135,11 @@ console.log("[workflow-contracts][positive] complete CI/release matrix: PASS");
 
 {
 	const workflow = structuredClone(loadWorkflow(releasePath));
-	workflow.jobs["controller-dockerhub-publish"].steps.at(-1).with.tags =
-		"controlnet/videnoa-controller:latest";
+	const controllerBuild = workflow.jobs["dockerhub-publish"].steps.find(
+		(step) => step.with?.file === "Dockerfile.controller",
+	);
+	assert.ok(controllerBuild, "dockerhub-publish: missing Controller build step");
+	controllerBuild.with.tags = "controlnet/videnoa-controller:latest";
 	expectContractFailure(
 		"missing Controller version tag",
 		() => validateReleaseWorkflow(workflow),
@@ -246,10 +266,72 @@ for (const [label, command] of [["lint", "npm run lint"], ["tests", "npm test"]]
 	workflow.jobs["workspace-quality"].steps = workflow.jobs["workspace-quality"].steps.filter((step) => !step.uses?.startsWith("EmbarkStudios/cargo-deny-action@"));
 	expectContractFailure("advisory check omitted", () => validateUnitWorkflow(workflow), /workspace-quality.*cargo-deny-action/);
 }
-for (const name of ["dockerhub-publish", "controller-dockerhub-publish"]) {
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const deny = workflow.jobs["workspace-quality"].steps.find((step) => step.uses?.startsWith("EmbarkStudios/cargo-deny-action@"));
+	assert.ok(deny, "workspace-quality: missing cargo-deny step");
+	deny.with.command = "check advisories";
+	expectContractFailure("license check omitted", () => validateUnitWorkflow(workflow), /workspace-quality.*check advisories licenses/);
+}
+{
 	const workflow = structuredClone(loadWorkflow(releasePath));
-	workflow.jobs[name].needs = ["version-gate", "quality-gate"];
-	expectContractFailure(`${name} publishes before packaging finishes`, () => validateReleaseWorkflow(workflow), new RegExp(`${name} must need package-linux64`));
+	workflow.jobs["dockerhub-publish"].needs = ["version-gate", "quality-gate"];
+	expectContractFailure(
+		"dockerhub-publish publishes before packaging finishes",
+		() => validateReleaseWorkflow(workflow),
+		/dockerhub-publish must need package-linux64/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	workflow.jobs["controller-dockerhub-publish"] = {
+		"timeout-minutes": 60,
+		needs: ["version-gate", "quality-gate"],
+		steps: [],
+	};
+	expectContractFailure(
+		"independent controller-dockerhub-publish job can move latest alone",
+		() => validateReleaseWorkflow(workflow),
+		/independent controller-dockerhub-publish/,
+	);
+}
+for (const [label, predicate] of [
+	["Controller", (step) => step.with?.file === "Dockerfile.controller"],
+	[
+		"Worker",
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file !== "Dockerfile.controller",
+	],
+]) {
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const buildStep = workflow.jobs["dockerhub-publish"].steps.find(predicate);
+	assert.ok(buildStep, `dockerhub-publish: missing ${label} build step`);
+	buildStep.with.push = true;
+	expectContractFailure(
+		`${label} image pushes during build before both images are built`,
+		() => validateReleaseWorkflow(workflow),
+		new RegExp(`dockerhub-publish: ${label} image build must set load: true and push: false`),
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const steps = workflow.jobs["dockerhub-publish"].steps;
+	const workerIdx = steps.findIndex(
+		(step) =>
+			step.uses?.startsWith("docker/build-push-action@") &&
+			step.with?.file !== "Dockerfile.controller",
+	);
+	assert.ok(workerIdx >= 0, "dockerhub-publish: missing Worker build step");
+	steps.splice(workerIdx, 0, {
+		name: "Premature push",
+		run: 'docker push "controlnet/videnoa-controller:latest"',
+	});
+	expectContractFailure(
+		"docker push runs before second image finishes building",
+		() => validateReleaseWorkflow(workflow),
+		/must not push any Docker image before both images finish building/,
+	);
 }
 
 {
@@ -258,6 +340,24 @@ for (const name of ["dockerhub-publish", "controller-dockerhub-publish"]) {
 	assert.ok(cargoStep, "rust-tests: missing Cargo test step");
 	delete cargoStep.shell;
 	expectContractFailure("Windows pwsh hides earlier cargo failures", () => validateUnitWorkflow(workflow), /rust-tests.*shell: bash/);
+}
+for (const [name, change] of [
+	["Controller tests skipped on Windows", (job) => {
+		job.steps = job.steps.filter((step) => !step.run?.includes("-p videnoa-controller"));
+	}],
+	["Controller tests limited to Linux", (job) => {
+		job.steps.find((step) => step.run?.includes("-p videnoa-controller")).if = "runner.os == 'Linux'";
+	}],
+	["Controller tests in pwsh", (job) => {
+		delete job.steps.find((step) => step.run?.includes("-p videnoa-controller")).shell;
+	}],
+	["Windows dropped from the Rust test matrix", (job) => {
+		job.strategy.matrix.os = ["ubuntu-latest"];
+	}],
+]) {
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	change(workflow.jobs["rust-tests"]);
+	expectContractFailure(name, () => validateUnitWorkflow(workflow), /rust-tests: (must run cargo test --locked -p videnoa-controller --lib on Windows|the matrix must include windows-latest)/);
 }
 for (const name of ["package-linux64-smoke", "package-win64-smoke"]) {
 	const workflow = structuredClone(loadWorkflow(unitPath));
@@ -276,6 +376,176 @@ for (const name of ["package-linux64", "package-win64"]) {
 	assert.ok(archive, "package-win64: missing 7z archive step");
 	archive.run = archive.run.replaceAll("$LASTEXITCODE", "$null");
 	expectContractFailure("release Windows archive ignores 7z failures", () => validateReleaseWorkflow(workflow), /package-win64.*7z/);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const verifyStep = workflow.jobs["package-win64"].steps.find(
+		(step) => step.name === "Validate archive root layout",
+	);
+	assert.ok(verifyStep, "package-win64: missing Validate archive root layout step");
+	verifyStep.run = verifyStep.run.replace(/7z t \$firstVolume[\s\S]*?(?=\$listing)/, "");
+	expectContractFailure(
+		"release Windows archive skips 7z t integrity check",
+		() => validateReleaseWorkflow(workflow),
+		/package-win64: Validate archive root layout must run 7z t \$firstVolume/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const steps = workflow.jobs["dockerhub-publish"].steps;
+	const loginIndex = steps.findIndex((step) => step.uses?.startsWith("docker/login-action@"));
+	assert.ok(loginIndex >= 0, "dockerhub-publish: missing login step");
+	const [loginStep] = steps.splice(loginIndex, 1);
+	const pushIndex = steps.findIndex((step) => /\bdocker push\b/.test(step.run ?? ""));
+	steps.splice(pushIndex, 0, loginStep);
+	expectContractFailure(
+		"DockerHub login placed after image builds",
+		() => validateReleaseWorkflow(workflow),
+		/must log in to DockerHub after credential preflight and before building images/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const deps = workflow.jobs["package-win64"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	assert.ok(deps, "package-win64: missing Install dependencies step");
+	deps.run = deps.run.replace("$global:LASTEXITCODE = 0", "");
+	expectContractFailure(
+		"release package-win64 aria2 fallback leaks LASTEXITCODE",
+		() => validateReleaseWorkflow(workflow),
+		/\$global:LASTEXITCODE = 0/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const deps = workflow.jobs["package-win64-smoke"].steps.find(
+		(step) => step.name === "Install dependencies",
+	);
+	assert.ok(deps, "package-win64-smoke: missing Install dependencies step");
+	deps.run = deps.run.replace("$global:LASTEXITCODE = 0", "");
+	expectContractFailure(
+		"package-win64-smoke aria2 fallback leaks LASTEXITCODE",
+		() => validateUnitWorkflow(workflow),
+		/\$global:LASTEXITCODE = 0/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const wq = workflow.jobs["workspace-quality"];
+	wq.steps = wq.steps.filter((step) => !step.run?.includes("cargo test --locked -p videnoa-desktop"));
+	expectContractFailure(
+		"videnoa-desktop tests omitted from workspace-quality",
+		() => validateUnitWorkflow(workflow),
+		/cargo test --locked -p videnoa-desktop/,
+	);
+}
+{
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	const desktopStep = workflow.jobs["workspace-quality"].steps.find((step) =>
+		step.run?.includes("cargo test --locked -p videnoa-desktop"),
+	);
+	assert.ok(desktopStep, "workspace-quality: missing videnoa-desktop test step");
+	delete desktopStep.env;
+	expectContractFailure(
+		"videnoa-desktop tests omit VIDENOA_WEB_PREBUILT",
+		() => validateUnitWorkflow(workflow),
+		/VIDENOA_WEB_PREBUILT=1/,
+	);
+}
+
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const gateStep = workflow.jobs["version-gate"].steps[1];
+	gateStep.run = gateStep.run.replace(
+		/if probe\.returncode == 0:[\s\S]*?raise SystemExit\([\s\S]*?\)/,
+		'publish = "false" if probe.returncode == 0 else "true"',
+	);
+	expectContractFailure(
+		"version-gate treats any ls-remote error as tag absent",
+		() => validateReleaseWorkflow(workflow),
+		/version-gate.*exit-code returns 2/,
+	);
+}
+
+{
+	const workflow = loadWorkflow(releasePath);
+	const gateStep = workflow.jobs["version-gate"].steps.find(
+		(step) => step.id === "gate",
+	);
+	assert.ok(gateStep?.run, "version-gate: missing gate step script");
+	const match = gateStep.run.match(/python - <<'PY'\n([\s\S]*?)\nPY\s*$/);
+	assert.ok(match, "version-gate: missing inline Python script");
+	const script = match[1];
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "videnoa-version-gate-"));
+	try {
+		const binDir = path.join(tmpDir, "bin");
+		fs.mkdirSync(binDir);
+		const fakeGit = path.join(binDir, "git");
+		fs.writeFileSync(
+			fakeGit,
+			[
+				"#!/bin/sh",
+				'if [ "$1" = "ls-remote" ]; then',
+				'  echo "simulated ls-remote stderr" >&2',
+				'  exit "$FAKE_LS_REMOTE_EXIT"',
+				"fi",
+				"exit 0",
+				"",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+
+		const pythonBin =
+			spawnSync("python3", ["--version"]).status === 0 ? "python3" : "python";
+		const runGate = (exitCode) => {
+			const outputFile = path.join(tmpDir, `github-output-${exitCode}.txt`);
+			fs.writeFileSync(outputFile, "");
+			const res = spawnSync(pythonBin, ["-c", script], {
+				cwd: repoRoot,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+					GITHUB_EVENT_NAME: "push",
+					GITHUB_REF: "refs/heads/master",
+					FORCE_PUBLISH: "false",
+					GITHUB_OUTPUT: outputFile,
+					FAKE_LS_REMOTE_EXIT: String(exitCode),
+				},
+			});
+			const output = fs.readFileSync(outputFile, "utf8");
+			return { res, output };
+		};
+
+		const existing = runGate(0);
+		assert.equal(existing.res.status, 0, existing.res.stderr);
+		assert.match(existing.output, /^publish=false$/m);
+
+		const absent = runGate(2);
+		assert.equal(absent.res.status, 0, absent.res.stderr);
+		assert.match(absent.output, /^publish=true$/m);
+
+		for (const failureCode of [1, 128]) {
+			const failed = runGate(failureCode);
+			assert.notEqual(
+				failed.res.status,
+				0,
+				`version-gate must fail when git ls-remote exits ${failureCode}`,
+			);
+			assert.doesNotMatch(
+				failed.output,
+				/^publish=true$/m,
+				`version-gate must not set publish=true when git ls-remote exits ${failureCode}`,
+			);
+		}
+		console.log(
+			"[workflow-contracts][behavioral] version-gate git ls-remote exit codes (0, 2, 1, 128): PASS",
+		);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 }
 
 console.log(

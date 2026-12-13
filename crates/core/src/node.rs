@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -15,6 +15,30 @@ pub struct PortDefinition {
     pub default_value: Option<serde_json::Value>,
 }
 
+type StagedOutputFn = dyn Fn(&Path) -> Result<()> + Send + Sync;
+
+/// Callback invoked before or as a staged output file is created, allowing a
+/// server job store to persist cleanup obligations for dynamically computed
+/// output paths.
+#[derive(Clone)]
+pub struct StagedOutputHook(Arc<StagedOutputFn>);
+
+impl StagedOutputHook {
+    pub fn new(callback: impl Fn(&Path) -> Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+
+    pub fn record(&self, path: &Path) -> Result<()> {
+        (self.0)(path)
+    }
+}
+
+impl std::fmt::Debug for StagedOutputHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StagedOutputHook(..)")
+    }
+}
+
 #[derive(Default)]
 pub struct ExecutionContext {
     pub total_frames: Option<u64>,
@@ -25,52 +49,105 @@ pub struct ExecutionContext {
     /// Files this execution creates for itself. A nested execution must share
     /// the outer context's scratch so its files outlive the inner run.
     pub scratch: ExecutionScratch,
+    /// Optional hook for server-managed jobs to durably register staged output
+    /// paths before or as temporary staged files are created on disk.
+    pub staged_output_hook: Option<StagedOutputHook>,
 }
 
-/// Per-execution directory for files nodes create, such as downloads.
+/// Per-execution private directory for files nodes create, such as downloads.
 ///
-/// The directory (`temp_dir()/videnoa/downloads/<uuid>`) is created on first
-/// use and removed when the last clone is dropped, i.e. when the top-level
-/// execution (one job, CLI run or preview) ends.
+/// Created on first use as a fresh owner-only (`0700` on Unix) directory
+/// directly under `std::env::temp_dir()`, isolated per execution and OS user
+/// so different users never share or collide on a common scratch path. Removed
+/// when the last clone is dropped, i.e. when the top-level execution (one job,
+/// CLI run or preview) ends.
 #[derive(Clone, Default)]
 pub struct ExecutionScratch(Arc<ScratchState>);
 
 #[derive(Default)]
 struct ScratchState {
-    root: OnceLock<PathBuf>,
+    root: Mutex<Option<PathBuf>>,
     next_dir: AtomicU64,
 }
 
 impl ExecutionScratch {
     /// Creates a fresh, empty directory inside this execution's scratch space.
     pub fn allocate_dir(&self) -> Result<PathBuf> {
-        let root = self.0.root.get_or_init(|| {
-            std::env::temp_dir()
-                .join("videnoa")
-                .join("downloads")
-                .join(uuid::Uuid::new_v4().to_string())
-        });
+        let root = {
+            let mut guard = self
+                .0
+                .root
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                existing.clone()
+            } else {
+                let created = create_private_scratch_root()?;
+                *guard = Some(created.clone());
+                created
+            }
+        };
         let dir = root.join(self.0.next_dir.fetch_add(1, Ordering::Relaxed).to_string());
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create scratch dir: {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("failed to create scratch dir: {}", dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir)
+                .with_context(|| format!("failed to create scratch dir: {}", dir.display()))?;
+        }
         Ok(dir)
     }
+}
+
+fn create_private_scratch_root() -> Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    let prefix = {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` is an always-safe POSIX query with no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        format!("videnoa-u{uid}-downloads-")
+    };
+    #[cfg(not(unix))]
+    let prefix = "videnoa-downloads-".to_string();
+
+    builder.prefix(&prefix);
+    let dir = builder
+        .tempdir()
+        .context("failed to create private execution scratch root")?;
+    Ok(dir.keep())
 }
 
 impl ExecutionScratch {
     /// The scratch root, if anything has been allocated yet.
     #[cfg(test)]
-    pub(crate) fn root(&self) -> Option<&std::path::Path> {
-        self.0.root.get().map(PathBuf::as_path)
+    pub(crate) fn root(&self) -> Option<PathBuf> {
+        self.0
+            .root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
 impl Drop for ScratchState {
     fn drop(&mut self) {
-        let Some(root) = self.root.get() else {
+        let Some(root) = self
+            .root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
             return;
         };
-        if let Err(error) = std::fs::remove_dir_all(root) {
+        if let Err(error) = std::fs::remove_dir_all(&root) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
                     path = %root.display(),
@@ -102,10 +179,113 @@ pub fn is_cancellation(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<WorkflowCancelled>())
 }
 
+/// Checks a cloned cancellation receiver without requiring an `ExecutionContext`.
+pub(crate) fn check_cancelled_rx(
+    cancel_rx: &Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(WorkflowCancelled.into());
+    }
+    Ok(())
+}
+
+/// Runs `future` to completion on a dedicated current-thread Tokio runtime.
+///
+/// Outside a Tokio runtime (CLI, synchronous tests), the runtime runs on the
+/// calling thread. Inside a Tokio runtime (`spawn_blocking` workers or async
+/// tests), it runs on a scoped thread so `block_on` never panics on nested
+/// runtime entry and always joins before returning.
+pub(crate) fn block_on_http<F, T>(future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    let run = move || -> Result<T> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to build async HTTP runtime")?;
+        let result = rt.block_on(future);
+        // Detached blocking tasks (such as OS `getaddrinfo` lookups) cannot be
+        // cancelled; dropping `rt` synchronously would wait for them to finish.
+        rt.shutdown_background();
+        result
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(run)
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("HTTP worker thread panicked")))
+        })
+    } else {
+        run()
+    }
+}
+
+/// Resolves as soon as cancellation becomes `true` on `cancel_rx`, and stays
+/// pending forever if there is no receiver or the sender drops while `false`.
+pub(crate) async fn wait_for_cancellation(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let Some(rx) = cancel_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Awaits `future`, dropping it and returning [`WorkflowCancelled`] as soon as
+/// cancellation fires on `cancel_rx`.
+pub(crate) async fn select_or_cancel<F, T>(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation(cancel_rx) => Err(WorkflowCancelled.into()),
+        output = future => Ok(output),
+    }
+}
+
+/// Sleeps for `duration`, returning [`WorkflowCancelled`] promptly if
+/// cancellation fires first.
+pub(crate) async fn sleep_or_cancel(
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    duration: std::time::Duration,
+) -> Result<()> {
+    if duration.is_zero() {
+        return check_cancelled_rx(cancel_rx);
+    }
+    select_or_cancel(cancel_rx, tokio::time::sleep(duration)).await
+}
+
 impl ExecutionContext {
     pub fn check_cancelled(&self) -> Result<()> {
         if self.cancellation.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(WorkflowCancelled.into());
+        }
+        Ok(())
+    }
+
+    pub fn record_staged_output(&self, path: &Path) -> Result<()> {
+        if let Some(hook) = &self.staged_output_hook {
+            hook.record(path)?;
         }
         Ok(())
     }
@@ -198,5 +378,92 @@ mod tests {
         assert!(!is_cancellation(&anyhow::anyhow!(
             "workflow execution cancelled"
         )));
+    }
+
+    #[test]
+    fn execution_scratch_uses_private_per_execution_dir_outside_shared_path() {
+        let scratch = ExecutionScratch::default();
+        let dir = scratch.allocate_dir().expect("allocate scratch dir");
+        let root = scratch.root().expect("scratch root should be initialized");
+
+        let shared_root = std::env::temp_dir().join("videnoa");
+        assert!(
+            !root.starts_with(&shared_root),
+            "scratch root must not live under shared path {}: got {}",
+            shared_root.display(),
+            root.display()
+        );
+        assert!(dir.starts_with(&root));
+        assert!(dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let root_meta = std::fs::metadata(&root).expect("stat scratch root");
+            let dir_meta = std::fs::metadata(&dir).expect("stat scratch dir");
+            // SAFETY: `geteuid` is an always-safe POSIX query.
+            let euid = unsafe { libc::geteuid() };
+
+            assert_eq!(root_meta.uid(), euid);
+            assert_eq!(
+                root_meta.permissions().mode() & 0o777,
+                0o700,
+                "scratch root must be owner-only (0700)"
+            );
+            assert_eq!(
+                dir_meta.permissions().mode() & 0o777,
+                0o700,
+                "scratch subdir must be owner-only (0700)"
+            );
+        }
+
+        drop(scratch);
+        assert!(!dir.exists());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn execution_scratch_isolates_concurrent_executions_and_cleans_up_on_last_drop() {
+        let first = ExecutionScratch::default();
+        let second = ExecutionScratch::default();
+        let first_clone = first.clone();
+
+        let dir_a = first.allocate_dir().unwrap();
+        let dir_b = second.allocate_dir().unwrap();
+        let root_a = first.root().unwrap();
+        let root_b = second.root().unwrap();
+
+        assert_ne!(root_a, root_b);
+        assert!(dir_a.is_dir());
+        assert!(dir_b.is_dir());
+
+        drop(first);
+        assert!(
+            dir_a.is_dir(),
+            "clone must keep scratch alive until top-level execution drops"
+        );
+        drop(second);
+        assert!(!root_b.exists());
+        assert!(root_a.exists());
+
+        drop(first_clone);
+        assert!(!root_a.exists());
+    }
+
+    #[test]
+    fn block_on_http_does_not_wait_for_detached_blocking_tasks() {
+        let started = std::time::Instant::now();
+        let result = block_on_http(async {
+            tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            });
+            Ok(())
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "block_on_http waited on blocking pool during drop: {:?}",
+            started.elapsed()
+        );
     }
 }

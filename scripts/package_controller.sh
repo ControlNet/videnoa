@@ -76,7 +76,7 @@ validate_linux_binary() {
   file "$binary" | grep -q 'ELF 64-bit.*x86-64' \
     || die "Controller binary is not a Linux x86_64 executable: $binary"
   local actual_version
-  actual_version="$($binary --version 2>&1)" \
+  actual_version="$("$binary" --version 2>&1)" \
     || die "Controller binary version command failed: $binary --version"
   [[ "$actual_version" == "videnoa-controller $version" ]] \
     || die "binary version mismatch: expected 'videnoa-controller $version', got '$actual_version'"
@@ -183,8 +183,14 @@ require_cmd file
 if [[ -z "$BINARY_PATH" ]]; then
   require_cmd cargo
   log "building release Controller for $TARGET"
+  require_cmd node
   (cd "$SOURCE_DIR" && cargo build --locked --release -p videnoa-controller --target "$TARGET")
-  BINARY_PATH="$SOURCE_DIR/target/$TARGET/release/videnoa-controller"
+  # Honor CARGO_TARGET_DIR and build.target-dir instead of assuming ./target.
+  target_directory="$(
+    cd "$SOURCE_DIR"
+    cargo metadata --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).target_directory'
+  )"
+  BINARY_PATH="$target_directory/$TARGET/release/videnoa-controller"
 fi
 BINARY_PATH="$(cd "$(dirname "$BINARY_PATH")" && pwd -P)/$(basename "$BINARY_PATH")"
 validate_linux_binary "$BINARY_PATH" "$VERSION"

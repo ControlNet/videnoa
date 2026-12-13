@@ -87,3 +87,47 @@ async fn prebound_listener_handoff_serves_the_same_router_without_restart() -> T
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn shutdown_closes_the_listener_even_when_the_loop_is_not_polled() -> TestResult {
+    // Given: a server loop polled only until it serves, as the Controller
+    // binary stops polling it while the shutdown drain runs.
+    let initial =
+        PreparedListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+    let address = initial.address();
+    let (_handle, receiver) = listener_channel();
+    let shutdown = CancellationToken::new();
+    let server = serve_reconfigurable(
+        initial,
+        Router::new().route("/probe", get(|| async { "ready" })),
+        receiver,
+        shutdown.clone(),
+    );
+    tokio::pin!(server);
+    let ready = async {
+        reqwest::get(format!("http://{address}/probe"))
+            .await?
+            .text()
+            .await
+    };
+    tokio::select! {
+        result = &mut server => {
+            return Err(std::io::Error::other(format!("server stopped: {result:?}")).into());
+        }
+        text = ready => assert_eq!(text?, "ready"),
+    }
+
+    // When: shutdown is requested.
+    shutdown.cancel();
+
+    // Then: new connections are refused without waiting for the loop.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("listener still accepts after shutdown"))?;
+    server.await?;
+    Ok(())
+}

@@ -483,7 +483,22 @@ fn redact_sensitive_assignments(input: &str) -> String {
     while index < bytes.len() {
         let separator = bytes[index];
         if separator == b'=' || separator == b':' {
-            let mut key_start = index;
+            // Step back over `"key" :` so quoted JSON keys are found too, and
+            // over the colour codes a console layer puts around field names.
+            let mut key_end = index;
+            loop {
+                while key_end > 0 && bytes[key_end - 1].is_ascii_whitespace() {
+                    key_end -= 1;
+                }
+                match sgr_start_before(bytes, key_end) {
+                    Some(start) => key_end = start,
+                    None => break,
+                }
+            }
+            if key_end > 0 && matches!(bytes[key_end - 1], b'"' | b'\'') {
+                key_end -= 1;
+            }
+            let mut key_start = key_end;
             while key_start > 0 {
                 let previous = bytes[key_start - 1];
                 if previous.is_ascii_alphanumeric() || previous == b'_' || previous == b'-' {
@@ -493,12 +508,19 @@ fn redact_sensitive_assignments(input: &str) -> String {
                 }
             }
 
-            if key_start < index {
-                let key = input[key_start..index].to_ascii_lowercase();
+            if key_start < key_end {
+                let key = input[key_start..key_end].to_ascii_lowercase();
                 if is_sensitive_key(key.as_str()) {
                     let mut value_start = index + 1;
-                    while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
-                        value_start += 1;
+                    loop {
+                        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace()
+                        {
+                            value_start += 1;
+                        }
+                        match sgr_end_after(bytes, value_start) {
+                            Some(end) => value_start = end,
+                            None => break,
+                        }
                     }
 
                     if value_start < bytes.len() {
@@ -517,18 +539,13 @@ fn redact_sensitive_assignments(input: &str) -> String {
 
                         let (prefix_end, value_end) =
                             if bytes[redact_start] == b'\'' || bytes[redact_start] == b'"' {
-                                let quote = bytes[redact_start];
+                                let quote = bytes[redact_start] as char;
                                 let value_content_start = redact_start + 1;
-                                let quote_end = input[value_content_start..]
-                                    .find(quote as char)
-                                    .map(|offset| value_content_start + offset)
-                                    .unwrap_or(input.len());
+                                let quote_end =
+                                    find_quoted_value_end(input, value_content_start, quote);
                                 (value_content_start, quote_end)
                             } else {
-                                (
-                                    redact_start,
-                                    find_unquoted_value_end(input, bytes, redact_start),
-                                )
+                                (redact_start, find_unquoted_value_end(bytes, redact_start))
                             };
 
                         if value_end > prefix_end {
@@ -550,14 +567,56 @@ fn redact_sensitive_assignments(input: &str) -> String {
     output
 }
 
-fn find_unquoted_value_end(input: &str, bytes: &[u8], start: usize) -> usize {
+/// Start of an ANSI colour code (`ESC [ digits ; m`) that ends at `end`.
+fn sgr_start_before(bytes: &[u8], end: usize) -> Option<usize> {
+    if end == 0 || bytes[end - 1] != b'm' {
+        return None;
+    }
+    let mut index = end - 1;
+    while index > 0 && (bytes[index - 1].is_ascii_digit() || bytes[index - 1] == b';') {
+        index -= 1;
+    }
+    (index >= 2 && bytes[index - 1] == b'[' && bytes[index - 2] == 0x1b).then(|| index - 2)
+}
+
+/// End of an ANSI colour code that starts at `start`.
+fn sgr_end_after(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut index = start + 2;
+    while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b';') {
+        index += 1;
+    }
+    (bytes.get(index) == Some(&b'm')).then_some(index + 1)
+}
+
+fn find_quoted_value_end(input: &str, start: usize, quote: char) -> usize {
+    let mut escaped = false;
+    for (offset, ch) in input[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return start + offset;
+        }
+    }
+    input.len()
+}
+
+fn find_unquoted_value_end(bytes: &[u8], start: usize) -> usize {
     let mut index = start;
     while index < bytes.len() {
         let current = bytes[index];
         if current.is_ascii_whitespace()
             || matches!(
                 current,
-                b'&' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+                b'&' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'' | 0x1b
             )
         {
             break;
@@ -565,11 +624,7 @@ fn find_unquoted_value_end(input: &str, bytes: &[u8], start: usize) -> usize {
         index += 1;
     }
 
-    if index == start {
-        input.len()
-    } else {
-        index
-    }
+    index
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -681,7 +736,7 @@ fn write_panic_artifact_file(
     writeln!(file, "timestamp_utc={}", report.timestamp.to_rfc3339())?;
     writeln!(file, "thread={}", report.thread_name)?;
     writeln!(file, "location={}", report.source_location)?;
-    writeln!(file, "payload={}", report.payload)?;
+    writeln!(file, "payload={}", redact_sensitive_text(&report.payload))?;
     writeln!(file, "backtrace_policy={}", report.backtrace_policy)?;
     writeln!(file, "backtrace:")?;
     writeln!(file, "{}", report.backtrace_text)?;
@@ -834,6 +889,44 @@ mod tests {
     }
 
     #[test]
+    fn redact_sensitive_text_masks_quoted_json_keys() {
+        let source = r#"{"user": "alice", "password": "hunter2", "nested": {"api_key" : "k-1"}, 'token':'t-2'}"#;
+        let redacted = redact_sensitive_text(source);
+
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(!redacted.contains("k-1"), "{redacted}");
+        assert!(!redacted.contains("t-2"), "{redacted}");
+        assert!(redacted.contains("alice"), "{redacted}");
+        assert!(
+            redacted.contains(&format!(r#""password": "{REDACTION_PLACEHOLDER}""#)),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_quoted_values_containing_escaped_quotes() {
+        let source = r#"{"password":"foo\"bar_secret"}"#;
+        let redacted = redact_sensitive_text(source);
+        assert_eq!(
+            redacted,
+            format!(r#"{{"password":"{REDACTION_PLACEHOLDER}"}}"#)
+        );
+
+        let escaped_backslash = r#"{"password":"foo\\","user":"alice"}"#;
+        let redacted_backslash = redact_sensitive_text(escaped_backslash);
+        assert_eq!(
+            redacted_backslash,
+            format!(r#"{{"password":"{REDACTION_PLACEHOLDER}","user":"alice"}}"#)
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_text_leaves_empty_unquoted_values_untouched() {
+        let source = "token=&path=/video.mkv error=timeout";
+        assert_eq!(redact_sensitive_text(source), source);
+    }
+
+    #[test]
     fn redacting_writer_redacts_across_split_writes() {
         let mut inner = Vec::new();
         {
@@ -943,6 +1036,60 @@ mod tests {
         assert!(contents.contains("backtrace_policy=captured"));
         assert!(contents.contains("backtrace:"));
         assert!(contents.contains("fake backtrace"));
+    }
+
+    #[test]
+    fn panic_artifact_file_redacts_the_payload() {
+        let crash_dir = tempdir().expect("tempdir");
+        let report = PanicArtifactRecord {
+            timestamp: chrono::Utc::now(),
+            thread_name: "test-thread".to_string(),
+            source_location: "src/test.rs:12:7".to_string(),
+            // Synthetic secret for this test only.
+            payload: "request failed: token=abc123".to_string(),
+            backtrace_policy: "captured".to_string(),
+            backtrace_text: "fake backtrace".to_string(),
+        };
+
+        let artifact_path =
+            write_panic_artifact_file(crash_dir.path(), &report).expect("write artifact");
+        let contents = stdfs::read_to_string(&artifact_path).expect("read artifact");
+
+        assert!(!contents.contains("abc123"), "{contents}");
+        assert!(contents.contains(&format!("token={REDACTION_PLACEHOLDER}")));
+    }
+
+    /// The console layer keeps its colours, so redaction must see through
+    /// the escape codes around field names.
+    #[test]
+    fn coloured_console_output_is_redacted() {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let sink = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(true)
+            .with_writer(redacting_make_writer(move || sink.clone()))
+            .finish();
+        // Synthetic secrets for this test only.
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(token = "abc123", api_key = %"xyz789", "password=hunter2");
+        });
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains('\u{1b}'), "{output:?}");
+        for secret in ["abc123", "xyz789", "hunter2"] {
+            assert!(!output.contains(secret), "{output:?}");
+        }
     }
 
     #[test]

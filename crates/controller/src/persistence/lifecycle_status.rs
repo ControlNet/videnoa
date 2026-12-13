@@ -47,7 +47,8 @@ pub(super) async fn update_task_status(
             expected_output_sha256 = CASE WHEN ? = 'verifying' THEN ? ELSE expected_output_sha256 END,
             destination_staging_name = CASE WHEN ? = 'publishing' THEN ? ELSE destination_staging_name END,
             retry_count = CASE WHEN ? IN ('staged', 'processing', 'verifying') THEN 0 ELSE retry_count END,
-            next_retry_at_ms = CASE WHEN ? IN ('staged', 'processing', 'verifying') THEN NULL ELSE next_retry_at_ms END
+            next_retry_at_ms = CASE WHEN ? IN ('staged', 'processing', 'verifying', 'completed', 'cancelled')
+                THEN NULL ELSE next_retry_at_ms END
          WHERE (? != 'uploading' OR ? = 0)
            AND (? != 'submitting' OR (
                ? = 0
@@ -59,7 +60,7 @@ pub(super) async fn update_task_status(
            AND id = ? AND status = ? AND version = ?",
         COMPUTE = *COMPUTE,
     );
-    let result = sqlx::query(&sql)
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(status)
         .bind(occurred_at)
         .bind(status)
@@ -114,7 +115,8 @@ pub(super) async fn update_attempt_status(
             completed_at_ms = CASE WHEN ? IN ('completed', 'failed', 'cancelled')
                 THEN ? ELSE completed_at_ms END,
             retry_count = CASE WHEN ? IN ('staged', 'processing', 'verifying') THEN 0 ELSE retry_count END,
-            next_retry_at_ms = CASE WHEN ? IN ('staged', 'processing', 'verifying') THEN NULL ELSE next_retry_at_ms END
+            next_retry_at_ms = CASE WHEN ? IN ('staged', 'processing', 'verifying', 'completed', 'cancelled')
+                THEN NULL ELSE next_retry_at_ms END
          WHERE id = ? AND status = ? AND version = ?",
     )
     .bind(status).bind(occurred_at).bind(status).bind(occurred_at)

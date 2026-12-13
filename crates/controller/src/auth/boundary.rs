@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use chrono::{DateTime, Utc};
 
 use crate::persistence::SessionRecord;
@@ -31,11 +31,7 @@ pub(crate) async fn authenticate(
     headers: &HeaderMap,
     now: DateTime<Utc>,
 ) -> Result<RequestAuth, AuthError> {
-    if let Some(password) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    {
+    if let Some(password) = bearer_password(headers) {
         auth.authenticate_bearer(address, password, now).await?;
         return Ok(RequestAuth::Bearer);
     }
@@ -45,24 +41,31 @@ pub(crate) async fn authenticate(
         .map(RequestAuth::Session)
 }
 
+/// Rechecks a long-lived stream's credentials without renewing its session
+/// or touching the peer's login failure budget.
 pub(crate) async fn authenticate_passive(
     auth: &AuthService,
-    address: IpAddr,
     headers: &HeaderMap,
     now: DateTime<Utc>,
 ) -> Result<RequestAuth, AuthError> {
-    if let Some(password) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    {
-        auth.authenticate_bearer(address, password, now).await?;
+    if let Some(password) = bearer_password(headers) {
+        auth.recheck_bearer(password).await?;
         return Ok(RequestAuth::Bearer);
     }
     let token = cookie(headers, super::SESSION_COOKIE).ok_or(AuthError::Unauthorized)?;
     auth.validate_session_at(token, now)
         .await
         .map(RequestAuth::Session)
+}
+
+/// The password of an `Authorization: Bearer` header. The header is read as
+/// UTF-8, not visible ASCII, because an administrator password may be any
+/// UTF-8 text.
+fn bearer_password(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    std::str::from_utf8(value.as_bytes())
+        .ok()?
+        .strip_prefix("Bearer ")
 }
 
 pub(crate) async fn authorize_mutation(
@@ -89,13 +92,13 @@ pub(crate) async fn authorize_mutation(
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+    videnoa_protocol::cookie_value(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .map(HeaderValue::as_bytes),
+        name,
+    )
 }
 
 pub(crate) fn same_origin(auth: &AuthService, headers: &HeaderMap) -> bool {
@@ -212,5 +215,176 @@ mod tests {
             false
         ));
         assert!(!valid_origin("", "https://example.com", false));
+    }
+
+    mod bearer {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use chrono::Utc;
+        use tempfile::TempDir;
+
+        use super::super::{authenticate, authenticate_passive};
+        use crate::auth::{AuthError, AuthService};
+        use crate::config::ControllerConfig;
+        use crate::domain::SecretString;
+        use crate::persistence::{Database, DatabaseOptions, Store};
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        async fn auth_with(password: &str) -> TestResult<(TempDir, AuthService)> {
+            let directory = TempDir::new()?;
+            let database = Database::open(DatabaseOptions::new(
+                directory.path().join("controller.sqlite3"),
+            ))
+            .await?;
+            let auth = AuthService::new(ControllerConfig::default().auth, Store::new(database))?;
+            auth.setup(SecretString::new(password), Utc::now()).await?;
+            Ok((directory, auth))
+        }
+
+        fn bearer(password: &str) -> TestResult<HeaderMap> {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_bytes(format!("Bearer {password}").as_bytes())?,
+            );
+            Ok(headers)
+        }
+
+        #[tokio::test]
+        async fn non_ascii_bearer_password_authenticates() -> TestResult {
+            // Given: an administrator password with non-ASCII characters.
+            let password = "pässwort-ünïcode-12345";
+            let (_directory, auth) = auth_with(password).await?;
+            let headers = bearer(password)?;
+
+            // When / Then: both Bearer checks accept the UTF-8 header bytes.
+            authenticate(&auth, PEER, &headers, Utc::now()).await?;
+            authenticate_passive(&auth, &headers, Utc::now()).await?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn passive_bearer_recheck_leaves_the_failure_budget_alone() -> TestResult {
+            // Given: a peer one failure short of its budget.
+            let password = "test-only-admin-password";
+            let (_directory, auth) = auth_with(password).await?;
+            let wrong = bearer("not-the-admin-password")?;
+            for _ in 0..4 {
+                let result = authenticate(&auth, PEER, &wrong, Utc::now()).await;
+                assert!(matches!(result, Err(AuthError::Unauthorized)));
+            }
+
+            // When: a stream from that peer passes its periodic Bearer recheck.
+            authenticate_passive(&auth, &bearer(password)?, Utc::now()).await?;
+
+            // Then: the earlier failures still count, so one more exhausts the budget.
+            let result = authenticate(&auth, PEER, &wrong, Utc::now()).await;
+            assert!(matches!(result, Err(AuthError::Unauthorized)));
+            let result = authenticate(&auth, PEER, &bearer(password)?, Utc::now()).await;
+            assert!(matches!(result, Err(AuthError::RateLimited)));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn failed_passive_bearer_recheck_is_not_a_login_failure() -> TestResult {
+            // Given: a peer whose stream rechecks a wrong password repeatedly.
+            let password = "test-only-admin-password";
+            let (_directory, auth) = auth_with(password).await?;
+            let wrong = bearer("not-the-admin-password")?;
+            for _ in 0..6 {
+                let result = authenticate_passive(&auth, &wrong, Utc::now()).await;
+                assert!(matches!(result, Err(AuthError::Unauthorized)));
+            }
+
+            // When / Then: the peer's next request is not rate limited.
+            authenticate(&auth, PEER, &bearer(password)?, Utc::now()).await?;
+            Ok(())
+        }
+    }
+
+    mod cookie {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use axum::http::{header, HeaderMap, HeaderValue};
+        use chrono::Utc;
+        use tempfile::TempDir;
+
+        use super::super::{authenticate, authenticate_passive, cookie, RequestAuth};
+        use crate::auth::{AuthError, AuthService, SESSION_COOKIE};
+        use crate::config::ControllerConfig;
+        use crate::domain::SecretString;
+        use crate::persistence::{Database, DatabaseOptions, Store};
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // The parser itself is tested in `videnoa_protocol`; this checks that
+        // every Cookie header reaches it.
+        #[test]
+        fn cookie_lookup_reads_every_cookie_header() {
+            let mut multi_header = HeaderMap::new();
+            multi_header.append(
+                header::COOKIE,
+                HeaderValue::from_static("videnoa_session_extra=wrong"),
+            );
+            multi_header.append(
+                header::COOKIE,
+                HeaderValue::from_static("videnoa_session=tok3"),
+            );
+            assert_eq!(cookie(&multi_header, SESSION_COOKIE), Some("tok3"));
+        }
+
+        #[tokio::test]
+        async fn non_ascii_foreign_cookies_do_not_break_session_auth() -> TestResult {
+            let directory = TempDir::new()?;
+            let database = Database::open(DatabaseOptions::new(
+                directory.path().join("controller.sqlite3"),
+            ))
+            .await?;
+            let auth = AuthService::new(ControllerConfig::default().auth, Store::new(database))?;
+            let issued = auth
+                .setup(SecretString::new("test-only-admin-password"), Utc::now())
+                .await?;
+            let session_pair = format!("{SESSION_COOKIE}={}", issued.token);
+
+            let mut utf8_bytes = b"theme=\xe6\x9a\x97\xe8\x89\xb2; ".to_vec();
+            utf8_bytes.extend_from_slice(session_pair.as_bytes());
+            let mut utf8_headers = HeaderMap::new();
+            utf8_headers.insert(header::COOKIE, HeaderValue::from_bytes(&utf8_bytes)?);
+            assert!(matches!(
+                authenticate(&auth, PEER, &utf8_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+
+            let mut raw_bytes = b"foreign=\x80\xff; ".to_vec();
+            raw_bytes.extend_from_slice(session_pair.as_bytes());
+            raw_bytes.extend_from_slice(b"; \xfe=val\x81");
+            let mut raw_headers = HeaderMap::new();
+            raw_headers.insert(header::COOKIE, HeaderValue::from_bytes(&raw_bytes)?);
+            assert!(matches!(
+                authenticate(&auth, PEER, &raw_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+            assert!(matches!(
+                authenticate_passive(&auth, &raw_headers, Utc::now()).await?,
+                RequestAuth::Session(_)
+            ));
+
+            let mut bad_session = HeaderMap::new();
+            bad_session.insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"videnoa_session=\xff\xfe")?,
+            );
+            assert!(matches!(
+                authenticate(&auth, PEER, &bad_session, Utc::now()).await,
+                Err(AuthError::Unauthorized)
+            ));
+            Ok(())
+        }
     }
 }

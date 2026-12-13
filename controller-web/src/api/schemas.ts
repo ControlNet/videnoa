@@ -97,7 +97,7 @@ export type FieldErrorCode = z.infer<typeof fieldErrorCodeSchema>
 
 type ParsedApiError = {
   readonly code: ServerApiErrorCode
-  readonly message: string
+  readonly message: string | undefined
   readonly retryable: boolean
   readonly fieldErrors: readonly {
     readonly field: string
@@ -110,7 +110,7 @@ const flatApiErrorSchema = z
   .object({
     error: authErrorCodeSchema,
   })
-  .transform(({ error }): ParsedApiError => ({ code: error, message: error, retryable: false, fieldErrors: [] }))
+  .transform(({ error }): ParsedApiError => ({ code: error, message: undefined, retryable: false, fieldErrors: [] }))
 
 const nestedApiErrorSchema = z
   .object({

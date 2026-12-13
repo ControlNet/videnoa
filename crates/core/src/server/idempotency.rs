@@ -58,7 +58,7 @@ impl RequestFingerprint {
         canonical.push_str(",\"workflow_name\":");
         canonical.push_str(&serde_json::to_string(workflow_name)?);
         canonical.push('}');
-        Ok(Self(format!("{:x}", Sha256::digest(canonical.as_bytes()))))
+        Ok(Self(hex::encode(Sha256::digest(canonical.as_bytes()))))
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -140,5 +140,15 @@ mod tests {
             RequestFingerprint::for_run("workflow", Some(&reordered)).expect("fingerprint");
 
         assert_ne!(first.as_str(), reordered.as_str());
+    }
+
+    #[test]
+    fn fingerprint_is_the_lowercase_hex_sha256_of_the_canonical_request() {
+        // Stored in jobs.db: a digest or hex change would orphan every key.
+        let fingerprint = RequestFingerprint::for_run("idempotent-run", None).expect("fingerprint");
+        assert_eq!(
+            fingerprint.as_str(),
+            "021e9ff1ac3bad9c0eb83881198601144afc11a9c228f11938d3c80d42ea5f98"
+        );
     }
 }

@@ -193,3 +193,65 @@ async fn test_files_delete_directory_recursively() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(!workspace_path(temp.path(), "task-123").exists());
 }
+
+#[tokio::test]
+async fn upload_supports_245_byte_filename_and_overwrite() {
+    let temp = temp_dir();
+    let app = test_app(temp.path());
+    let filename = format!("{}.mkv", "a".repeat(241));
+    assert_eq!(filename.len(), 245);
+    let uri = format!("/api/files/task-123/{filename}");
+
+    let first = send(&app, Method::PUT, &uri, Body::from("first")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = send(&app, Method::PUT, &uri, Body::from("second")).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read(workspace_path(temp.path(), &format!("task-123/{filename}"))).unwrap(),
+        b"second"
+    );
+}
+
+#[tokio::test]
+async fn test_files_download_directory_returns_bad_request() {
+    let temp = temp_dir();
+    create_workspace_file(temp.path(), "task-123/subdir/output.mkv", b"output");
+    let app = test_app(temp.path());
+
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/files/task-123/subdir",
+        Body::empty(),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_files_download_fifo_returns_bad_request_without_waiting_for_a_writer() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = temp_dir();
+    create_workspace_file(temp.path(), "task-123/output.mkv", b"output");
+    let fifo = workspace_path(temp.path(), "task-123/pipe");
+    let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo_c` is a valid NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let app = test_app(temp.path());
+
+    let request = send(&app, Method::GET, "/api/files/task-123/pipe", Body::empty());
+    let Ok(response) = tokio::time::timeout(std::time::Duration::from_secs(5), request).await
+    else {
+        // Open the write end so the reader blocked in open() returns and the
+        // runtime can shut down instead of hanging the test.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        panic!("downloading a FIFO must not wait for a writer");
+    };
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

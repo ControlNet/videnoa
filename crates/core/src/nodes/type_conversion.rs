@@ -245,7 +245,8 @@ fn convert_value(
                         v
                     );
                 }
-                if *v < i64::MIN as f64 || *v > i64::MAX as f64 {
+                // i64::MAX as f64 rounds up to 2^63, which is out of range.
+                if *v < i64::MIN as f64 || *v >= i64::MAX as f64 {
                     bail!("TypeConversion: Float '{}' is out of Int range", v);
                 }
                 Ok(PortData::Int(*v as i64))
@@ -694,6 +695,25 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.to_string(), "TypeConversion: input 'value' is required");
+    }
+
+    #[test]
+    fn test_type_conversion_rejects_float_two_to_the_63() {
+        let mut node = TypeConversionNode::new();
+        let inputs = HashMap::from([
+            ("input_type".to_string(), PortData::Str("Float".to_string())),
+            ("output_type".to_string(), PortData::Str("Int".to_string())),
+            (
+                "value".to_string(),
+                PortData::Float(9_223_372_036_854_775_808.0),
+            ),
+        ]);
+
+        let err = node
+            .execute(&inputs, &ExecutionContext::default())
+            .err()
+            .expect("2^63 does not fit an Int and must not saturate");
+        assert!(err.to_string().contains("out of Int range"), "{err}");
     }
 
     #[test]

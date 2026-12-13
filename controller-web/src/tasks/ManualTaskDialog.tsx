@@ -6,7 +6,7 @@ import { type Task, type TaskCreateRequest, taskCreateResponseSchema } from "../
 import { Button } from "../ui/Button"
 import { ManualTaskField } from "./ManualTaskField"
 import { type ManualTaskFields, manualTaskErrorMessage, manualTaskFieldErrors } from "./manualTaskForm"
-import { beginSubmission, markSubmissionAmbiguous, type SubmissionIntent } from "./submissionIntent"
+import { beginSubmission, markSubmissionAmbiguous, matchesAmbiguousSubmission, type SubmissionIntent } from "./submissionIntent"
 
 type ManualTaskDialogProps = {
   readonly apiClient: ApiClient
@@ -28,6 +28,7 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
   const [serverError, setServerError] = useState<string | null>(null)
   const [intent, setIntent] = useState<SubmissionIntent | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -39,7 +40,7 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
   }, [open])
 
   function close(): void {
-    if (submitting) return
+    if (submittingRef.current || submitting) return
     setFields(emptyFields)
     setFieldErrors({})
     setServerError(null)
@@ -47,12 +48,14 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
     onClose()
   }
 
+  const retryingAmbiguous = matchesAmbiguousSubmission(intent, taskCreateRequest(fields))
+
   function updateFields(next: ManualTaskFields): void {
-    if (intent?.state === "ambiguous") setIntent(null)
     setFields(next)
   }
 
   async function submit(): Promise<void> {
+    if (submittingRef.current) return
     const parsedPriority = Number(fields.priority)
     const errors: Partial<Record<keyof ManualTaskFields, string>> = {}
     if (fields.inputPath === "") errors.inputPath = "Enter the exact input path."
@@ -75,16 +78,11 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
       return
     }
 
-    const body: TaskCreateRequest = {
-      input_path: fields.inputPath,
-      output_path: fields.outputPath,
-      workflow: fields.workflow,
-      priority: parsedPriority,
-      source: "manual",
-      source_reference: null,
-    }
+    const body = taskCreateRequest(fields)
+    if (body === null) return
     const nextIntent = beginSubmission(intent, body)
     setIntent(nextIntent)
+    submittingRef.current = true
     setSubmitting(true)
     setServerError(null)
     try {
@@ -100,9 +98,19 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
       onClose()
     } catch (error) {
       if (!(error instanceof ApiClientError)) throw error
-      if (error.code === "network_failure") {
+      const uncertain =
+        error.status === null
+        || error.status >= 500
+        || error.status < 300
+        || error.code === "network_failure"
+        || error.code === "malformed_response"
+      if (uncertain) {
         setIntent(markSubmissionAmbiguous(nextIntent))
-        setServerError("The response was dropped, so creation is uncertain. Retry Same Task to replay the identical request with the same key.")
+        setServerError(
+          error.code === "network_failure"
+            ? "The response was dropped, so creation is uncertain. Retry Same Task to replay the identical request with the same key."
+            : `${error.message} Creation is uncertain. Retry Same Task to replay the identical request with the same key.`,
+        )
       } else {
         setIntent(null)
         setServerError(manualTaskErrorMessage(error))
@@ -116,6 +124,7 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
         })
       }
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
@@ -201,11 +210,32 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
         <footer>
           <span className="spacer" />
           <Button variant="primary" type="submit" disabled={submitting}>
-            {intent?.state === "ambiguous" ? <RotateCcw size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
-            {submitting ? "Submitting…" : intent?.state === "ambiguous" ? "Retry Same Task" : "Create Task"}
+            {retryingAmbiguous ? <RotateCcw size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
+            {submitting ? "Submitting…" : retryingAmbiguous ? "Retry Same Task" : "Create Task"}
           </Button>
         </footer>
       </form>
     </dialog>
   )
+}
+
+function taskCreateRequest(fields: ManualTaskFields): TaskCreateRequest | null {
+  const parsedPriority = Number(fields.priority)
+  if (
+    fields.inputPath === ""
+    || fields.outputPath === ""
+    || fields.workflow === ""
+    || fields.priority === ""
+    || !Number.isInteger(parsedPriority)
+  ) {
+    return null
+  }
+  return {
+    input_path: fields.inputPath,
+    output_path: fields.outputPath,
+    workflow: fields.workflow,
+    priority: parsedPriority === 0 ? 0 : parsedPriority,
+    source: "manual",
+    source_reference: null,
+  }
 }

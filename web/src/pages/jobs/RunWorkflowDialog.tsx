@@ -9,6 +9,7 @@ import {
 	buildDefaults,
 	convertParam,
 	getDefaultValue,
+	InvalidParamError,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { presetToEntry } from "@/components/shared/workflow-list-utils";
@@ -48,15 +49,30 @@ export function RunWorkflowDialog({
 	const [paramValues, setParamValues] = useState<Record<string, ParamValue>>(
 		{},
 	);
-	const [loading, setLoading] = useState(false);
+	const [loading, setLoading] = useState(open);
 	const [submitting, setSubmitting] = useState(false);
+
+	// Opening starts a fresh load; closing drops the selection. Adjusted
+	// during render, so the reopened dialog never shows the old state.
+	const [wasOpen, setWasOpen] = useState(open);
+	if (open !== wasOpen) {
+		setWasOpen(open);
+		if (open) {
+			setLoading(true);
+			setWorkflows([]);
+		} else {
+			setSelectedWorkflow(null);
+			setParamValues({});
+		}
+	}
 
 	// Fetch workflows when dialog opens
 	useEffect(() => {
 		if (!open) return;
-		setLoading(true);
+		let cancelled = false;
 		Promise.all([listPresets(), listWorkflows()])
 			.then(([presets, saved]) => {
+				if (cancelled) return;
 				const fromPresets = presets
 					.map(presetToEntry)
 					.filter((e) => e.has_interface);
@@ -72,21 +88,19 @@ export function RunWorkflowDialog({
 				setWorkflows(merged);
 			})
 			.catch((err: unknown) => {
+				if (cancelled) return;
+				setWorkflows([]);
 				console.error("Failed to fetch workflows:", err);
 				toast.error(t("jobs.dialog.errors.loadWorkflows"));
 			})
 			.finally(() => {
+				if (cancelled) return;
 				setLoading(false);
 			});
+		return () => {
+			cancelled = true;
+		};
 	}, [open, t]);
-
-	// Reset state when dialog closes
-	useEffect(() => {
-		if (!open) {
-			setSelectedWorkflow(null);
-			setParamValues({});
-		}
-	}, [open]);
 
 	const handleSelect = useCallback((entry: WorkflowEntry) => {
 		setSelectedWorkflow(entry);
@@ -134,7 +148,14 @@ export function RunWorkflowDialog({
 			onSubmitted();
 		} catch (err: unknown) {
 			toast.error(
-				formatErrorWithPrefix(t("jobs.dialog.errors.submitPrefix"), err),
+				err instanceof InvalidParamError
+					? t(
+							err.portType === "Int"
+								? "jobs.dialog.errors.invalidInt"
+								: "jobs.dialog.errors.invalidFloat",
+							{ name: err.portName },
+						)
+					: formatErrorWithPrefix(t("jobs.dialog.errors.submitPrefix"), err),
 			);
 		} finally {
 			setSubmitting(false);

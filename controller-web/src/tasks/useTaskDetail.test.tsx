@@ -11,6 +11,7 @@ type PendingRequest = {
   readonly url: URL
   readonly signal: AbortSignal
   readonly respond: (body: unknown) => void
+  readonly respondError: (status: number, code: string, message: string) => void
 }
 
 const taskAId = "00000000-0000-4000-8000-000000000021"
@@ -149,6 +150,163 @@ describe("task detail refresh window", () => {
     await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
     expect(findRequest(requests, taskAId, 0).url.searchParams.get("limit")).toBe("100")
   })
+
+  it("preserves an in-flight loadMore across same-task SSE progress refreshes", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 250
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    // Start loading page 2 while 1 Hz progress SSE arrives for the same task.
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+    const page2Request = findRequest(requests, taskAId, 100)
+
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+    expect(page2Request.signal.aborted).toBe(false)
+
+    // Refresh completes with updated task version and same head attempts; page 2 stays alive.
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respond(detail(updatedTask, history.slice(0, 100), total))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(2))
+    expect(page2Request.signal.aborted).toBe(false)
+    expect(result.current.loadingMore).toBe(true)
+
+    // Page 2 completes and merges onto the refreshed version 2 detail.
+    await act(async () => {
+      page2Request.respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.loadingMore).toBe(false))
+    expect(result.current.detail?.task.version).toBe(2)
+    expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
+  })
+
+  it("lets the first load finish while same-task progress keeps arriving", async () => {
+    // Given: a processing task whose first detail GET is slower than its progress updates.
+    const { apiClient, requests } = controlledApiClient()
+    const original = task(taskAId, "/media/task-a.mkv", 1)
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(1))
+    const firstLoad = findRequest(requests, taskAId, 0)
+
+    // When: three progress deltas arrive before it answers.
+    for (const version of [2, 3, 4]) {
+      act(() => appTaskUpdateStore.publish(task(taskAId, "/media/task-a.mkv", version)))
+    }
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Then: the first GET is not restarted, it renders, and one trailing GET picks up the deltas.
+    expect(firstLoad.signal.aborted).toBe(false)
+    expect(requestsFor(requests, taskAId, 0)).toHaveLength(1)
+    firstLoad.respond(detail(original, [], 0))
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(1))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+    findRequest(requests, taskAId, 0).respond(detail(task(taskAId, "/media/task-a.mkv", 4), [], 0))
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(4))
+    expect(requestsFor(requests, taskAId, 0)).toHaveLength(2)
+  })
+
+  it("retains loadMore attempts when loadMore resolves before an in-flight SSE refresh", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 250
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+
+    // loadMore finishes first, then the offset=0 refresh (which only asked for 100) finishes.
+    await act(async () => {
+      findRequest(requests, taskAId, 100).respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(200))
+
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respond(detail(updatedTask, history.slice(0, 100), total))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(2))
+    expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
+  })
+
+  it("allows loadMore while a same-task refresh is in flight", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 200
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    // Start a same-task SSE refresh and leave it in flight.
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+
+    // Operator clicks Load more while the refresh is still pending.
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+
+    await act(async () => {
+      findRequest(requests, taskAId, 100).respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(200))
+
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respond(detail(updatedTask, history.slice(0, 100), total))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.task.version).toBe(2))
+    expect(result.current.detail?.attempts.map(({ id }) => id)).toEqual(history.slice(0, 200).map(({ id }) => id))
+  })
+
+  it("keeps loadMore working after a failed same-task refresh", async () => {
+    const { apiClient, requests } = controlledApiClient()
+    const total = 200
+    const originalTask = task(taskAId, "/media/task-a.mkv", 1)
+    const updatedTask = task(taskAId, "/media/task-a.mkv", 2)
+    const history = Array.from({ length: total }, (_, index) => attempt(originalTask, total - index))
+    const { result } = renderHook(() => useTaskDetail(apiClient, taskAId))
+    await respondTo(requests, taskAId, 0, detail(originalTask, history.slice(0, 100), total))
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(100))
+
+    // A same-task SSE refresh fails.
+    act(() => appTaskUpdateStore.publish(updatedTask))
+    await waitFor(() => expect(requestsFor(requests, taskAId, 0)).toHaveLength(2))
+    await act(async () => {
+      findRequest(requests, taskAId, 0).respondError(503, "unavailable", "temporary outage")
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.error).toBe("temporary outage"))
+
+    // Operator can still click Load more without waiting for another full refresh to succeed.
+    act(() => result.current.loadMore())
+    await waitFor(() => expect(requestsFor(requests, taskAId, 100)).toHaveLength(1))
+    await act(async () => {
+      findRequest(requests, taskAId, 100).respond(detail(originalTask, history.slice(100, 200), total, 100))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.detail?.attempts).toHaveLength(200))
+    expect(result.current.error).toBeNull()
+  })
 })
 
 function controlledApiClient() {
@@ -160,6 +318,8 @@ function controlledApiClient() {
         url: new URL(request.url),
         signal: request.signal,
         respond: (body) => resolve(Response.json(body)),
+        respondError: (status, code, message) =>
+          resolve(Response.json({ error: { code, message, retryable: true, field_errors: [] } }, { status })),
       })
     })
   }

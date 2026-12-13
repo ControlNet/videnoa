@@ -1,20 +1,19 @@
 //! Optional service authentication. WebSockets and health checks remain public.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::Utc;
-use rand_core::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,7 +24,7 @@ use tokio::sync::Semaphore;
 use super::AppState;
 use crate::config::AuthConfig;
 
-const COOKIE: &str = "videnoa_service_session";
+const COOKIE_PREFIX: &str = "videnoa_service_session";
 
 #[derive(Clone)]
 pub struct AuthService(Arc<Inner>);
@@ -38,7 +37,14 @@ struct Inner {
 }
 struct Database {
     connection: Connection,
-    failures: HashMap<AuthPeer, VecDeque<i64>>,
+    // Per-instance session cookie name so Workers on the same host (different
+    // ports) do not overwrite each other's cookies.
+    cookie_name: String,
+    failures: HashMap<RateLimitKey, VecDeque<i64>>,
+    // Iroh endpoint ids that have authenticated with the current password keep
+    // their own rate-limit bucket; all other iroh dialers share one bucket.
+    // Mirrored in the `iroh_peers` table so a restart keeps them.
+    known_iroh_peers: HashSet<videnoa_transport::EndpointId>,
     // Ephemeral bearer verifier, guarded by the credential transaction mutex. Never serialized.
     cached_password_digest: Option<[u8; 32]>,
     // Lock-free copy of "a credential is stored" for the Host check. It is set after a credential
@@ -89,6 +95,12 @@ enum AuthPeer {
     Http(IpAddr),
     Iroh(videnoa_transport::EndpointId),
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum RateLimitKey {
+    Http(IpAddr),
+    IrohKnown(videnoa_transport::EndpointId),
+    IrohUnknown,
+}
 impl std::str::FromStr for AuthPeer {
     type Err = std::net::AddrParseError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -132,14 +144,14 @@ impl RequestContext {
         matches!(url.scheme(), "http" | "https")
             && url.origin().ascii_serialization() == format!("{}://{host}", url.scheme())
     }
-    fn cookie(&self) -> Option<&str> {
-        self.headers
-            .get(header::COOKIE)?
-            .to_str()
-            .ok()?
-            .split(';')
-            .map(str::trim)
-            .find_map(|part| part.strip_prefix(COOKIE)?.strip_prefix('='))
+    fn cookie(&self, name: &str) -> Option<&str> {
+        videnoa_protocol::cookie_value(
+            self.headers
+                .get_all(header::COOKIE)
+                .iter()
+                .map(HeaderValue::as_bytes),
+            name,
+        )
     }
 }
 enum Action {
@@ -177,7 +189,7 @@ impl IntoResponse for Reply {
 }
 
 fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 fn random_token() -> String {
     format!(
@@ -189,9 +201,12 @@ fn random_token() -> String {
 fn valid_password(value: &str) -> bool {
     !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
 }
-fn session_cookie(policy: &AuthConfig, token: &str, clear: bool) -> String {
+fn valid_cookie_scope(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn session_cookie(cookie_name: &str, policy: &AuthConfig, token: &str, clear: bool) -> String {
     format!(
-        "{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        "{cookie_name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
         if clear {
             0
         } else {
@@ -230,7 +245,9 @@ fn open_database(dir: &Path) -> anyhow::Result<(File, Connection)> {
     connection.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (token_digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, fingerprint TEXT NOT NULL,
-            created INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires INTEGER NOT NULL, idle_expires INTEGER NOT NULL, secure INTEGER NOT NULL);")?;
+            created INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires INTEGER NOT NULL, idle_expires INTEGER NOT NULL, secure INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS instance (id INTEGER PRIMARY KEY CHECK(id=1), cookie_scope TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS iroh_peers (endpoint_id BLOB PRIMARY KEY);")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -257,13 +274,58 @@ pub fn reset(dir: &Path) -> anyhow::Result<()> {
     let transaction = connection.transaction()?;
     transaction.execute("DELETE FROM credential", [])?;
     transaction.execute("DELETE FROM sessions", [])?;
+    transaction.execute("DELETE FROM iroh_peers", [])?;
     transaction.commit()?;
     Ok(())
+}
+fn load_known_iroh_peers(
+    conn: &Connection,
+) -> anyhow::Result<HashSet<videnoa_transport::EndpointId>> {
+    let mut statement = conn.prepare("SELECT endpoint_id FROM iroh_peers")?;
+    let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut peers = HashSet::new();
+    for row in rows {
+        let bytes = row?;
+        if let Some(id) = <[u8; 32]>::try_from(bytes.as_slice())
+            .ok()
+            .and_then(|bytes| videnoa_transport::EndpointId::from_bytes(&bytes).ok())
+        {
+            peers.insert(id);
+        }
+    }
+    Ok(peers)
+}
+fn load_or_create_cookie_name(conn: &Connection) -> anyhow::Result<String> {
+    let scope = match conn
+        .query_row("SELECT cookie_scope FROM instance WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        Some(scope) => {
+            anyhow::ensure!(
+                valid_cookie_scope(&scope),
+                "Invalid stored authentication instance"
+            );
+            scope
+        }
+        None => {
+            let scope = uuid::Uuid::new_v4().simple().to_string();
+            conn.execute(
+                "INSERT INTO instance (id, cookie_scope) VALUES (1, ?)",
+                [&scope],
+            )?;
+            scope
+        }
+    };
+    Ok(format!("{COOKIE_PREFIX}_{scope}"))
 }
 impl AuthService {
     pub fn open(dir: &Path, policy: AuthConfig) -> anyhow::Result<Self> {
         policy.validate()?;
         let (lock, connection) = open_database(dir)?;
+        let cookie_name = load_or_create_cookie_name(&connection)?;
+        let known_iroh_peers = load_known_iroh_peers(&connection)?;
         let stored = stored_hash(&connection)?;
         if let Some(hash) = &stored {
             let parsed = PasswordHash::new(hash)
@@ -279,7 +341,9 @@ impl AuthService {
         Ok(Self(Arc::new(Inner {
             database: Mutex::new(Database {
                 connection,
+                cookie_name,
                 failures: HashMap::new(),
+                known_iroh_peers,
                 cached_password_digest: None,
                 password_set: password_set.clone(),
                 #[cfg(test)]
@@ -385,6 +449,46 @@ struct Identity {
     idle_expires: Option<i64>,
 }
 impl Database {
+    fn rate_limit_key(&self, peer: AuthPeer) -> RateLimitKey {
+        match peer {
+            AuthPeer::Http(ip) => RateLimitKey::Http(ip),
+            AuthPeer::Iroh(id) if self.known_iroh_peers.contains(&id) => {
+                RateLimitKey::IrohKnown(id)
+            }
+            AuthPeer::Iroh(_) => RateLimitKey::IrohUnknown,
+        }
+    }
+    /// Gives `id` its own rate-limit bucket from now on, across restarts.
+    /// Returns false when it already had one.
+    fn remember_iroh_peer(&mut self, id: videnoa_transport::EndpointId) -> bool {
+        if !self.known_iroh_peers.insert(id) {
+            return false;
+        }
+        if let Err(error) = self.connection.execute(
+            "INSERT OR IGNORE INTO iroh_peers (endpoint_id) VALUES (?)",
+            [id.as_bytes().as_slice()],
+        ) {
+            tracing::warn!(%error, "could not store a known iroh peer");
+        }
+        true
+    }
+    /// Drops failures older than the 300 s window and refuses a peer that
+    /// already has five.
+    fn check_rate_limit(&mut self, peer: AuthPeer, now: i64) -> Result<(), AuthError> {
+        let key = self.rate_limit_key(peer);
+        self.failures.retain(|_, times| {
+            times.retain(|time| *time > now - 300);
+            !times.is_empty()
+        });
+        if self
+            .failures
+            .get(&key)
+            .is_some_and(|times| times.len() >= 5)
+        {
+            return Err(AuthError::RateLimited);
+        }
+        Ok(())
+    }
     fn verify(
         &mut self,
         context: &RequestContext,
@@ -393,17 +497,7 @@ impl Database {
     ) -> Result<(), AuthError> {
         let peer = context.peer.ok_or(AuthError::Unavailable)?;
         let now = Utc::now().timestamp();
-        self.failures.retain(|_, times| {
-            times.retain(|time| *time > now - 300);
-            !times.is_empty()
-        });
-        if self
-            .failures
-            .get(&peer)
-            .is_some_and(|times| times.len() >= 5)
-        {
-            return Err(AuthError::RateLimited);
-        }
+        self.check_rate_limit(peer, now)?;
         #[cfg(test)]
         {
             self.slow_verifications += 1;
@@ -414,10 +508,22 @@ impl Database {
                 .verify_password(password.as_bytes(), &parsed)
                 .is_ok()
         {
-            self.failures.remove(&peer);
+            match peer {
+                AuthPeer::Http(ip) => {
+                    self.failures.remove(&RateLimitKey::Http(ip));
+                }
+                AuthPeer::Iroh(id) => {
+                    // Move a newly recognized iroh peer to its own bucket without
+                    // clearing failures accumulated by other unknown peers.
+                    if !self.remember_iroh_peer(id) {
+                        self.failures.remove(&RateLimitKey::IrohKnown(id));
+                    }
+                }
+            }
             Ok(())
         } else {
-            self.failures.entry(peer).or_default().push_back(now);
+            let key = self.rate_limit_key(peer);
+            self.failures.entry(key).or_default().push_back(now);
             Err(AuthError::Unauthorized)
         }
     }
@@ -433,14 +539,23 @@ impl Database {
                 .ok()
                 .and_then(|s| s.strip_prefix("Bearer "))
                 .ok_or(AuthError::Unauthorized)?;
+            // Check the limiter before the cache, as the Controller does, so a
+            // limited peer cannot test guesses at SHA-256 speed.
+            if let Some(peer) = context.peer {
+                self.check_rate_limit(peer, Utc::now().timestamp())?;
+            }
             let incoming: [u8; 32] = Sha256::digest(password.as_bytes()).into();
             let cached_match = self
                 .cached_password_digest
                 .as_ref()
                 .is_some_and(|cached| bool::from(cached.ct_eq(&incoming)));
+            // Do not clear failures on a cache hit: a polling client sharing a
+            // peer address (such as behind a reverse proxy) would otherwise
+            // reset an attacker's failure window. Only full Argon2 verification
+            // clears failures, matching the Controller.
             if cached_match {
-                if let Some(peer) = context.peer {
-                    self.failures.remove(&peer);
+                if let Some(AuthPeer::Iroh(id)) = context.peer {
+                    self.remember_iroh_peer(id);
                 }
             } else {
                 self.verify(context, password, hash)?;
@@ -448,7 +563,9 @@ impl Database {
             }
             return Ok(Identity::default());
         }
-        let token = context.cookie().ok_or(AuthError::Unauthorized)?;
+        let token = context
+            .cookie(&self.cookie_name)
+            .ok_or(AuthError::Unauthorized)?;
         let token_digest = digest(token);
         type SessionRow = (String, String, i64, i64, i64, i64, bool);
         let row: Option<SessionRow> = self.connection.query_row("SELECT csrf, fingerprint, created, last_seen, expires, idle_expires, secure FROM sessions WHERE token_digest=?", [&token_digest], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
@@ -517,7 +634,7 @@ impl Database {
         )?;
         Ok(Reply {
             body: json!({"password_enabled":true,"authenticated":true,"csrf_token":csrf,"expires_at":expires,"idle_expires_at":idle_expires}),
-            cookie: Some(session_cookie(policy, &token, false)),
+            cookie: Some(session_cookie(&self.cookie_name, policy, &token, false)),
         })
     }
     fn perform(
@@ -572,7 +689,7 @@ impl Database {
                     return Err(AuthError::Invalid);
                 }
                 let hash = Argon2::default()
-                    .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+                    .hash_password(password.as_bytes())
                     .map_err(|_| AuthError::Unavailable)?
                     .to_string();
                 // Issue and credential rotation commit together, including session revocation.
@@ -580,15 +697,31 @@ impl Database {
                 let result = (|| {
                     self.connection.execute("INSERT INTO credential VALUES (1,?) ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash", [&hash])?;
                     self.connection.execute("DELETE FROM sessions", [])?;
+                    self.connection.execute("DELETE FROM iroh_peers", [])?;
+                    if let Some(AuthPeer::Iroh(id)) = context.peer {
+                        self.connection.execute(
+                            "INSERT INTO iroh_peers (endpoint_id) VALUES (?)",
+                            [id.as_bytes().as_slice()],
+                        )?;
+                    }
                     self.issue(&hash, policy)
                 })();
                 match result {
                     Ok(reply) => {
-                        self.connection.execute_batch("COMMIT")?;
+                        // A failed COMMIT can leave the transaction open, which
+                        // would block every later credential change.
+                        if let Err(error) = self.connection.execute_batch("COMMIT") {
+                            let _ = self.connection.execute_batch("ROLLBACK");
+                            return Err(error.into());
+                        }
                         self.password_set.store(true, Ordering::SeqCst);
                         self.cached_password_digest =
                             Some(Sha256::digest(password.as_bytes()).into());
                         self.failures.clear();
+                        self.known_iroh_peers.clear();
+                        if let Some(AuthPeer::Iroh(id)) = context.peer {
+                            self.known_iroh_peers.insert(id);
+                        }
                         Ok(reply)
                     }
                     Err(error) => {
@@ -608,6 +741,7 @@ impl Database {
                     let transaction = self.connection.transaction()?;
                     transaction.execute("DELETE FROM credential", [])?;
                     transaction.execute("DELETE FROM sessions", [])?;
+                    transaction.execute("DELETE FROM iroh_peers", [])?;
                     transaction.commit()
                 })();
                 if let Err(error) = result {
@@ -616,9 +750,10 @@ impl Database {
                 }
                 self.cached_password_digest = None;
                 self.failures.clear();
+                self.known_iroh_peers.clear();
                 Ok(Reply {
                     body: json!({"password_enabled":false,"authenticated":false}),
-                    cookie: Some(session_cookie(policy, "", true)),
+                    cookie: Some(session_cookie(&self.cookie_name, policy, "", true)),
                 })
             }
             Action::Logout => {
@@ -627,13 +762,13 @@ impl Database {
                 } else if !context.same_origin() {
                     return Err(AuthError::Forbidden);
                 }
-                if let Some(token) = context.cookie() {
+                if let Some(token) = context.cookie(&self.cookie_name) {
                     self.connection
                         .execute("DELETE FROM sessions WHERE token_digest=?", [digest(token)])?;
                 }
                 Ok(Reply {
                     body: json!({"logged_out":true}),
-                    cookie: Some(session_cookie(policy, "", true)),
+                    cookie: Some(session_cookie(&self.cookie_name, policy, "", true)),
                 })
             }
         }
@@ -829,6 +964,9 @@ pub(super) async fn disable(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(error) = state.refuse_through_iroh(peer.as_ref().map(|v| v.0 .0)) {
+        return error.into_response();
+    }
     let _settings = state.inner.settings_lock.lock().await;
     let context = RequestContext::new(headers, peer.map(|v| v.0), &state);
     let result = async {

@@ -47,8 +47,16 @@ export function TasksPage({ apiClient }: TasksPageProps) {
     persistTaskQuery(window.localStorage, query)
   }, [query])
 
+  // The search the debounce below last committed. Only a change from elsewhere
+  // (such as a reset) is copied back into the box: copying the debounce's own
+  // commit back would overwrite a keystroke typed in the meantime.
+  const committedSearch = useRef(query.search)
   useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(query.search), 0)
+    if (query.search === committedSearch.current) return
+    const timer = window.setTimeout(() => {
+      committedSearch.current = query.search
+      setSearch(query.search)
+    }, 0)
     return () => window.clearTimeout(timer)
   }, [query.search])
   const updateQuery = useCallback(
@@ -60,7 +68,10 @@ export function TasksPage({ apiClient }: TasksPageProps) {
 
   useEffect(() => {
     if (search === query.search) return
-    const timer = window.setTimeout(() => updateQuery({ search, offset: 0 }), 300)
+    const timer = window.setTimeout(() => {
+      committedSearch.current = search
+      updateQuery({ search, offset: 0 })
+    }, 300)
     return () => window.clearTimeout(timer)
   }, [query.search, search, updateQuery])
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { formatRelative } from "./format"
+import { formatDuration, formatRelative } from "./format"
 
 const now = Date.parse("2030-06-01T12:00:00Z")
 
@@ -49,5 +49,16 @@ describe("relative time", () => {
   it("returns a placeholder for absent and unparseable values", () => {
     expect(formatRelative(null, now)).toBe("--")
     expect(formatRelative("not-a-date", now)).toBe("--")
+  })
+})
+
+describe("duration formatting", () => {
+  it("rounds total seconds before splitting minutes and seconds", () => {
+    expect(formatDuration(null)).toBe("--")
+    expect(formatDuration(0)).toBe("0s")
+    expect(formatDuration(59.4)).toBe("59s")
+    expect(formatDuration(59.6)).toBe("1m 0s")
+    expect(formatDuration(119.6)).toBe("2m 0s")
+    expect(formatDuration(125.4)).toBe("2m 5s")
   })
 })

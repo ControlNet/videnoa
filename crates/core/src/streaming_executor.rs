@@ -57,15 +57,24 @@ impl IndexedFrame {
     }
 }
 
+/// What [`FrameSink::finish_unless_cancelled`] did with the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkFinish {
+    Published,
+    /// A cancel arrived before the output was published.
+    Discarded,
+}
+
 pub trait FrameSink: Send + 'static {
     fn write_frame(&mut self, frame: &Frame) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
 
     /// [`finish`](Self::finish), except that a sink which publishes its
     /// output discards it instead if `cancelled` is set by then.
-    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+    fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
         let _ = cancelled;
-        self.finish()
+        self.finish()?;
+        Ok(SinkFinish::Published)
     }
 
     /// Takes back a frame after [`write_frame`](Self::write_frame) so the sink
@@ -304,6 +313,7 @@ impl StreamingExecutor {
         // A failed stage closes its output before it reports, so the encoder
         // cannot tell a truncated input from a complete one. Only now, with
         // every stage joined, is it known whether the output is whole.
+        let mut published = false;
         if let Some(mut encoder) = encoder {
             let complete = first_error.is_none() && !cancel_state.load(Ordering::SeqCst);
             // A cancel can still arrive while the output is finalized.
@@ -317,12 +327,12 @@ impl StreamingExecutor {
                     // Dropping discards the partial output instead of
                     // publishing it.
                     drop(encoder);
-                    Ok(())
+                    Ok(SinkFinish::Discarded)
                 }
             })
             .await;
             match finished {
-                Ok(Ok(())) => {}
+                Ok(Ok(outcome)) => published = outcome == SinkFinish::Published,
                 Ok(Err(error)) => first_error = Some(error),
                 Err(join_error) => {
                     first_error = Some(anyhow!("streaming task panicked: {join_error}"))
@@ -331,8 +341,9 @@ impl StreamingExecutor {
         }
 
         // Read before stopping the watcher: a cancel that arrives from here on
-        // finds the output already finalized.
-        let cancelled = cancelled_externally.load(Ordering::SeqCst);
+        // finds the output already finalized. A cancel that arrived after the
+        // output was published came too late to stop the job.
+        let cancelled = cancelled_externally.load(Ordering::SeqCst) && !published;
         signal_cancel(&cancel_state, &cancel_tx);
         external_cancel_handle.abort();
         if let Err(join_error) = external_cancel_handle.await {
@@ -1346,6 +1357,80 @@ mod tests {
         assert!(is_cancellation(&error), "unexpected error: {error:#}");
         assert_eq!(state.written_count(), 0);
         assert_eq!(state.finished_count(), 0);
+    }
+
+    /// A sink whose job is cancelled while it finalizes: before it would
+    /// publish when `publish_first` is false, right after publishing otherwise.
+    struct LateCancelSink {
+        cancel: watch::Sender<bool>,
+        publish_first: bool,
+        published: Arc<AtomicBool>,
+    }
+
+    impl LateCancelSink {
+        /// Sends the cancel and waits until the pipeline has seen it.
+        fn cancel_and_wait(&self, cancelled: &AtomicBool) {
+            self.cancel.send_replace(true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancelled.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "cancel was not seen");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    impl FrameSink for LateCancelSink {
+        fn write_frame(&mut self, _frame: &Frame) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            self.published.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn finish_unless_cancelled(&mut self, cancelled: &AtomicBool) -> Result<SinkFinish> {
+            if self.publish_first {
+                self.finish()?;
+                self.cancel_and_wait(cancelled);
+                return Ok(SinkFinish::Published);
+            }
+            self.cancel_and_wait(cancelled);
+            Ok(SinkFinish::Discarded)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_after_the_output_is_published_reports_success() {
+        for publish_first in [true, false] {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let published = Arc::new(AtomicBool::new(false));
+            let sink = LateCancelSink {
+                cancel: cancel_tx,
+                publish_first,
+                published: Arc::clone(&published),
+            };
+
+            let result = StreamingExecutor::new(2)
+                .execute_pipeline(
+                    (0_u8..3).map(sample_frame).map(Ok),
+                    Vec::new(),
+                    sink,
+                    Some(3),
+                    cancel_rx,
+                    None,
+                )
+                .await;
+
+            assert_eq!(published.load(Ordering::SeqCst), publish_first);
+            match result {
+                Ok(()) => assert!(publish_first, "a discarded output must report the cancel"),
+                Err(error) => {
+                    assert!(!publish_first, "a published output is a success: {error:#}");
+                    assert!(is_cancellation(&error), "unexpected error: {error:#}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

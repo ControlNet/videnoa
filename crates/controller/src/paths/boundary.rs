@@ -110,16 +110,39 @@ fn reserved(path: &Path, boundary: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let path = windows_spelling(path);
-        let boundary = windows_spelling(boundary);
-        path == boundary
-            || path
-                .strip_prefix(&boundary)
-                .is_some_and(|suffix| suffix.starts_with('/'))
+        windows_reserved(path, boundary)
     }
 }
 
-#[cfg(windows)]
+pub(crate) fn path_contains(parent: &Path, child: &Path) -> bool {
+    reserved(child, parent)
+}
+
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+    #[cfg(windows)]
+    {
+        windows_spelling(left) == windows_spelling(right)
+    }
+}
+
+/// Compares Windows paths case-insensitively and with either separator. A drive root
+/// such as `D:\` already ends in a separator and reserves the whole drive. Pure string
+/// work, so Linux tests exercise it too.
+#[cfg(any(windows, test))]
+fn windows_reserved(path: &Path, boundary: &Path) -> bool {
+    let path = windows_spelling(path);
+    let boundary = windows_spelling(boundary);
+    path == boundary
+        || path
+            .strip_prefix(&boundary)
+            .is_some_and(|suffix| boundary.ends_with('/') || suffix.starts_with('/'))
+}
+
+#[cfg(any(windows, test))]
 fn windows_spelling(path: &Path) -> String {
     let spelling = path.to_string_lossy().replace('\\', "/").to_lowercase();
     if let Some(unc) = spelling.strip_prefix("//?/unc/") {
@@ -132,13 +155,15 @@ fn windows_spelling(path: &Path) -> String {
     }
 }
 
+/// Turns a verbatim Windows path from `canonicalize` (`\\?\D:\x`, `\\?\UNC\s\x`) back into
+/// its plain spelling. Other paths, and every path on other platforms, stay unchanged.
 #[cfg(not(windows))]
-fn normalize_resolved(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_resolved(path: PathBuf) -> PathBuf {
     path
 }
 
 #[cfg(windows)]
-fn normalize_resolved(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize_resolved(path: PathBuf) -> PathBuf {
     use std::path::Prefix;
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
@@ -153,4 +178,37 @@ fn normalize_resolved(path: PathBuf) -> PathBuf {
         result.push(component.as_os_str());
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::windows_reserved;
+
+    #[test]
+    fn windows_drive_root_boundary_reserves_every_path_on_the_drive() {
+        for (path, boundary) in [
+            (r"D:\controller.sqlite3", r"\\?\D:\"),
+            (r"d:\data\x", r"D:\"),
+            (r"D:\data\x", r"D:\data"),
+            (r"D:\data", r"\\?\D:\data"),
+            (r"\\server\share\data\x", r"\\?\UNC\server\share\data"),
+        ] {
+            assert!(
+                windows_reserved(Path::new(path), Path::new(boundary)),
+                "{path} in {boundary}"
+            );
+        }
+        for (path, boundary) in [
+            (r"D:\data2\x", r"D:\data"),
+            (r"E:\controller.sqlite3", r"\\?\D:\"),
+            (r"D:\media", r"D:\data"),
+        ] {
+            assert!(
+                !windows_reserved(Path::new(path), Path::new(boundary)),
+                "{path} outside {boundary}"
+            );
+        }
+    }
 }

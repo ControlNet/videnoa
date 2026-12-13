@@ -147,10 +147,11 @@ impl AppState {
             let stopped = stop.clone();
             let router = api_router(self.clone());
             let task = tokio::spawn(async move {
-                tokio::select! {
-                    _ = stopped.cancelled() => {},
-                    _ = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()) => {},
-                }
+                let _ = super::http_server::HttpServer::new(listener, router)
+                    .serve_with_graceful_shutdown(async move {
+                        stopped.cancelled().await;
+                    })
+                    .await;
             });
             tracing::info!(
                 endpoint_id = %server.id(),
@@ -162,9 +163,25 @@ impl AppState {
             runtime.api_stop = Some(stop);
             runtime.api_task = Some(task);
             anyhow::Ok(())
-        }.await;
+        }
+        .await;
         runtime.error = result.as_ref().err().map(ToString::to_string);
         result
+    }
+
+    /// Refuses a request that arrived through the iroh tunnel. Settings changes
+    /// and password removal can stop iroh, which would cut the tunnel carrying
+    /// the request before it is answered.
+    pub(super) fn refuse_through_iroh(
+        &self,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<(), AppError> {
+        if peer.is_some_and(|peer| self.inner.iroh.peers.get(peer).is_some()) {
+            return Err(AppError::Forbidden(
+                "change this from the worker itself, not through iroh".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn shutdown_iroh(&self) {

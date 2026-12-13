@@ -1,12 +1,14 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{CancelReason, CancelRequest, Job, JobStatus, PipelineGraph, ProgressUpdate};
 
@@ -21,11 +23,46 @@ pub(crate) use idempotency::{IdempotentJobClaim, IdempotentJobLookup};
 ///    before versioning (version 0) reach it through the original idempotent
 ///    `CREATE TABLE IF NOT EXISTS` and column probing.
 /// 2. `cancel_requested_at` and `cancel_reason`.
+/// 3. `job_staged_files` tracking runtime output and staged file paths for
+///    interrupted-job cleanup.
+/// 4. `dir_dev` and `dir_ino` on `job_staged_files` so startup cleanup can
+///    verify the target volume/directory identity before clearing records.
 ///
 /// A database with a higher version came from a newer build and is refused,
 /// so a downgrade cannot rewrite rows it does not understand.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
+const PENDING_TERMINAL_DIR: &str = "pending_terminal";
 
+/// Identifies the filesystem volume and directory inode where a staged output
+/// was created, allowing startup cleanup to distinguish a genuinely cleaned
+/// directory from an unmounted mountpoint's empty underlying directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedDirIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedStagedFile {
+    pub job_id: String,
+    pub path: PathBuf,
+    pub dir_identity: Option<StagedDirIdentity>,
+}
+
+/// Durable fallback record written when a finished job's SQLite terminal
+/// update fails, replayed on startup before interrupted running jobs are
+/// reconciled to `cancelled`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingTerminalTransition {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub completed_at: DateTime<Utc>,
+    pub error: Option<String>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub cancel_reason: Option<CancelReason>,
+}
+
+pub(super) const STATUS_ADMITTING: &str = "admitting";
 const STATUS_QUEUED: &str = "queued";
 const STATUS_RUNNING: &str = "running";
 const STATUS_COMPLETED: &str = "completed";
@@ -53,6 +90,7 @@ struct PersistedJobRow {
 #[derive(Debug, Clone)]
 pub(crate) struct JobsPersistence {
     db_path: PathBuf,
+    pending_terminal_dir: PathBuf,
     /// One connection for the life of the store. A connection per operation
     /// made every write also checkpoint and delete the WAL when it closed,
     /// several extra fsyncs and file creations per job transition.
@@ -69,6 +107,7 @@ impl JobsPersistence {
         })?;
 
         let db_path = data_dir.join("jobs.db");
+        let pending_terminal_dir = data_dir.join(PENDING_TERMINAL_DIR);
         let connection = Connection::open(&db_path)
             .with_context(|| format!("failed to open jobs db: {}", db_path.display()))?;
         connection
@@ -76,6 +115,7 @@ impl JobsPersistence {
             .context("failed to set jobs db busy timeout")?;
         let persistence = Self {
             db_path,
+            pending_terminal_dir,
             connection: Arc::new(Mutex::new(connection)),
         };
         persistence.initialize_schema()?;
@@ -86,47 +126,294 @@ impl JobsPersistence {
         &self.db_path
     }
 
+    pub(crate) fn pending_terminal_sidecar_path(&self, job_id: &str) -> PathBuf {
+        self.pending_terminal_dir.join(format!("{job_id}.json"))
+    }
+
+    /// Writes an atomic, synced fallback record for a terminal transition that
+    /// could not be committed to `jobs.db`, so a crash before retry succeeds
+    /// still recovers the terminal outcome on the next start.
+    pub(crate) fn write_pending_terminal_sidecar(
+        &self,
+        pending: &PendingTerminalTransition,
+    ) -> Result<()> {
+        std::fs::create_dir_all(&self.pending_terminal_dir).with_context(|| {
+            format!(
+                "failed to create pending terminal directory: {}",
+                self.pending_terminal_dir.display()
+            )
+        })?;
+        let bytes =
+            serde_json::to_vec(pending).context("failed to serialize pending terminal record")?;
+        let prefix = format!(".{}.", pending.job_id);
+        let mut builder = tempfile::Builder::new();
+        // Default `tempfile` permissions keep pending terminal records private (0600 on Unix).
+        builder.prefix(&prefix).suffix(".videnoa-pending");
+        let mut staged = builder
+            .tempfile_in(&self.pending_terminal_dir)
+            .with_context(|| {
+                format!(
+                    "failed to stage pending terminal record in {}",
+                    self.pending_terminal_dir.display()
+                )
+            })?;
+        staged
+            .write_all(&bytes)
+            .context("failed to write pending terminal record")?;
+        staged
+            .as_file()
+            .sync_all()
+            .context("failed to sync pending terminal record")?;
+        let target = self.pending_terminal_sidecar_path(&pending.job_id);
+        staged
+            .persist(&target)
+            .map_err(|err| err.error)
+            .with_context(|| {
+                format!(
+                    "failed to persist pending terminal record {}",
+                    target.display()
+                )
+            })?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.pending_terminal_dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_pending_terminal_sidecar(&self, job_id: &str) {
+        let path = self.pending_terminal_sidecar_path(job_id);
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    job_id = %job_id,
+                    path = %path.display(),
+                    %error,
+                    "Failed to remove pending terminal sidecar"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn upsert_job(&self, job: &Job) -> Result<()> {
         let row = Self::row_from_job(job)?;
         self.with_connection(|conn| self.upsert_row(conn, &row))
+    }
+
+    /// Inserts a newly admitted job in the pre-acceptance `admitting` state
+    /// until [`Self::activate_admitted_jobs`] promotes it alongside runtime
+    /// publication.
+    pub(crate) fn insert_admitting_job(&self, job: &Job) -> Result<()> {
+        let row = Self::row_from_job(job)?;
+        let updated_at = Utc::now().to_rfc3339();
+        self.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, status, workflow_json, created_at, started_at, completed_at,
+                    progress_json, error, params_json, workflow_name, workflow_source,
+                    rerun_of_job_id, updated_at, cancel_requested_at, cancel_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    row.id,
+                    STATUS_ADMITTING,
+                    row.workflow_json,
+                    row.created_at.to_rfc3339(),
+                    row.started_at.map(|ts| ts.to_rfc3339()),
+                    row.completed_at.map(|ts| ts.to_rfc3339()),
+                    row.progress_json,
+                    row.error,
+                    row.params_json,
+                    row.workflow_name,
+                    row.workflow_source,
+                    row.rerun_of_job_id,
+                    updated_at,
+                    row.cancel_requested_at.map(|ts| ts.to_rfc3339()),
+                    row.cancel_reason.map(cancel_reason_to_str),
+                ],
+            )
+            .with_context(|| format!("failed to insert admitting job {}", row.id))?;
+            Ok(())
+        })
+    }
+
+    /// Atomically promotes `admitting` job rows to `queued` right as they are
+    /// accepted into runtime state.
+    pub(crate) fn activate_admitted_jobs(&self, job_ids: &[String]) -> Result<()> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = Utc::now().to_rfc3339();
+            for job_id in job_ids {
+                let updated = tx
+                    .execute(
+                        "UPDATE jobs SET status = ?2, updated_at = ?3
+                         WHERE id = ?1 AND status = ?4",
+                        params![job_id, STATUS_QUEUED, now, STATUS_ADMITTING],
+                    )
+                    .with_context(|| format!("failed to activate admitted job {job_id}"))?;
+                if updated != 1 {
+                    bail!("admitted job {job_id} disappeared before activation");
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// A late executor snapshot must not resurrect a deleted history row.
     pub(crate) fn update_job(&self, job: &Job) -> Result<()> {
         let row = Self::row_from_job(job)?;
         self.with_connection(|conn| {
+            let now = Utc::now().to_rfc3339();
+            if row.status.is_terminal() {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE jobs SET status = ?2, started_at = ?3, completed_at = ?4,
+                     progress_json = ?5, error = ?6, updated_at = ?7,
+                     cancel_requested_at = ?8, cancel_reason = ?9 WHERE id = ?1",
+                    params![
+                        row.id,
+                        status_to_str(row.status),
+                        row.started_at.map(|ts| ts.to_rfc3339()),
+                        row.completed_at.map(|ts| ts.to_rfc3339()),
+                        row.progress_json,
+                        row.error,
+                        now,
+                        row.cancel_requested_at.map(|ts| ts.to_rfc3339()),
+                        row.cancel_reason.map(cancel_reason_to_str),
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM job_staged_files WHERE job_id = ?1",
+                    params![row.id],
+                )?;
+                tx.commit()?;
+            } else {
+                conn.execute(
+                    "UPDATE jobs SET status = ?2, started_at = ?3, completed_at = ?4,
+                     progress_json = ?5, error = ?6, updated_at = ?7,
+                     cancel_requested_at = COALESCE(cancel_requested_at, ?8),
+                     cancel_reason = COALESCE(cancel_reason, ?9)
+                     WHERE id = ?1 AND status IN ('queued', 'running')",
+                    params![
+                        row.id,
+                        status_to_str(row.status),
+                        row.started_at.map(|ts| ts.to_rfc3339()),
+                        row.completed_at.map(|ts| ts.to_rfc3339()),
+                        row.progress_json,
+                        row.error,
+                        now,
+                        row.cancel_requested_at.map(|ts| ts.to_rfc3339()),
+                        row.cancel_reason.map(cancel_reason_to_str),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn record_staged_file(&self, job_id: &str, path: &Path) -> Result<()> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let resolved = if path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let dir_identity = capture_parent_dir_identity(&resolved);
+        let dir_dev = dir_identity.map(|id| id.dev as i64);
+        let dir_ino = dir_identity.map(|id| id.ino as i64);
+        let encoded = resolved.to_string_lossy();
+        self.with_connection(|conn| {
             conn.execute(
-                "UPDATE jobs SET status = ?2, started_at = ?3, completed_at = ?4,
-                 progress_json = ?5, error = ?6, updated_at = ?7,
-                 cancel_requested_at = ?8, cancel_reason = ?9 WHERE id = ?1",
-                params![
-                    row.id,
-                    status_to_str(row.status),
-                    row.started_at.map(|ts| ts.to_rfc3339()),
-                    row.completed_at.map(|ts| ts.to_rfc3339()),
-                    row.progress_json,
-                    row.error,
-                    Utc::now().to_rfc3339(),
-                    row.cancel_requested_at.map(|ts| ts.to_rfc3339()),
-                    row.cancel_reason.map(cancel_reason_to_str),
-                ],
+                "INSERT INTO job_staged_files (job_id, path, dir_dev, dir_ino)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(job_id, path) DO UPDATE SET
+                     dir_dev = COALESCE(excluded.dir_dev, job_staged_files.dir_dev),
+                     dir_ino = COALESCE(excluded.dir_ino, job_staged_files.dir_ino)",
+                params![job_id, encoded.as_ref(), dir_dev, dir_ino],
+            )
+            .with_context(|| {
+                format!(
+                    "failed to record staged output path {} for job {job_id}",
+                    resolved.display()
+                )
+            })?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn list_staged_file_records(&self) -> Result<Vec<RecordedStagedFile>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT job_id, path, dir_dev, dir_ino
+                 FROM job_staged_files
+                 ORDER BY job_id ASC, path ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let job_id: String = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let dir_dev: Option<i64> = row.get(2)?;
+                    let dir_ino: Option<i64> = row.get(3)?;
+                    let dir_identity = dir_dev.zip(dir_ino).map(|(dev, ino)| StagedDirIdentity {
+                        dev: dev as u64,
+                        ino: ino as u64,
+                    });
+                    Ok(RecordedStagedFile {
+                        job_id,
+                        path: PathBuf::from(path),
+                        dir_identity,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_staged_files(&self) -> Result<Vec<(String, PathBuf)>> {
+        Ok(self
+            .list_staged_file_records()?
+            .into_iter()
+            .map(|record| (record.job_id, record.path))
+            .collect())
+    }
+
+    pub(crate) fn remove_staged_file_record(&self, job_id: &str, path: &Path) -> Result<()> {
+        let encoded = path.to_string_lossy();
+        self.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM job_staged_files WHERE job_id = ?1 AND path = ?2",
+                params![job_id, encoded.as_ref()],
             )?;
             Ok(())
         })
     }
 
-    /// Records a cancel request without touching the job's other columns, so
-    /// it can be written after the job's lock is released without
-    /// overwriting a newer status.
+    /// Records a cancel request on an active (`queued` or `running`) job row
+    /// without touching its status or overwriting an earlier cancel reason.
+    ///
+    /// Returns `true` when an active uncancelled row was updated, or `false`
+    /// when the row was already terminal, already carried a cancel request, or
+    /// did not exist.
     pub(crate) fn record_cancel_request(
         &self,
         job_id: &str,
         request: &CancelRequest,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.with_connection(|conn| {
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE jobs SET cancel_requested_at = ?2, cancel_reason = ?3, updated_at = ?4
-                 WHERE id = ?1",
+                 WHERE id = ?1
+                   AND status IN ('queued', 'running')
+                   AND cancel_requested_at IS NULL",
                 params![
                     job_id,
                     request.requested_at.to_rfc3339(),
@@ -134,7 +421,7 @@ impl JobsPersistence {
                     Utc::now().to_rfc3339(),
                 ],
             )?;
-            Ok(())
+            Ok(updated > 0)
         })
     }
 
@@ -158,6 +445,23 @@ impl JobsPersistence {
     /// behind.
     pub(crate) fn load_jobs_for_startup_with_interrupted(&self) -> Result<(Vec<Job>, Vec<String>)> {
         self.with_connection(|conn| {
+            // Drop any pre-acceptance `admitting` rows whose creator process crashed
+            // before publishing a receipt or spawning an executor.
+            conn.execute(
+                "DELETE FROM jobs WHERE status = ?1",
+                params![STATUS_ADMITTING],
+            )
+            .context("failed to purge uncommitted admitting jobs at startup")?;
+
+            let replayed = self.replay_pending_terminal_sidecars(conn)?;
+            if replayed > 0 {
+                info!(
+                    replayed,
+                    dir = %self.pending_terminal_dir.display(),
+                    "Replayed pending terminal job transitions from sidecar records"
+                );
+            }
+
             let mut stmt = conn.prepare(
                 "SELECT
                     id,
@@ -367,13 +671,161 @@ impl JobsPersistence {
         })
     }
 
+    fn replay_pending_terminal_sidecars(&self, conn: &mut Connection) -> Result<usize> {
+        if !self.pending_terminal_dir.exists() {
+            return Ok(0);
+        }
+        let entries = std::fs::read_dir(&self.pending_terminal_dir).with_context(|| {
+            format!(
+                "failed to read pending terminal directory {}",
+                self.pending_terminal_dir.display()
+            )
+        })?;
+        let mut sidecar_paths = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!(
+                    "failed to inspect entry in {}",
+                    self.pending_terminal_dir.display()
+                )
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                if name.ends_with(".videnoa-pending") {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                sidecar_paths.push(path);
+            }
+        }
+        sidecar_paths.sort();
+
+        let mut replayed = 0;
+        for path in sidecar_paths {
+            let raw = match std::fs::read(&path) {
+                Ok(raw) => raw,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to read pending terminal sidecar {}", path.display())
+                    });
+                }
+            };
+            let pending: PendingTerminalTransition = match serde_json::from_slice(&raw) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    warn!(
+                        path = %path.display(),
+                        %error,
+                        "Skipping malformed pending terminal sidecar"
+                    );
+                    continue;
+                }
+            };
+            if !pending.status.is_terminal() {
+                warn!(
+                    job_id = %pending.job_id,
+                    status = ?pending.status,
+                    path = %path.display(),
+                    "Skipping non-terminal sidecar record"
+                );
+                continue;
+            }
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = tx
+                .execute(
+                    "UPDATE jobs SET
+                        status = ?2,
+                        completed_at = ?3,
+                        error = ?4,
+                        updated_at = ?5,
+                        cancel_requested_at = ?6,
+                        cancel_reason = ?7
+                     WHERE id = ?1",
+                    params![
+                        pending.job_id,
+                        status_to_str(pending.status),
+                        pending.completed_at.to_rfc3339(),
+                        pending.error,
+                        Utc::now().to_rfc3339(),
+                        pending.cancel_requested_at.map(|ts| ts.to_rfc3339()),
+                        pending.cancel_reason.map(cancel_reason_to_str),
+                    ],
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to replay pending terminal transition for job {}",
+                        pending.job_id
+                    )
+                })?;
+            tx.execute(
+                "DELETE FROM job_staged_files WHERE job_id = ?1",
+                params![pending.job_id],
+            )?;
+            tx.commit()?;
+            if updated > 0 {
+                replayed += 1;
+            }
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        path = %path.display(),
+                        %error,
+                        "Failed to remove replayed pending terminal sidecar"
+                    );
+                }
+            }
+        }
+        Ok(replayed)
+    }
+
     pub(crate) fn delete_job(&self, job_id: &str) -> Result<usize> {
-        self.with_connection(|conn| {
-            let deleted_rows = conn
+        let deleted_rows = self.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted_rows = tx
                 .execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
                 .with_context(|| format!("failed to delete persisted job {job_id}"))?;
+            tx.execute(
+                "DELETE FROM job_staged_files WHERE job_id = ?1",
+                params![job_id],
+            )?;
+            tx.commit()?;
             Ok(deleted_rows)
-        })
+        })?;
+        self.remove_pending_terminal_sidecar(job_id);
+        Ok(deleted_rows)
+    }
+
+    /// Removes a persisted row that is not present in runtime `jobs`, refusing
+    /// to touch pre-acceptance `admitting` rows that are currently in flight.
+    pub(crate) fn delete_unloaded_job(&self, job_id: &str) -> Result<usize> {
+        let deleted_rows = self.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted_rows = tx
+                .execute(
+                    "DELETE FROM jobs WHERE id = ?1 AND status != ?2",
+                    params![job_id, STATUS_ADMITTING],
+                )
+                .with_context(|| format!("failed to delete unloaded job {job_id}"))?;
+            if deleted_rows > 0 {
+                tx.execute(
+                    "DELETE FROM job_staged_files WHERE job_id = ?1",
+                    params![job_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(deleted_rows)
+        })?;
+        if deleted_rows > 0 {
+            self.remove_pending_terminal_sidecar(job_id);
+        }
+        Ok(deleted_rows)
     }
 
     fn initialize_schema(&self) -> Result<()> {
@@ -401,6 +853,22 @@ impl JobsPersistence {
                 Self::migrate_to_v2(&transaction).with_context(|| {
                     format!(
                         "failed to migrate jobs db to schema version 2: {}",
+                        self.db_path.display()
+                    )
+                })?;
+            }
+            if version < 3 {
+                Self::migrate_to_v3(&transaction).with_context(|| {
+                    format!(
+                        "failed to migrate jobs db to schema version 3: {}",
+                        self.db_path.display()
+                    )
+                })?;
+            }
+            if version < 4 {
+                Self::migrate_to_v4(&transaction).with_context(|| {
+                    format!(
+                        "failed to migrate jobs db to schema version 4: {}",
                         self.db_path.display()
                     )
                 })?;
@@ -457,6 +925,38 @@ impl JobsPersistence {
             }
         }
         transaction.execute_batch("PRAGMA user_version = 2;")?;
+        Ok(())
+    }
+
+    fn migrate_to_v3(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS job_staged_files (
+                job_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (job_id, path)
+             );
+             CREATE INDEX IF NOT EXISTS idx_job_staged_files_job_id
+                 ON job_staged_files(job_id);
+             PRAGMA user_version = 3;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_to_v4(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        let mut statement = transaction.prepare("PRAGMA table_info(job_staged_files)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for column in ["dir_dev", "dir_ino"] {
+            if !columns.iter().any(|existing| existing == column) {
+                transaction.execute(
+                    &format!("ALTER TABLE job_staged_files ADD COLUMN {column} INTEGER"),
+                    [],
+                )?;
+            }
+        }
+        transaction.execute_batch("PRAGMA user_version = 4;")?;
         Ok(())
     }
 
@@ -634,4 +1134,30 @@ fn startup_reconciliation_error(
         }
         _ => base,
     }
+}
+
+pub(crate) fn capture_parent_dir_identity(path: &Path) -> Option<StagedDirIdentity> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    capture_dir_identity(dir)
+}
+
+#[cfg(unix)]
+pub(crate) fn capture_dir_identity(dir: &Path) -> Option<StagedDirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(dir).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    Some(StagedDirIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn capture_dir_identity(_dir: &Path) -> Option<StagedDirIdentity> {
+    None
 }

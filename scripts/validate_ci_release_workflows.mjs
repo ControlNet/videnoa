@@ -2,6 +2,7 @@
 
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import {
 	loadWorkflow,
 	WorkflowContractError,
@@ -10,7 +11,7 @@ import { validateReleaseWorkflow } from "./workflow_contracts/release.mjs";
 import { validateUnitWorkflow } from "./workflow_contracts/unittest.mjs";
 
 const repoRoot = path.resolve(
-	path.dirname(new URL(import.meta.url).pathname),
+	path.dirname(fileURLToPath(import.meta.url)),
 	"..",
 );
 
@@ -30,7 +31,7 @@ export function validateRepositoryWorkflows(root = repoRoot) {
 	);
 }
 
-if (process.argv[1] === new URL(import.meta.url).pathname) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	validateRepositoryWorkflows();
 	console.log("[workflow-contracts] CI and release workflow contracts passed");
 }

@@ -11,7 +11,7 @@ use petgraph::stable_graph::NodeIndex;
 use crate::compile::{resolve_video_topology, CompileContext, DecoderResult};
 use crate::frame_pool::FramePool;
 use crate::graph::PipelineGraph;
-use crate::node::{ExecutionContext, FrameProcessor, Node, PortDefinition};
+use crate::node::{ExecutionContext, FrameProcessor, Node, PortDefinition, StagedOutputHook};
 use crate::registry::NodeRegistry;
 use crate::streaming_executor::{FrameInterpolator, FrameSink, PipelineStage};
 use crate::types::{Frame, PortData, PortType};
@@ -26,7 +26,7 @@ use crate::nodes::frame_interpolation::{
 use crate::nodes::rescale::rescaled_dimensions;
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::nodes::super_res::{SuperResNode, SuperResOutputMode, SuperResPostprocess};
-use crate::nodes::video_input::{extract_metadata, run_ffprobe, VideoDecoder};
+use crate::nodes::video_input::{extract_metadata, fps_to_rational, run_ffprobe, VideoDecoder};
 use crate::nodes::video_output::{
     compatible_pixel_format, default_pixel_format_for_codec, optional_positive_dimension,
     EncoderConfig, OutputScale, VideoEncoder,
@@ -179,6 +179,7 @@ pub struct VideoCompileContext {
     previous_node_type: RefCell<Option<String>>,
     accumulated_stages: RefCell<Vec<PipelineStage>>,
     source_path: RefCell<Option<PathBuf>>,
+    source_start_time: Cell<Option<f64>>,
     pending_superres_emit_tensor: RefCell<Option<Arc<AtomicBool>>>,
     pending_superres_direct_rgb: RefCell<Option<Arc<AtomicBool>>>,
     previous_superres_fp16: Cell<bool>,
@@ -186,6 +187,11 @@ pub struct VideoCompileContext {
     pending_fi_emit_tensor: RefCell<Option<Arc<AtomicBool>>>,
     /// Trailing Resize/Rescale nodes, applied by the encoder after `output_width/height`.
     output_scales: RefCell<Vec<OutputScale>>,
+    /// The job whose staged output files encoders create; see
+    /// [`EncoderConfig::staging_owner`].
+    staging_owner: Option<String>,
+    /// Hook invoked before/as staged output files are created.
+    staged_output_hook: RefCell<Option<StagedOutputHook>>,
     /// Bit depth of the frames reaching the encoder (8 or 16).
     pipe_bit_depth: Cell<u8>,
     trt_cache_dir: PathBuf,
@@ -215,6 +221,10 @@ impl Drop for VideoCompileContext {
     }
 }
 
+/// Largest output width or height a SuperResolution stage may produce at
+/// compile time, matching `MAX_RESCALED_SIDE` in `nodes/rescale.rs`.
+const MAX_SUPERRES_OUTPUT_SIDE: u32 = 16384;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SuperResDimensions {
     input_width: u32,
@@ -224,13 +234,30 @@ struct SuperResDimensions {
 }
 
 impl SuperResDimensions {
-    fn new(input_width: u32, input_height: u32, scale: u32) -> Self {
-        Self {
+    fn new(input_width: u32, input_height: u32, scale: u32) -> Result<Self> {
+        if input_width == 0 || input_height == 0 {
+            bail!("output resolution is not initialized");
+        }
+        if scale == 0 {
+            bail!("scale must be positive, got 0");
+        }
+        let output_width = u64::from(input_width) * u64::from(scale);
+        let output_height = u64::from(input_height) * u64::from(scale);
+        if output_width > u64::from(MAX_SUPERRES_OUTPUT_SIDE)
+            || output_height > u64::from(MAX_SUPERRES_OUTPUT_SIDE)
+        {
+            bail!(
+                "SuperResolution output dimensions {output_width}x{output_height} \
+                 from {input_width}x{input_height} at scale {scale} exceed \
+                 {MAX_SUPERRES_OUTPUT_SIDE} pixels per side"
+            );
+        }
+        Ok(Self {
             input_width,
             input_height,
-            output_width: input_width.saturating_mul(scale),
-            output_height: input_height.saturating_mul(scale),
-        }
+            output_width: output_width as u32,
+            output_height: output_height as u32,
+        })
     }
 }
 
@@ -240,17 +267,35 @@ impl VideoCompileContext {
         inputs: &HashMap<String, PortData>,
         outputs: &HashMap<String, PortData>,
     ) -> Result<EncoderConfig> {
-        let source_path = self
-            .source_path
-            .borrow()
-            .clone()
-            .ok_or_else(|| anyhow!("source path is unavailable in compile context"))?;
+        let decoder_source_path = self.source_path.borrow().clone();
+        let source_path = match inputs.get("source_path") {
+            Some(PortData::Path(path)) => path.clone(),
+            Some(_) => bail!("VideoOutput input 'source_path' must be Path"),
+            None => decoder_source_path
+                .clone()
+                .ok_or_else(|| anyhow!("source path is unavailable in compile context"))?,
+        };
+        let source_start_time = if decoder_source_path.as_ref() == Some(&source_path) {
+            self.source_start_time.get()
+        } else {
+            None
+        };
 
         let output_path = match outputs.get("output_path") {
             Some(PortData::Path(path)) => path.clone(),
             Some(_) => bail!("VideoOutput output 'output_path' must be Path"),
             None => bail!("VideoOutput output 'output_path' is missing"),
         };
+        if same_file::is_same_file(&source_path, &output_path).unwrap_or(false)
+            || decoder_source_path.as_ref().is_some_and(|decoder_source| {
+                same_file::is_same_file(decoder_source, &output_path).unwrap_or(false)
+            })
+        {
+            bail!(
+                "output {} is a source file; choose a different output path",
+                output_path.display()
+            );
+        }
 
         let codec = match inputs.get("codec") {
             Some(PortData::Str(value)) => value.clone(),
@@ -301,16 +346,14 @@ impl VideoCompileContext {
             (None, None) => {}
             _ => bail!("VideoOutput: set both width and height, or neither"),
         }
-        if let Some(scale) = output_scales.last() {
-            if is_420_pixel_format(&pixel_format) && (scale.width % 2 != 0 || scale.height % 2 != 0)
-            {
-                bail!(
-                    "output size {}x{} must have even width and height for pixel format {}",
-                    scale.width,
-                    scale.height,
-                    pixel_format
-                );
-            }
+        let (final_width, final_height) = output_scales
+            .last()
+            .map_or((width, height), |scale| (scale.width, scale.height));
+        if is_420_pixel_format(&pixel_format) && (final_width % 2 != 0 || final_height % 2 != 0) {
+            bail!(
+                "output size {final_width}x{final_height} must have even width and height for \
+                 pixel format {pixel_format}"
+            );
         }
 
         Ok(EncoderConfig {
@@ -327,6 +370,9 @@ impl VideoCompileContext {
             nvenc_preset,
             x265_preset,
             output_scales,
+            staging_owner: self.staging_owner.clone(),
+            staged_output_hook: self.staged_output_hook.borrow().clone(),
+            source_start_time,
         })
     }
 
@@ -340,12 +386,15 @@ impl VideoCompileContext {
             previous_node_type: RefCell::new(None),
             accumulated_stages: RefCell::new(Vec::new()),
             source_path: RefCell::new(None),
+            source_start_time: Cell::new(None),
             pending_superres_emit_tensor: RefCell::new(None),
             pending_superres_direct_rgb: RefCell::new(None),
             previous_superres_fp16: Cell::new(false),
             previous_superres_tile_size: Cell::new(0),
             pending_fi_emit_tensor: RefCell::new(None),
             output_scales: RefCell::new(Vec::new()),
+            staging_owner: None,
+            staged_output_hook: RefCell::new(None),
             pipe_bit_depth: Cell::new(8),
             trt_cache_dir,
             frame_pool: FramePool::shared(),
@@ -354,10 +403,23 @@ impl VideoCompileContext {
         }
     }
 
+    /// Names the job whose output files this context's encoders stage.
+    pub fn with_staging_owner(mut self, owner: impl Into<String>) -> Self {
+        self.staging_owner = Some(owner.into());
+        self
+    }
+
+    /// Registers a callback invoked before/as encoders create staged files.
+    pub fn with_staged_output_hook(self, hook: StagedOutputHook) -> Self {
+        self.staged_output_hook.replace(Some(hook));
+        self
+    }
+
     /// The context nodes initialised by this compile context execute under.
     fn node_execution_context(&self) -> ExecutionContext {
         ExecutionContext {
             cancellation: self.cancellation.borrow().clone(),
+            staged_output_hook: self.staged_output_hook.borrow().clone(),
             ..ExecutionContext::default()
         }
     }
@@ -417,7 +479,8 @@ impl VideoCompileContext {
         height: u32,
     ) -> Result<SuperResNode> {
         let scale = read_positive_u32(inputs, "scale", 4)?;
-        self.create_superres_node(inputs, SuperResDimensions::new(width, height, scale))
+        let dimensions = SuperResDimensions::new(width, height, scale)?;
+        self.create_superres_node(inputs, dimensions)
     }
 
     fn create_superres_node(
@@ -523,7 +586,7 @@ impl VideoCompileContext {
     ) -> Result<Vec<PipelineStage>> {
         let scale = read_positive_u32(inputs, "scale", 4)?;
         let dimensions =
-            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale);
+            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale)?;
         let node = self.create_superres_node(inputs, dimensions)?;
         let num_workers = node.num_workers();
         let is_fp16_model = node.is_fp16();
@@ -645,12 +708,13 @@ impl VideoCompileContext {
     }
 
     fn create_fi_stages(&self, inputs: &HashMap<String, PortData>) -> Result<Vec<PipelineStage>> {
+        // Checked before the model loads, which can mean a TensorRT build.
+        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
         let node = self.create_fi_node(inputs)?;
         let model_format = node.model_format();
         let num_workers = node.num_workers();
         let use_parallel_inference = should_use_parallel_fi(num_workers, model_format);
 
-        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
         self.output_fps_num
             .set(self.output_fps_num.get().saturating_mul(multiplier));
         if let Some(total) = self.total_output_frames.get() {
@@ -811,13 +875,15 @@ impl CompileContext for VideoCompileContext {
             extract_metadata(&probe, &source_path).context("failed to parse input metadata")?;
 
         let (fps_num, fps_den) = fps_to_rational(video_info.fps);
-        let total_frames = estimate_total_frames(&source_path, video_info.fps);
+        let total_frames =
+            estimate_total_frames(&source_path, video_info.stream_index, video_info.fps);
 
         let mut decoder = VideoDecoder::new(&source_path, &video_info, Some("none"))
             .context("failed to create video decoder")?;
         decoder.set_frame_pool(Arc::clone(&self.frame_pool));
 
         self.source_path.replace(Some(source_path));
+        self.source_start_time.set(video_info.format_start_time);
         self.output_width.set(video_info.width);
         self.output_height.set(video_info.height);
         self.output_fps_num.set(fps_num);
@@ -880,7 +946,7 @@ impl CompileContext for VideoCompileContext {
 
         let scale = read_positive_u32(inputs, "scale", 4)?;
         let dimensions =
-            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale);
+            SuperResDimensions::new(self.output_width.get(), self.output_height.get(), scale)?;
         let node = self.create_superres_node(inputs, dimensions)?;
         self.output_width.set(dimensions.output_width);
         self.output_height.set(dimensions.output_height);
@@ -973,6 +1039,10 @@ impl CompileContext for VideoCompileContext {
 
     fn bind_execution_context(&self, exec_ctx: &ExecutionContext) {
         self.cancellation.replace(exec_ctx.cancellation.clone());
+        if exec_ctx.staged_output_hook.is_some() {
+            self.staged_output_hook
+                .replace(exec_ctx.staged_output_hook.clone());
+        }
     }
 
     fn create_stages(
@@ -1200,7 +1270,7 @@ fn read_positive_u32(inputs: &HashMap<String, PortData>, key: &str, default: u32
             if *value <= 0 {
                 bail!("{key} must be positive, got {value}");
             }
-            Ok(*value as u32)
+            u32::try_from(*value).with_context(|| format!("{key} is too large: {value}"))
         }
         Some(_) => bail!("{key} must be Int"),
         None => Ok(default),
@@ -1258,57 +1328,29 @@ const fn should_use_parallel_fi(num_workers: usize, _model_format: ModelFormat) 
     num_workers > 1
 }
 
-fn fps_to_rational(fps: f64) -> (u32, u32) {
-    if !fps.is_finite() || fps <= 0.0 {
-        return (24000, 1001);
-    }
-
-    let mut best_num = fps.round() as u32;
-    let mut best_den = 1_u32;
-    let mut best_error = (fps - f64::from(best_num)).abs();
-
-    for den in 2_u32..=1001 {
-        let num = (fps * f64::from(den)).round() as u32;
-        let error = (fps - f64::from(num) / f64::from(den)).abs();
-        if error < best_error {
-            best_num = num;
-            best_den = den;
-            best_error = error;
-        }
-    }
-
-    if best_num == 0 {
-        return (24000, 1001);
-    }
-
-    let divisor = gcd(best_num, best_den).max(1);
-    (best_num / divisor, best_den / divisor)
+/// FFprobe arguments that read the frame count of the decoded video stream,
+/// by its absolute index: `v:0` can be cover art.
+fn total_frames_probe_args(stream_index: usize) -> Vec<String> {
+    [
+        "-v",
+        "quiet",
+        "-select_streams",
+        &stream_index.to_string(),
+        "-show_entries",
+        "stream=nb_frames,duration",
+        "-show_entries",
+        "format=duration",
+        "-print_format",
+        "json",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let next = a % b;
-        a = b;
-        b = next;
-    }
-    a
-}
-
-fn estimate_total_frames(input: &Path, fps: f64) -> Option<u64> {
+fn estimate_total_frames(input: &Path, stream_index: usize, fps: f64) -> Option<u64> {
     let output = crate::runtime::command_for("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=nb_frames,duration",
-            "-show_entries",
-            "format=duration",
-            "-print_format",
-            "json",
-        ])
-        .arg(input)
+        .args(total_frames_probe_args(stream_index))
+        .arg(&*crate::subprocess::positional_path(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -1429,6 +1471,27 @@ mod tests {
     fn test_video_compile_context_fi_only() {
         assert_eq!(fi_stage_count(ModelFormat::ThreeInput, false), 1);
         assert_eq!(fi_stage_count(ModelFormat::Concatenated, false), 3);
+    }
+
+    #[test]
+    fn positive_u32_inputs_reject_values_that_do_not_fit() {
+        let inputs = HashMap::from([("scale".to_string(), PortData::Int(1 << 32))]);
+        let err = read_positive_u32(&inputs, "scale", 2).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+
+        let inputs = HashMap::from([("scale".to_string(), PortData::Int(4))]);
+        assert_eq!(read_positive_u32(&inputs, "scale", 2).unwrap(), 4);
+    }
+
+    #[test]
+    fn total_frame_probe_selects_the_decoded_video_stream() {
+        // Cover art can be the first video stream; the decoded one is not.
+        let args = total_frames_probe_args(2);
+        let select = args
+            .iter()
+            .position(|arg| arg == "-select_streams")
+            .unwrap();
+        assert_eq!(args[select + 1], "2");
     }
 
     #[test]
@@ -1657,6 +1720,88 @@ mod tests {
     }
 
     #[test]
+    fn superres_rejects_output_exceeding_side_cap_before_model_loading() {
+        let context = context_with_output(1920, 1080);
+        let oversized = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(40)),
+        ]);
+
+        let stage_error = context
+            .create_stages(Box::new(SuperResNode::new()), &oversized, false)
+            .err()
+            .expect("1920x1080 at scale 40 must be rejected at compile time");
+        assert!(stage_error.to_string().contains("16384"), "{stage_error:#}");
+
+        let processor_error = context
+            .create_processor(Box::new(SuperResNode::new()), &oversized)
+            .err()
+            .expect("create_processor must also reject oversized SR output");
+        assert!(
+            processor_error.to_string().contains("16384"),
+            "{processor_error:#}"
+        );
+
+        let preview_error = context
+            .create_preview_superres(&oversized, 1920, 1080)
+            .err()
+            .expect("preview SuperResolution must reject oversized output");
+        assert!(
+            preview_error.to_string().contains("16384"),
+            "{preview_error:#}"
+        );
+
+        // Overflowing u32 multiplication must also fail before model loading.
+        let overflowing = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(i64::from(u32::MAX))),
+        ]);
+        let overflow_error = context
+            .create_stages(Box::new(SuperResNode::new()), &overflowing, false)
+            .err()
+            .expect("u32-overflowing SR output must be rejected");
+        assert!(
+            overflow_error.to_string().contains("16384"),
+            "{overflow_error:#}"
+        );
+
+        // Exact cap (16384) is allowed; one pixel above it is rejected.
+        let at_cap = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("scale".to_string(), PortData::Int(4)),
+        ]);
+        let just_over = context
+            .create_preview_superres(&at_cap, 4097, 2160)
+            .err()
+            .expect("4097x2160 at scale 4 exceeds 16384");
+        assert!(just_over.to_string().contains("16384"), "{just_over:#}");
+
+        // Exact cap passes dimension validation and reaches cancellation before model loading.
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+        context.bind_execution_context(&ExecutionContext {
+            cancellation: Some(cancel_rx),
+            ..ExecutionContext::default()
+        });
+        let cap_error = context
+            .create_preview_superres(&at_cap, 4096, 2160)
+            .err()
+            .expect("cancelled preview stops after passing dimension validation");
+        assert!(
+            crate::node::is_cancellation(&cap_error),
+            "4096x2160 at scale 4 should pass the 16384 cap, got: {cap_error:#}"
+        );
+    }
+
+    #[test]
     fn video_output_dimensions_scale_the_encoded_output() {
         let context = context_with_output(5120, 2880);
         let inputs = HashMap::from([
@@ -1733,6 +1878,51 @@ mod tests {
     }
 
     #[test]
+    fn odd_pipeline_size_without_resize_is_rejected_for_420_pixel_formats() {
+        for ((width, height), inputs) in [
+            ((1279, 720), HashMap::new()),
+            (
+                (1280, 719),
+                HashMap::from([("codec".to_string(), PortData::Str("libx264".to_string()))]),
+            ),
+            (
+                (1279, 720),
+                HashMap::from([("codec".to_string(), PortData::Str("hevc_nvenc".to_string()))]),
+            ),
+            (
+                (1279, 720),
+                HashMap::from([
+                    ("width".to_string(), PortData::Int(1279)),
+                    ("height".to_string(), PortData::Int(720)),
+                ]),
+            ),
+        ] {
+            let context = context_with_output(width, height);
+            let error = context
+                .encoder_config(&inputs, &output_path_outputs())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("even"),
+                "{width}x{height}: {error}"
+            );
+        }
+
+        // Non-4:2:0 formats are not restricted to even dimensions.
+        let context = context_with_output(1279, 719);
+        let non_420 = HashMap::from([
+            ("codec".to_string(), PortData::Str("ffv1".to_string())),
+            (
+                "pixel_format".to_string(),
+                PortData::Str("yuv444p".to_string()),
+            ),
+        ]);
+        let config = context
+            .encoder_config(&non_420, &output_path_outputs())
+            .expect("non-4:2:0 formats may keep odd dimensions");
+        assert_eq!(config.output_dimensions(), (1279, 719));
+    }
+
+    #[test]
     fn encoder_pipe_uses_the_tracked_frame_bit_depth() {
         let context = context_with_output(1920, 1080);
         context.pipe_bit_depth.set(16);
@@ -1744,6 +1934,78 @@ mod tests {
         assert_eq!(config.bit_depth, 16);
         assert_eq!(pipe_bit_depth_for_source(10), 16);
         assert_eq!(pipe_bit_depth_for_source(8), 8);
+    }
+
+    #[test]
+    fn encoder_config_uses_wired_source_path_and_falls_back_to_decoder_path() {
+        // Given: a compile context whose decoder opened `input.mkv`, while VideoOutput
+        // is wired to copy non-video streams from a different `source_path`.
+        let context = context_with_output(1920, 1080);
+        context.source_start_time.set(Some(5.0));
+        let wired_source = PathBuf::from("alternate-tracks.mkv");
+        let inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Path(wired_source.clone()),
+        )]);
+
+        let config = context
+            .encoder_config(&inputs, &output_path_outputs())
+            .expect("wired source_path should configure stream copy");
+        assert_eq!(config.source_path, wired_source);
+        assert_eq!(
+            config.source_start_time, None,
+            "decoder start time must not be applied to a different mux source"
+        );
+
+        // When `source_path` is omitted from VideoOutput inputs, fall back to the decoder path.
+        let fallback = context
+            .encoder_config(&HashMap::new(), &output_path_outputs())
+            .expect("missing input source_path should fall back to decoder path");
+        assert_eq!(fallback.source_path, PathBuf::from("input.mkv"));
+        assert_eq!(fallback.source_start_time, Some(5.0));
+
+        // Non-Path `source_path` inputs are rejected explicitly.
+        let bad_inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Str("alternate-tracks.mkv".to_string()),
+        )]);
+        let error = context
+            .encoder_config(&bad_inputs, &output_path_outputs())
+            .unwrap_err();
+        assert!(error.to_string().contains("source_path"), "{error}");
+    }
+
+    #[test]
+    fn encoder_config_rejects_output_matching_decoder_source_when_source_path_is_wired() {
+        let dir = tempfile::tempdir().unwrap();
+        let decoder_source = dir.path().join("decoder_input.mkv");
+        let wired_source = dir.path().join("alternate_tracks.mkv");
+        std::fs::write(&decoder_source, b"original video").unwrap();
+        std::fs::write(&wired_source, b"alternate audio").unwrap();
+
+        let context = VideoCompileContext::default();
+        context.source_path.replace(Some(decoder_source.clone()));
+        context.output_width.set(1920);
+        context.output_height.set(1080);
+
+        let inputs = HashMap::from([(
+            "source_path".to_string(),
+            PortData::Path(wired_source.clone()),
+        )]);
+        for conflicting_output in [
+            decoder_source,
+            dir.path().join(".").join("decoder_input.mkv"),
+            wired_source,
+        ] {
+            let outputs = HashMap::from([(
+                "output_path".to_string(),
+                PortData::Path(conflicting_output),
+            )]);
+            let error = context
+                .encoder_config(&inputs, &outputs)
+                .expect_err("output_path matching decoder or wired source must be rejected");
+            assert!(error.to_string().contains("source"), "{error}");
+        }
     }
 
     #[test]
@@ -2050,7 +2312,8 @@ mod tests {
             ("backend".to_string(), PortData::Str("tensorrt".to_string())),
             ("model_path".to_string(), PortData::Path(model_path)),
         ]);
-        let dimensions = SuperResDimensions::new(1920, 1080, 4);
+        let dimensions = SuperResDimensions::new(1920, 1080, 4)
+            .expect("1080p at 4x should fit within the output side cap");
 
         let first_lane = context
             .resolve_trt_cache_dir_for_dimensions(

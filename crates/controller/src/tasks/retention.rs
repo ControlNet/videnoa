@@ -75,11 +75,12 @@ impl HistoryRetention {
             .store
             .expire_batch_receipts(now - TimeDelta::days(BATCH_RECEIPT_DAYS))
             .await?;
-        let purged_tasks = match self.retention_days {
-            Some(days) => {
-                self.purge_finished(now - TimeDelta::days(i64::from(days.get())))
-                    .await?
-            }
+        // A period reaching before the earliest representable date purges nothing.
+        let cutoff = self
+            .retention_days
+            .and_then(|days| now.checked_sub_signed(TimeDelta::days(i64::from(days.get()))));
+        let purged_tasks = match cutoff {
+            Some(cutoff) => self.purge_finished(cutoff).await?,
             None => 0,
         };
         Ok(RetentionSweep {

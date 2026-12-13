@@ -407,6 +407,8 @@ export function ComparisonViewer() {
 
 	const viewerRef = useRef<HTMLDivElement>(null);
 	const isPanning = useRef(false);
+	/** Mirrors `isPanning` for the cursor, which render cannot read from a ref. */
+	const [panning, setPanning] = useState(false);
 	const lastMouse = useRef({ x: 0, y: 0 });
 	const requestGeneration = useRef(0);
 	const sessionRef = useRef<string | null>(null);
@@ -455,6 +457,15 @@ export function ComparisonViewer() {
 		if (!isOpen) return;
 
 		function handleKeyDown(e: KeyboardEvent) {
+			// Arrow keys move the caret in the path field and step the slider.
+			const target = e.target;
+			if (
+				target instanceof HTMLElement &&
+				(target.isContentEditable ||
+					target.closest("input, textarea, select") !== null)
+			) {
+				return;
+			}
 			if (e.key === "ArrowLeft") {
 				e.preventDefault();
 				selectFrame(selectedFrame - 1);
@@ -486,6 +497,7 @@ export function ComparisonViewer() {
 			// Only pan with middle-click or when zoomed with left-click on the viewer area
 			if (e.button === 0 || e.button === 1) {
 				isPanning.current = true;
+				setPanning(true);
 				lastMouse.current = { x: e.clientX, y: e.clientY };
 			}
 		},
@@ -506,6 +518,7 @@ export function ComparisonViewer() {
 
 	const handleMouseUp = useCallback(() => {
 		isPanning.current = false;
+		setPanning(false);
 	}, []);
 
 	// ── Reset zoom ─────────────────────────────────────────────────────────────
@@ -550,7 +563,8 @@ export function ComparisonViewer() {
 	// ── Process frame ──────────────────────────────────────────────────────────
 
 	const handleProcess = useCallback(async () => {
-		if (!previewId) return;
+		const frame = frames[selectedFrame];
+		if (!previewId || !frame) return;
 		const request = ++requestGeneration.current;
 		setProcessing(true);
 		setProcessedUrl(null);
@@ -558,7 +572,7 @@ export function ComparisonViewer() {
 
 		try {
 			const workflow = useWorkflowStore.getState().exportWorkflow();
-			const result = await processFrame(previewId, selectedFrame, workflow);
+			const result = await processFrame(previewId, frame.index, workflow);
 			if (request !== requestGeneration.current) return;
 			setProcessedUrl(result.processed_url);
 		} catch (err) {
@@ -567,7 +581,7 @@ export function ComparisonViewer() {
 		} finally {
 			if (request === requestGeneration.current) setProcessing(false);
 		}
-	}, [previewId, selectedFrame, t]);
+	}, [frames, previewId, selectedFrame, t]);
 
 	// ── Current before URL ─────────────────────────────────────────────────────
 
@@ -676,7 +690,7 @@ export function ComparisonViewer() {
 									onClick={() => {
 										void handleProcess();
 									}}
-									disabled={processing || !previewId}
+									disabled={processing || !previewId || !currentFrame}
 									size="sm"
 								>
 									{processing ? (
@@ -706,7 +720,7 @@ export function ComparisonViewer() {
 								style={{
 									cursor:
 										zoom > 1
-											? isPanning.current
+											? panning
 												? "grabbing"
 												: "grab"
 											: "default",

@@ -150,12 +150,30 @@ async fn stat(
     response
 }
 
+/// Answers with a scripted response for `route`, when one is installed.
+async fn scripted_fault(
+    state: &SharedState,
+    parts: &axum::http::request::Parts,
+    body: &axum::body::Bytes,
+    route: Route,
+) -> Option<Response> {
+    let fault = state.take_response_fault(route).await?;
+    let status = StatusCode::from_u16(fault.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let sequence = state.inner.lock().await.begin(route);
+    let journal = journal_request(parts, body, route, sequence, BTreeMap::new());
+    record(state, journal, status, JournalOutcome::FaultStatus).await;
+    Some(super::raw_json_response(status, fault.body))
+}
+
 async fn download(
     state: Arc<SharedState>,
     parts: axum::http::request::Parts,
     body: axum::body::Bytes,
     path: String,
 ) -> Response {
+    if let Some(response) = scripted_fault(&state, &parts, &body, Route::Download).await {
+        return response;
+    }
     let mut checkpoints = BTreeMap::new();
     let (sequence, stored, truncate, corrupt, stall) = {
         let mut inner = state.inner.lock().await;
@@ -260,6 +278,9 @@ pub(crate) async fn delete(
     let Ok((parts, body)) = body_bytes(request, MAX_JSON_BYTES).await else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_body");
     };
+    if let Some(response) = scripted_fault(&state, &parts, &body, Route::DeleteFile).await {
+        return response;
+    }
     let mut checkpoints = BTreeMap::new();
     state
         .checkpoint(Checkpoint::BeforeDelete, &mut checkpoints)

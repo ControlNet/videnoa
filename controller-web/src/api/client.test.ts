@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
-import { createApiClient } from "./client"
+import { ApiClientError, type ApiErrorCode, createApiClient } from "./client"
 import { apiErrorSchema, sessionSchema } from "./schemas"
 
 const session = {
@@ -93,13 +93,13 @@ describe("same-origin API client", () => {
       "malformed success",
       new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
       "malformed_response",
-      "malformed_response",
+      "Controller returned an invalid response.",
     ],
     [
       "flat auth",
       new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } }),
       "forbidden",
-      "forbidden",
+      "Controller rejected the request.",
     ],
     [
       "nested operation",
@@ -114,7 +114,7 @@ describe("same-origin API client", () => {
       "malformed operation",
       new Response(JSON.stringify({ error: { code: "unavailable" } }), { status: 503, headers: { "content-type": "application/json" } }),
       "malformed_response",
-      "malformed_response",
+      "Controller returned an invalid response.",
     ],
   ])("returns a recoverable %s error", async (_name, response, code, message) => {
     // Given: an invalid API response.
@@ -124,15 +124,82 @@ describe("same-origin API client", () => {
     await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({ code, message })
   })
 
-  it("classifies network failure without leaking the low-level message", async () => {
+  it("classifies network failure without leaking the low-level message or raw code", async () => {
     // Given: a failed network request.
     const client = createApiClient({
       fetcher: vi.fn<typeof fetch>().mockRejectedValue(new TypeError("secret upstream detail")),
       onUnauthorized: vi.fn(),
     })
 
-    // When/Then: the UI receives the stable network classification.
-    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toEqual(expect.objectContaining({ code: "network_failure" }))
+    // When/Then: the UI receives the stable network classification with a readable message.
+    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({
+      code: "network_failure",
+      message: "Controller could not be reached.",
+    })
+  })
+
+  it.each([
+    ["TypeError", new TypeError("body stream truncated")],
+    ["DOMException", new DOMException("The operation was aborted.", "AbortError")],
+  ])("classifies a %s from response.json() as a network failure", async (_name, bodyError) => {
+    // Given: a response whose headers arrived but whose JSON body read fails.
+    const response = new Response(null, { status: 200, headers: { "content-type": "application/json" } })
+    vi.spyOn(response, "json").mockRejectedValue(bodyError)
+    const client = createApiClient({
+      fetcher: vi.fn<typeof fetch>().mockResolvedValue(response),
+      onUnauthorized: vi.fn(),
+    })
+
+    // When/Then: the body read failure maps to ApiClientError("network_failure", null).
+    await expect(client.request("api/auth/session", { schema: sessionSchema })).rejects.toMatchObject({
+      name: "ApiClientError",
+      code: "network_failure",
+      status: null,
+    })
+  })
+
+  it("maps every ApiErrorCode to a human-readable default message", () => {
+    const codes: readonly ApiErrorCode[] = [
+      "network_failure",
+      "malformed_response",
+      "http_error",
+      "unauthorized",
+      "forbidden",
+      "invalid_request",
+      "not_found",
+      "conflict",
+      "rate_limited",
+      "remote_state_ambiguous",
+      "publication_ambiguous",
+      "unavailable",
+      "internal",
+      "internal_error",
+    ]
+
+    for (const code of codes) {
+      const error = new ApiClientError(code)
+      expect(error.message).not.toBe(code)
+      expect(error.message).not.toContain("_")
+      expect(error.message.endsWith(".")).toBe(true)
+    }
+  })
+
+  it("classifies a stalled request that hits the client timeout as a network failure", async () => {
+    // Given: a connection that never answers.
+    vi.useFakeTimers()
+    try {
+      const client = createApiClient({ fetcher: vi.fn<typeof fetch>().mockReturnValue(new Promise<Response>(() => {})), onUnauthorized: vi.fn() })
+
+      // When: the client timeout elapses.
+      const pending = client.request("api/tasks", { method: "POST", json: {}, schema: sessionSchema })
+      const outcome = expect(pending).rejects.toEqual(expect.objectContaining({ code: "network_failure" }))
+      await vi.advanceTimersByTimeAsync(15_001)
+
+      // Then: callers get the same typed classification as any other lost request.
+      await outcome
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each(["required", "invalid_value", "unknown_value", "out_of_range", "conflict"] as const)("accepts the Rust %s field error code", (code) => {
@@ -244,6 +311,22 @@ describe("same-origin API client", () => {
       expect(sent).toHaveLength(1)
     })
 
+    it("does not refetch the session when the rejected mutation carried no proof", async () => {
+      // Given: a fresh client, such as the first-run setup page, that holds no proof yet.
+      const onUnauthorized = vi.fn()
+      const { fetcher, sent } = recorder((entry) =>
+        entry.path === "/api/auth/session"
+          ? new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } })
+          : new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "content-type": "application/json" } }),
+      )
+      const client = createApiClient({ fetcher, onUnauthorized })
+
+      // When/Then: the Controller's 403 reaches the caller as is.
+      await expect(client.request("api/auth/setup", { method: "POST", json: {}, schema: sessionSchema })).rejects.toMatchObject({ code: "forbidden", status: 403 })
+      expect(sent).toEqual([{ method: "POST", path: "/api/auth/setup", proof: null }])
+      expect(onUnauthorized).not.toHaveBeenCalled()
+    })
+
     it("shares one session refetch between concurrent rejected mutations", async () => {
       // Given: a session refetch that stays pending while a second mutation is rejected.
       let releaseSession: (response: Response) => void = () => {}
@@ -263,6 +346,30 @@ describe("same-origin API client", () => {
       await expect(Promise.all([first, second])).resolves.toEqual([session, session])
       expect(sent.filter((entry) => entry.path === "/api/auth/session")).toHaveLength(1)
       expect(sent.filter((entry) => entry.proof === "fresh").map((entry) => entry.method).sort()).toEqual(["DELETE", "PUT"])
+    })
+
+    it("reuses an already refreshed proof when a second staggered 403 arrives after refresh finishes", async () => {
+      // Given: two mutations start with proof "stale"; the second 403 arrives after the first finished refreshing to "fresh".
+      let releaseSecondRejection: (response: Response) => void = () => {}
+      const pendingSecondRejection = new Promise<Response>((resolve) => {
+        releaseSecondRejection = resolve
+      })
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") return sessionWithProof("fresh")
+        if (entry.method === "DELETE" && entry.proof === "stale") return pendingSecondRejection
+        return entry.proof === "fresh" ? ok() : proofRejected()
+      })
+
+      // When: the first mutation hits 403, refreshes to "fresh", and retries before the second mutation's 403 settles.
+      const first = client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })
+      const second = client.request("api/workers/1", { method: "DELETE", schema: sessionSchema })
+      await expect(first).resolves.toEqual(session)
+      releaseSecondRejection(proofRejected())
+
+      // Then: the second mutation retries directly with "fresh" without a second session refresh.
+      await expect(second).resolves.toEqual(session)
+      expect(sent.filter((entry) => entry.path === "/api/auth/session")).toHaveLength(1)
+      expect(sent.filter((entry) => entry.proof === "fresh").map((entry) => entry.method)).toEqual(["PUT", "DELETE"])
     })
 
     it("treats an expired session discovered during the refresh as unauthorized", async () => {

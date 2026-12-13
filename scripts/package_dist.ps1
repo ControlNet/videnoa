@@ -25,7 +25,8 @@ Package Videnoa distribution folder (PowerShell).
 This script will:
 1) clone ControlNet/videnoa (or use -SourceDir)
 2) run cargo build --release --locked -p videnoa-app -p videnoa-desktop
-3) download platform assets from GitHub release (lib/bin/models)
+3) download platform assets from GitHub release (lib/bin/models) and
+   check them against scripts/misc_assets.sha256
 4) assemble a distribution folder named "videnoa"
 
 Usage:
@@ -35,7 +36,8 @@ Options:
   -Repo <owner/name>       GitHub repository (default: ControlNet/videnoa)
   -ReleaseTag <tag>        Release tag for large assets (default: misc)
   -Platform <auto|linux64|win64>
-                           Asset platform selector (default: win64)
+                           Asset platform selector (default: win64).
+                           linux64 is refused: use scripts/package_dist.sh
   -OutputDir <path>        Parent directory for output folder "videnoa" (default: current directory)
   -WorkDir <path>          Working directory (default: temporary directory)
   -SourceDir <path>        Use a local source checkout instead of cloning from GitHub
@@ -111,6 +113,11 @@ function Build-FrontendAssets {
             Fail "prebuilt frontend is missing index.html: $PrebuiltDist"
         }
         Write-Log 'reusing verified frontend assets'
+        # cargo embeds web/dist as is, so drop files left by an earlier build.
+        $distDir = Join-Path -Path $webDir -ChildPath 'dist'
+        if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -LiteralPath $distDir -Recurse -Force
+        }
         Copy-DirectoryContents -SourceDir $PrebuiltDist -DestinationDir (Join-Path $webDir 'dist')
         return
     }
@@ -220,6 +227,37 @@ function Test-DownloadedAsset {
     return $true
 }
 
+function Read-PinnedDigests {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Fail "missing pinned asset digests: $Path"
+    }
+
+    $digests = @{}
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        if ($line -match '^([0-9a-f]{64})  (\S+)$') {
+            $digests[$Matches[2]] = $Matches[1]
+        }
+    }
+    return $digests
+}
+
+function Test-AssetSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256
+    )
+
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -eq $ExpectedSha256) {
+        return $true
+    }
+
+    Write-WarnLog ("checksum mismatch for {0}: expected {1}, got {2}" -f $Path, $ExpectedSha256, $actual)
+    return $false
+}
+
 function Remove-DownloadArtifacts {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -242,7 +280,13 @@ function Invoke-DownloadWithAria2 {
     $outputName = Split-Path -Leaf $OutputFile
 
     & $aria2.Source '--allow-overwrite=true' '--auto-file-renaming=false' '--continue=true' '--max-tries=8' '--retry-wait=3' '--timeout=120' '--connect-timeout=30' '--max-connection-per-server=8' '--split=8' '--min-split-size=16M' '--summary-interval=0' '--console-log-level=warn' '--download-result=hide' '--file-allocation=none' '--dir' $outputDir '--out' $outputName $Uri | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    if ($LASTEXITCODE -eq 0) {
+        return $true
+    }
+
+    # A failed split download leaves holes; a curl resume would keep them.
+    Remove-DownloadArtifacts -Path $OutputFile
+    return $false
 }
 
 function Resolve-CurlCommand {
@@ -311,8 +355,13 @@ function Download-ReleaseAsset {
         [Parameter(Mandatory = $true)][string]$Repository,
         [Parameter(Mandatory = $true)][string]$Tag,
         [Parameter(Mandatory = $true)][string]$AssetName,
-        [Parameter(Mandatory = $true)][string]$OutputFile
+        [Parameter(Mandatory = $true)][string]$OutputFile,
+        [string]$ExpectedSha256 = ''
     )
+
+    if ($ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+        Fail "no pinned SHA-256 for asset: $AssetName"
+    }
 
     $releaseUrl = "https://github.com/$Repository/releases/download/$Tag/$AssetName"
     Write-Log "downloading asset: $AssetName"
@@ -330,9 +379,12 @@ function Download-ReleaseAsset {
     $maxAttempts = 4
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         if (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength) {
-            $existingBytes = (Get-Item -LiteralPath $OutputFile).Length
-            Write-Log ("using existing downloaded asset {0}: {1:N1} MiB" -f $AssetName, ($existingBytes / 1MB))
-            return
+            if (Test-AssetSha256 -Path $OutputFile -ExpectedSha256 $ExpectedSha256) {
+                $existingBytes = (Get-Item -LiteralPath $OutputFile).Length
+                Write-Log ("using existing downloaded asset {0}: {1:N1} MiB" -f $AssetName, ($existingBytes / 1MB))
+                return
+            }
+            Remove-DownloadArtifacts -Path $OutputFile
         }
 
         if ($null -ne $expectedLength -and (Test-Path -LiteralPath $OutputFile -PathType Leaf)) {
@@ -360,13 +412,16 @@ function Download-ReleaseAsset {
             $downloaded = $true
         }
 
-        if ($downloaded -and (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength)) {
+        if ($downloaded -and (Test-DownloadedAsset -Path $OutputFile -ExpectedLength $expectedLength) -and (Test-AssetSha256 -Path $OutputFile -ExpectedSha256 $ExpectedSha256)) {
             $elapsedSeconds = [math]::Max(((Get-Date) - $attemptStartedAt).TotalSeconds, 0.01)
             $bytes = (Get-Item -LiteralPath $OutputFile).Length
             $sizeMiB = $bytes / 1MB
             $speedMiB = $sizeMiB / $elapsedSeconds
             Write-Log ("downloaded {0} using {1}: {2:N1} MiB in {3:N1}s ({4:N1} MiB/s)" -f $AssetName, $backend, $sizeMiB, $elapsedSeconds, $speedMiB)
             return
+        }
+        if ($downloaded) {
+            Remove-DownloadArtifacts -Path $OutputFile
         }
 
         if ($attempt -lt $maxAttempts) {
@@ -409,13 +464,72 @@ function Join-BinaryFiles {
 function Copy-DirectoryContents {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDir,
-        [Parameter(Mandatory = $true)][string]$DestinationDir
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [string[]]$ExcludeTopLevelDirs = @(),
+        [string[]]$ExcludeAnyDepthDirs = @()
     )
 
     New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
     $children = Get-ChildItem -LiteralPath $SourceDir -Force
     foreach ($child in $children) {
-        Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Recurse -Force
+        if ($child.PSIsContainer) {
+            if (($ExcludeTopLevelDirs -contains $child.Name) -or ($ExcludeAnyDepthDirs -contains $child.Name)) {
+                continue
+            }
+            $childDest = Join-Path -Path $DestinationDir -ChildPath $child.Name
+            if ($ExcludeAnyDepthDirs.Count -gt 0) {
+                Copy-DirectoryContents -SourceDir $child.FullName -DestinationDir $childDest -ExcludeAnyDepthDirs $ExcludeAnyDepthDirs
+            }
+            else {
+                Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Recurse -Force
+            }
+        }
+        else {
+            Copy-Item -LiteralPath $child.FullName -Destination $DestinationDir -Force
+        }
+    }
+}
+
+function Assert-WorkDirOutsideSourceDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkDir,
+        [Parameter(Mandatory = $true)][string]$ResolvedSourceDir
+    )
+
+    $sourceInput = if ([System.IO.Path]::IsPathRooted($ResolvedSourceDir)) {
+        $ResolvedSourceDir
+    }
+    else {
+        Join-Path -Path (Get-Location).Path -ChildPath $ResolvedSourceDir
+    }
+    $workInput = if ([System.IO.Path]::IsPathRooted($WorkDir)) {
+        $WorkDir
+    }
+    else {
+        Join-Path -Path (Get-Location).Path -ChildPath $WorkDir
+    }
+
+    $normSource = [System.IO.Path]::GetFullPath($sourceInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $normWork = [System.IO.Path]::GetFullPath($workInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if ([string]::IsNullOrEmpty($normSource)) { $normSource = [System.IO.Path]::GetFullPath($sourceInput) }
+    if ([string]::IsNullOrEmpty($normWork)) { $normWork = [System.IO.Path]::GetFullPath($workInput) }
+
+    $comparison = if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    }
+    else {
+        [System.StringComparison]::Ordinal
+    }
+
+    $prefix = if ($normSource.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $normSource
+    }
+    else {
+        $normSource + [System.IO.Path]::DirectorySeparatorChar
+    }
+
+    if ([string]::Equals($normWork, $normSource, $comparison) -or $normWork.StartsWith($prefix, $comparison)) {
+        Fail ("-WorkDir must not resolve inside -SourceDir: {0} (resolved: {1}, source: {2})" -f $WorkDir, $normWork, $normSource)
     }
 }
 
@@ -497,13 +611,12 @@ function Validate-SourceTree {
     }
 
     if ($missing.Count -gt 0) {
-        Write-Error '[package_dist][error] source tree is missing required files:'
-        foreach ($relativePath in $missing) {
-            Write-Error "  - $relativePath"
-        }
-        Write-Error '[package_dist][error] this usually means the selected ref is missing recently added frontend files (or they were ignored and never committed).'
-        Write-Error '[package_dist][error] fix by packaging from a local source checkout with -SourceDir, or commit/push missing files first.'
-        exit 1
+        # Under ErrorActionPreference Stop only one error is reported, so build a single message.
+        $lines = @('source tree is missing required files:')
+        $lines += $missing | ForEach-Object { "  - $_" }
+        $lines += 'this usually means the selected ref is missing recently added frontend files (or they were ignored and never committed).'
+        $lines += 'fix by packaging from a local source checkout with -SourceDir, or commit/push missing files first.'
+        Fail ($lines -join [System.Environment]::NewLine)
     }
 }
 
@@ -557,17 +670,14 @@ Require-Command -Name 'npm'
 Require-Command -Name 'protoc'
 Require-Command -Name 'Invoke-WebRequest'
 Enable-Tls12ForWebRequests
+$pinnedSha256 = Read-PinnedDigests -Path (Join-Path $PSScriptRoot 'misc_assets.sha256')
 
 $resolvedPlatform = Resolve-Platform -InputPlatform $Platform
 
 switch ($resolvedPlatform) {
     'linux64' {
-        $binAsset = 'bin_linux64.zip'
-        $libPart1 = 'lib_linux64.zip.001'
-        $libPart2 = 'lib_linux64.zip.002'
-        $exeSuffix = ''
-        $distBinaryName = 'videnoa'
-        $distDesktopBinaryName = 'videnoa-desktop'
+        # This script does not add the cuDNN libraries a Linux bundle needs.
+        Fail 'linux64 bundles are built by scripts/package_dist.sh'
     }
     'win64' {
         $binAsset = 'bin_win64.zip'
@@ -579,6 +689,22 @@ switch ($resolvedPlatform) {
     }
     default {
         Fail "unsupported platform: $resolvedPlatform"
+    }
+}
+
+$resolvedSourceDir = $null
+if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
+    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
+        Fail "-SourceDir is not a directory: $SourceDir"
+    }
+
+    $resolvedSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedSourceDir 'Cargo.toml') -PathType Leaf)) {
+        Fail "-SourceDir does not look like videnoa repository root: $SourceDir"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($WorkDir)) {
+        Assert-WorkDirOutsideSourceDir -WorkDir $WorkDir -ResolvedSourceDir $resolvedSourceDir
     }
 }
 
@@ -621,19 +747,14 @@ try {
         Remove-Item -LiteralPath $cloneDir -Recurse -Force
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
-        if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
-            Fail "-SourceDir is not a directory: $SourceDir"
-        }
-
-        $resolvedSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
-        if (-not (Test-Path -LiteralPath (Join-Path $resolvedSourceDir 'Cargo.toml') -PathType Leaf)) {
-            Fail "-SourceDir does not look like videnoa repository root: $SourceDir"
-        }
-
+    if ($null -ne $resolvedSourceDir) {
         Write-Log "copying source tree from local checkout: $resolvedSourceDir"
         New-Item -ItemType Directory -Path $cloneDir -Force | Out-Null
-        Copy-DirectoryContents -SourceDir $resolvedSourceDir -DestinationDir $cloneDir
+        Copy-DirectoryContents `
+            -SourceDir $resolvedSourceDir `
+            -DestinationDir $cloneDir `
+            -ExcludeTopLevelDirs @('target', 'data', 'lib', 'models', 'trt_cache', 'ort-dist', 'bin') `
+            -ExcludeAnyDepthDirs @('node_modules', 'dist')
     }
     else {
         Write-Log "cloning repository: https://github.com/$Repo.git"
@@ -649,6 +770,8 @@ try {
 
     Write-Log 'building release Worker and desktop binaries'
     Push-Location $cloneDir
+    # web/dist is ready above; embed it instead of letting build.rs rebuild it.
+    $env:VIDENOA_WEB_PREBUILT = '1'
     try {
         & cargo build --release --locked -p videnoa-app -p videnoa-desktop
         if ($LASTEXITCODE -ne 0) {
@@ -662,14 +785,15 @@ try {
         $targetDirectory = ($metadata | ConvertFrom-Json).target_directory
     }
     finally {
+        Remove-Item -Path Env:VIDENOA_WEB_PREBUILT -ErrorAction SilentlyContinue
         Pop-Location
     }
 
     Write-Log "downloading release assets from tag '$ReleaseTag'"
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $binAsset -OutputFile (Join-Path $downloadDir $binAsset)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2)
-    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName 'models.zip' -OutputFile (Join-Path $downloadDir 'models.zip')
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $binAsset -OutputFile (Join-Path $downloadDir $binAsset) -ExpectedSha256 $pinnedSha256[$binAsset]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1) -ExpectedSha256 $pinnedSha256[$libPart1]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2) -ExpectedSha256 $pinnedSha256[$libPart2]
+    Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName 'models.zip' -OutputFile (Join-Path $downloadDir 'models.zip') -ExpectedSha256 $pinnedSha256['models.zip']
 
     Write-Log 'merging split lib archive'
     $mergedLibZip = Join-Path -Path $downloadDir -ChildPath ("lib_{0}.zip" -f $resolvedPlatform)
@@ -681,8 +805,8 @@ try {
         Remove-DownloadArtifacts -Path (Join-Path $downloadDir $libPart2)
         Remove-DownloadArtifacts -Path $mergedLibZip
 
-        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1)
-        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2)
+        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart1 -OutputFile (Join-Path $downloadDir $libPart1) -ExpectedSha256 $pinnedSha256[$libPart1]
+        Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $libPart2 -OutputFile (Join-Path $downloadDir $libPart2) -ExpectedSha256 $pinnedSha256[$libPart2]
         Join-BinaryFiles -InputFiles @((Join-Path $downloadDir $libPart1), (Join-Path $downloadDir $libPart2)) -OutputFile $mergedLibZip
 
         if (-not (Test-ZipArchiveIntegrity -ZipFile $mergedLibZip)) {
@@ -695,7 +819,7 @@ try {
         if (-not (Test-ZipArchiveIntegrity -ZipFile $archivePath)) {
             Write-WarnLog ("archive failed integrity check, re-downloading once: {0}" -f $archiveName)
             Remove-DownloadArtifacts -Path $archivePath
-            Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $archiveName -OutputFile $archivePath
+            Download-ReleaseAsset -Repository $Repo -Tag $ReleaseTag -AssetName $archiveName -OutputFile $archivePath -ExpectedSha256 $pinnedSha256[$archiveName]
             if (-not (Test-ZipArchiveIntegrity -ZipFile $archivePath)) {
                 Fail "archive failed integrity check after retry: $archiveName"
             }

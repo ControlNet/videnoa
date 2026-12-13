@@ -429,6 +429,39 @@ describe("EditorPage drag-and-drop", () => {
 	});
 });
 
+describe("EditorPage deletion", () => {
+	it("undoes a node and its connections deleted together in one step", () => {
+		const first = { id: "n1", type: "pipeline", position: { x: 0, y: 0 }, data: { nodeType: "VideoInput", params: {} } };
+		const second = { id: "n2", type: "pipeline", position: { x: 0, y: 0 }, data: { nodeType: "VideoInput", params: {} } };
+		const edge = { id: "e1", source: "n1", target: "n2", sourceHandle: "frames", targetHandle: "frames" };
+		useWorkflowStore.setState({ nodes: [first, second], edges: [edge] });
+		render(<EditorPage />);
+		const props = reactFlowMock.props as {
+			onEdgesChange: (changes: unknown[]) => void;
+			onNodesChange: (changes: unknown[]) => void;
+			onDelete: (deleted: { nodes: unknown[]; edges: unknown[] }) => void;
+		};
+
+		// React Flow's Delete key: incident edges first, then the node, then onDelete.
+		act(() => {
+			props.onEdgesChange([{ type: "remove", id: "e1" }]);
+			props.onNodesChange([{ type: "remove", id: "n1" }]);
+			props.onDelete({ nodes: [first], edges: [edge] });
+		});
+
+		expect(useWorkflowStore.getState().nodes.map((node) => node.id)).toEqual(["n2"]);
+		expect(useWorkflowStore.getState().edges).toEqual([]);
+		expect(useWorkflowStore.getState().past).toHaveLength(1);
+
+		act(() => {
+			useWorkflowStore.getState().undo();
+		});
+
+		expect(useWorkflowStore.getState().nodes.map((node) => node.id)).toEqual(["n1", "n2"]);
+		expect(useWorkflowStore.getState().edges.map((e) => e.id)).toEqual(["e1"]);
+	});
+});
+
 describe("EditorPage Escape shortcut", () => {
 	it("closes the open modal on Escape", () => {
 		useUIStore.setState({ activeModal: "presets" });
@@ -487,35 +520,6 @@ describe("EditorPage node definitions", () => {
 	});
 });
 
-describe("EditorPage unsaved changes", () => {
-	function unload(): Event {
-		const event = new Event("beforeunload", { cancelable: true });
-		window.dispatchEvent(event);
-		return event;
-	}
-
-	it("asks the browser to confirm closing the page only while there are unsaved changes", () => {
-		useWorkflowStore.getState().clear();
-		render(<EditorPage />);
-		expect(unload().defaultPrevented).toBe(false);
-
-		act(() => {
-			useWorkflowStore.getState().addNode({
-				id: "n1",
-				type: "pipeline",
-				position: { x: 0, y: 0 },
-				data: { nodeType: "VideoInput", params: {} },
-			});
-		});
-		expect(unload().defaultPrevented).toBe(true);
-
-		act(() => {
-			useWorkflowStore.getState().markSaved();
-		});
-		expect(unload().defaultPrevented).toBe(false);
-	});
-});
-
 describe("EditorPage empty canvas", () => {
 	it("shows the empty-canvas hints in the selected language", async () => {
 		await i18n.changeLanguage("zh-CN");
@@ -524,5 +528,57 @@ describe("EditorPage empty canvas", () => {
 		expect(screen.getByText("从侧边栏拖入节点以构建管线")).toBeInTheDocument();
 		expect(screen.getByText("或加载一个预设开始")).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "加载预设" })).toBeInTheDocument();
+	});
+});
+
+describe("EditorPage polling and keyboard shortcuts", () => {
+	it("handles rejected background fetchJobs polls without unhandled rejections", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (event: PromiseRejectionEvent) => {
+			unhandled.push(event.reason);
+		};
+		window.addEventListener("unhandledrejection", onUnhandled);
+		jobStoreMocks.fetchJobs.mockRejectedValue(new Error("worker offline"));
+		try {
+			render(<EditorPage />);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(jobStoreMocks.fetchJobs).toHaveBeenCalled();
+			expect(unhandled).toEqual([]);
+		} finally {
+			window.removeEventListener("unhandledrejection", onUnhandled);
+		}
+	});
+
+	it("ignores Ctrl+Z inside editable fields and supports Shift+Ctrl+z redo", () => {
+		render(<EditorPage />);
+		act(() => {
+			useWorkflowStore.getState().addNode({
+				id: "n1",
+				type: "pipeline",
+				position: { x: 0, y: 0 },
+				data: { nodeType: "VideoInput", params: {} },
+			});
+		});
+		expect(useWorkflowStore.getState().nodes).toHaveLength(1);
+
+		const input = document.createElement("input");
+		document.body.appendChild(input);
+		try {
+			fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+			expect(useWorkflowStore.getState().nodes).toHaveLength(1);
+
+			fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+			expect(useWorkflowStore.getState().nodes).toHaveLength(0);
+
+			// Shift+Ctrl+z with lowercase `z` (e.g. CapsLock on) must still redo.
+			fireEvent.keyDown(document.body, {
+				key: "z",
+				ctrlKey: true,
+				shiftKey: true,
+			});
+			expect(useWorkflowStore.getState().nodes).toHaveLength(1);
+		} finally {
+			input.remove();
+		}
 	});
 });

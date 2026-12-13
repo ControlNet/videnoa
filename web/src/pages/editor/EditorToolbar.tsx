@@ -11,7 +11,7 @@ import {
 	Trash2,
 	Undo2,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { apiErrorCode, saveWorkflow } from "@/api/client";
@@ -28,8 +28,8 @@ import {
 import { Input } from "@/components/ui/input";
 import {
 	Popover,
+	PopoverAnchor,
 	PopoverContent,
-	PopoverTrigger,
 } from "@/components/ui/popover";
 import {
 	Tooltip,
@@ -100,8 +100,11 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 	const [confirmClear, setConfirmClear] = useState(false);
 	const [runDialogOpen, setRunDialogOpen] = useState(false);
 	const [runInputs, setRunInputs] = useState<WorkflowPort[]>([]);
+	const [running, setRunning] = useState(false);
+	const runInFlightRef = useRef(false);
 
 	const handleRun = async () => {
+		if (runInFlightRef.current) return;
 		const workflow = useWorkflowStore.getState().exportWorkflow();
 		const inputs = workflow.interface?.inputs ?? [];
 		const workflowName = currentFile?.name ?? "Editor workflow";
@@ -110,6 +113,8 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 			setRunInputs(inputs);
 			setRunDialogOpen(true);
 		} else {
+			runInFlightRef.current = true;
+			setRunning(true);
 			try {
 				const jobId = await useJobStore
 					.getState()
@@ -121,6 +126,9 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				toast.error(
 					err instanceof Error ? err.message : t("toolbar.toast.submitFailed"),
 				);
+			} finally {
+				runInFlightRef.current = false;
+				setRunning(false);
 			}
 		}
 	};
@@ -143,7 +151,10 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 					filename: currentFile.filename,
 					overwrite: true,
 				});
-				useWorkflowStore.getState().markSaved({ nodes, edges });
+				// A load or clear while the save ran replaces the current file.
+				if (useWorkflowStore.getState().currentFile === currentFile) {
+					useWorkflowStore.getState().markSaved({ nodes, edges });
+				}
 				toast.success(t("toolbar.toast.workflowSaved"));
 			} catch (err) {
 				reportSaveError(err, currentFile.filename.replace(/\.json$/, ""));
@@ -157,19 +168,23 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 		const name = saveName.trim();
 		if (!name) return;
 		try {
-			const { nodes, edges, exportWorkflow } = useWorkflowStore.getState();
+			const { nodes, edges, exportWorkflow, savedFingerprint } =
+				useWorkflowStore.getState();
 			const entry = await saveWorkflow(
 				name,
 				saveDesc.trim(),
 				exportWorkflow(),
 				overwrite ? { overwrite: true } : undefined,
 			);
-			useWorkflowStore.getState().setCurrentFile({
-				filename: entry.filename,
-				name: entry.name,
-				description: entry.description,
-			});
-			useWorkflowStore.getState().markSaved({ nodes, edges });
+			// A workflow loaded or cleared while the save ran is not this file.
+			if (useWorkflowStore.getState().savedFingerprint === savedFingerprint) {
+				useWorkflowStore.getState().setCurrentFile({
+					filename: entry.filename,
+					name: entry.name,
+					description: entry.description,
+				});
+				useWorkflowStore.getState().markSaved({ nodes, edges });
+			}
 			toast.success(t("toolbar.toast.workflowSaved"));
 			setReplaceTarget(null);
 			setSavePopoverOpen(false);
@@ -242,7 +257,8 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				/>
 
 				<Popover open={savePopoverOpen} onOpenChange={setSavePopoverOpen}>
-					<PopoverTrigger asChild>
+					{/* An anchor, not a trigger: Save opens Save as itself only when no file is loaded. */}
+					<PopoverAnchor asChild>
 						<div>
 							<ToolbarButton
 								icon={Save}
@@ -253,7 +269,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 								disabled={nodeCount === 0}
 							/>
 						</div>
-					</PopoverTrigger>
+					</PopoverAnchor>
 					<PopoverContent className="w-72" side="bottom" align="center">
 						<div className="space-y-2">
 							<p className="text-sm font-medium">
@@ -321,7 +337,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 					onClick={() => {
 						void handleRun();
 					}}
-					disabled={nodeCount === 0}
+					disabled={nodeCount === 0 || running}
 				/>
 				<ToolbarButton
 					icon={FolderInput}

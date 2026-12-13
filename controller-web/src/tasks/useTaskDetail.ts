@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 
 import { type ApiClient, ApiClientError } from "../api/client"
 import { type TaskDetail, taskDetailSchema } from "../api/taskSchemas"
+import { deltasSince } from "../events/deltas"
 import { appTaskUpdateStore } from "../events/taskUpdates"
 import { appInvalidationStore } from "../events/store"
 
@@ -12,12 +13,14 @@ const attemptPageMaximum = 500
 type DetailOwner = {
   readonly taskId: string
   readonly generation: number
+  readonly selectionGeneration: number
 }
 
 type HistoryRequest = {
   readonly controller: AbortController
-  readonly owner: DetailOwner
+  readonly taskId: string
   readonly offset: number
+  readonly headAttemptId: string | null
 }
 
 export type TaskDetailData = {
@@ -60,11 +63,18 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const [loadingMore, setLoadingMore] = useState(false)
   const selectedTaskId = useRef(taskId)
   const generationRef = useRef(generation)
+  const selectionGenerationRef = useRef(0)
   const detailRef = useRef<TaskDetail | null>(null)
   const detailOwnerRef = useRef<DetailOwner | null>(null)
   const historyRequestRef = useRef<HistoryRequest | null>(null)
+  const detailRequestInFlight = useRef(false)
+  const pendingSameTaskRefresh = useRef(false)
 
   useLayoutEffect(() => {
+    if (selectedTaskId.current !== taskId) {
+      selectionGenerationRef.current += 1
+      detailOwnerRef.current = null
+    }
     selectedTaskId.current = taskId
   }, [taskId])
 
@@ -79,28 +89,59 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   const ownsHistoryRequest = useCallback((request: HistoryRequest): boolean => {
     return historyRequestRef.current === request
       && !request.controller.signal.aborted
-      && selectedTaskId.current === request.owner.taskId
-      && generationRef.current === request.owner.generation
+      && selectedTaskId.current === request.taskId
   }, [])
   const reload = useCallback(() => {
     cancelHistoryRequest()
+    selectionGenerationRef.current += 1
     generationRef.current += 1
     setGeneration(generationRef.current)
   }, [cancelHistoryRequest])
+  /*
+   * A processing task reports progress about once a second. Restarting the
+   * detail GET on each of those aborts it before a slow Controller can answer,
+   * so the first load never finishes; instead one refresh is queued and runs
+   * when the GET in flight settles.
+   */
+  const refreshSameTask = useCallback(() => {
+    if (detailRequestInFlight.current) {
+      pendingSameTaskRefresh.current = true
+      return
+    }
+    generationRef.current += 1
+    setGeneration(generationRef.current)
+  }, [])
   const loadMore = useCallback(() => {
     const current = detailRef.current
     const owner = detailOwnerRef.current
-    if (current === null || owner === null || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
+    if (
+      current === null
+      || owner === null
+      || selectedTaskId.current !== owner.taskId
+      || selectionGenerationRef.current !== owner.selectionGeneration
+    ) return
     const offset = current.attempts.length
     if (historyRequestRef.current !== null || offset >= current.total) return
-    const request = { controller: new AbortController(), owner, offset } satisfies HistoryRequest
+    const headAttemptId = current.attempts[0]?.id ?? null
+    const request = { controller: new AbortController(), taskId: owner.taskId, offset, headAttemptId } satisfies HistoryRequest
     historyRequestRef.current = request
     setLoadingMore(true)
-    void apiClient.request(`api/tasks/${owner.taskId}?limit=${attemptPageSize}&offset=${offset}`, { schema: taskDetailSchema, signal: request.controller.signal }).then(
+    void apiClient.request(`api/tasks/${request.taskId}?limit=${attemptPageSize}&offset=${offset}`, { schema: taskDetailSchema, signal: request.controller.signal }).then(
       (value) => {
-        if (!ownsHistoryRequest(request) || value.task.id !== owner.taskId || value.offset !== offset) return
+        if (!ownsHistoryRequest(request)) return
         const activeDetail = detailRef.current
-        if (activeDetail === null || activeDetail.task.id !== owner.taskId || activeDetail.attempts.length !== offset) return
+        if (
+          value.task.id !== request.taskId
+          || value.offset !== offset
+          || activeDetail === null
+          || activeDetail.task.id !== request.taskId
+          || activeDetail.attempts.length !== offset
+          || (activeDetail.attempts[0]?.id ?? null) !== request.headAttemptId
+        ) {
+          historyRequestRef.current = null
+          setLoadingMore(false)
+          return
+        }
         const attemptIds = new Set(activeDetail.attempts.map((attempt) => attempt.id))
         const appended = value.attempts.filter((attempt) => !attemptIds.has(attempt.id))
         const attempts = [...activeDetail.attempts, ...appended].slice(0, value.total)
@@ -131,7 +172,13 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   }, [apiClient, ownsHistoryRequest])
 
   useEffect(() => {
-    const owner = { taskId, generation } satisfies DetailOwner
+    return () => {
+      abortHistoryRequest()
+    }
+  }, [abortHistoryRequest, taskId])
+
+  useEffect(() => {
+    const owner = { taskId, generation, selectionGeneration: selectionGenerationRef.current } satisfies DetailOwner
     const controller = new AbortController()
     /*
      * Selecting a different task invalidates what is on screen; refreshing the
@@ -149,13 +196,13 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
     if (isSelectionChange) {
       detailRef.current = null
       detailOwnerRef.current = null
+      abortHistoryRequest()
     }
-    abortHistoryRequest()
     queueMicrotask(() => {
       if (controller.signal.aborted || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
       setError(null)
-      setLoadingMore(false)
       if (isSelectionChange) {
+        setLoadingMore(false)
         setDetail(null)
         setLoading(true)
       }
@@ -165,19 +212,39 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
      * page: re-requesting the default page collapsed an expanded history back to
      * 100 attempts on every update.
      */
-    const retained = isSelectionChange ? null : detailRef.current
-    const limit = Math.min(Math.max(retained?.attempts.length ?? attemptPageSize, attemptPageSize), attemptPageMaximum)
+    detailRequestInFlight.current = true
+    pendingSameTaskRefresh.current = false
+    const retainedAtStart = isSelectionChange ? null : detailRef.current
+    const limit = Math.min(Math.max(retainedAtStart?.attempts.length ?? attemptPageSize, attemptPageSize), attemptPageMaximum)
     void apiClient.request(`api/tasks/${owner.taskId}?limit=${limit}&offset=0`, { schema: taskDetailSchema, signal: controller.signal }).then(
       (value) => {
         if (controller.signal.aborted || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
-        const next = withRetainedAttempts(value, retained)
+        const currentRetained = isSelectionChange ? null : detailRef.current
+        const next = withRetainedAttempts(value, currentRetained)
         detailRef.current = next
         detailOwnerRef.current = owner
+        const pendingHistory = historyRequestRef.current
+        if (
+          pendingHistory !== null
+          && (
+            pendingHistory.taskId !== next.task.id
+            || next.attempts.length !== pendingHistory.offset
+            || next.attempts.length >= next.total
+            || (next.attempts[0]?.id ?? null) !== pendingHistory.headAttemptId
+          )
+        ) {
+          abortHistoryRequest()
+          setLoadingMore(false)
+        }
         setDetail(next)
         setLoading(false)
+        detailRequestInFlight.current = false
+        if (pendingSameTaskRefresh.current) refreshSameTask()
       },
       (reason: unknown) => {
         if (controller.signal.aborted || selectedTaskId.current !== owner.taskId || generationRef.current !== owner.generation) return
+        detailRequestInFlight.current = false
+        pendingSameTaskRefresh.current = false
         if (reason instanceof ApiClientError) {
           setError(reason.code === "network_failure" ? "Controller could not load task detail." : reason.message)
           setLoading(false)
@@ -188,9 +255,8 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
     )
     return () => {
       controller.abort()
-      abortHistoryRequest()
     }
-  }, [abortHistoryRequest, apiClient, generation, taskId])
+  }, [abortHistoryRequest, apiClient, generation, refreshSameTask, taskId])
 
   useEffect(() => {
     if (invalidation.generation <= appliedInvalidation.current) return
@@ -199,10 +265,16 @@ export function useTaskDetail(apiClient: ApiClient, taskId: string): TaskDetailD
   }, [invalidation.generation, reload])
 
   useEffect(() => {
-    if (update.generation <= appliedGeneration.current) return
+    const applied = appliedGeneration.current
+    if (update.generation <= applied) return
     appliedGeneration.current = update.generation
-    if (update.task?.id === taskId) queueMicrotask(reload)
-  }, [reload, taskId, update.generation, update.task])
+    const { values, complete } = deltasSince(update.recent, applied)
+    if (!complete) {
+      queueMicrotask(reload)
+    } else if (values.some((task) => task.id === taskId)) {
+      queueMicrotask(refreshSameTask)
+    }
+  }, [refreshSameTask, reload, taskId, update.generation, update.recent])
 
   return { detail, error, loading, loadingMore, loadMore, reload }
 }

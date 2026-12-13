@@ -5,6 +5,7 @@ import {
   browseDirectory,
   cancelJob,
   deleteJobHistory,
+  deletePreview,
   deleteWorkflow,
   getJob,
   getPerformanceCapabilities,
@@ -611,6 +612,26 @@ describe('subscribeToProgress()', () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it('stays silent after an explicit close', () => {
+    const onProgress = vi.fn();
+    const onClose = vi.fn();
+    const subscription = subscribeToProgress('job-1', onProgress, onClose);
+    const socket = FakeWebSocket.instances[0];
+
+    // The owner already reset its state; a late close event or message from
+    // this socket must not touch the subscription that replaced it.
+    subscription.close();
+    socket.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({ type: 'progress', current_frame: 1, total_frames: 2, fps: 1, eta_seconds: 1 }),
+      }),
+    );
+    socket.onclose?.();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onProgress).not.toHaveBeenCalled();
+  });
+
   it('still reconnects while subscribed', () => {
     subscribeToProgress('job-1', vi.fn(), vi.fn());
 
@@ -618,6 +639,14 @@ describe('subscribeToProgress()', () => {
     vi.advanceTimersByTime(2_000);
 
     expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+});
+
+describe('deletePreview()', () => {
+  it('resolves on the empty 204 the server answers with', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await expect(deletePreview('preview-1')).resolves.toBeUndefined();
   });
 });
 
@@ -652,5 +681,27 @@ describe('directory listing errors', () => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }));
 
     await expect(browseDirectory('/data')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenCalledWith('/api/fs/browse?path=%2Fdata', undefined);
+  });
+
+  it('browseDirectory forwards a non-empty prefix query parameter and omits an empty one', async () => {
+    const entries = [{ name: 'video.mkv', is_dir: false, path: '/data/video.mkv' }];
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(entries), { status: 200 }));
+
+    await expect(browseDirectory('/data/', 'vid')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      '/api/fs/browse?path=%2Fdata%2F&prefix=vid',
+      undefined,
+    );
+
+    await expect(browseDirectory('/data/', '')).resolves.toEqual(entries);
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      '/api/fs/browse?path=%2Fdata%2F',
+      undefined,
+    );
   });
 });

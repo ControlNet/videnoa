@@ -42,6 +42,7 @@ export function validateUnitWorkflow(workflow) {
 			"videnoa-win64-smoke.7z",
 			"-mx=0",
 			"7z t $firstVolume",
+			"$global:LASTEXITCODE = 0",
 			"Swatinem/rust-cache@",
 			"CARGO_TARGET_DIR",
 		],
@@ -56,6 +57,16 @@ export function validateUnitWorkflow(workflow) {
 	// command's exit code; bash -eo pipefail stops at the first failing crate.
 	const cargoStep = jobs["rust-tests"].steps.find((step) => step.run?.includes("cargo test --locked -p videnoa-core"));
 	requireValue(cargoStep?.shell === "bash", "rust-tests: the Cargo test step must use shell: bash");
+	// Controller code is otherwise tested only on Linux.
+	const controllerStep = jobs["rust-tests"].steps.find((step) => step.run?.includes("cargo test --locked -p videnoa-controller --lib"));
+	requireValue(
+		controllerStep?.if === "runner.os == 'Windows'" && controllerStep.shell === "bash",
+		"rust-tests: must run cargo test --locked -p videnoa-controller --lib on Windows with shell: bash",
+	);
+	requireValue(
+		jobs["rust-tests"].strategy?.matrix?.os?.includes("windows-latest"),
+		"rust-tests: the matrix must include windows-latest",
+	);
 	for (const name of [
 		"package-linux64-smoke",
 		"package-win64-smoke",
@@ -79,16 +90,35 @@ export function validateUnitWorkflow(workflow) {
 	}
 	requireText(jobs["web-build-check"], "web-build-check", ["actions/upload-artifact@", "worker-web-windows", "if-no-files-found"]);
 	requireText(jobs["package-win64-smoke"], "package-win64-smoke", ["actions/download-artifact@", "worker-web-windows", "-FrontendDist"]);
-	// The whole workspace is held to fmt, strict Clippy and advisory checks.
-	requireText(requireJob(jobs, "workspace-quality"), "workspace-quality", [
+	// The whole workspace is held to fmt, strict Clippy, desktop tests,
+	// advisory and license checks.
+	const workspaceQuality = requireJob(jobs, "workspace-quality");
+	requireText(workspaceQuality, "workspace-quality", [
 		"cargo fmt --all -- --check",
 		"cargo clippy --locked --workspace --all-targets -- -D warnings",
+		"cargo test --locked -p videnoa-desktop",
 		"EmbarkStudios/cargo-deny-action@",
-		"check advisories",
+		"check advisories licenses",
 	]);
+	const webBuildStepIndex = workspaceQuality.steps.findIndex((step) =>
+		step.run?.includes("npm run build"),
+	);
+	const desktopTestStep = workspaceQuality.steps.find((step) =>
+		step.run?.includes("cargo test --locked -p videnoa-desktop"),
+	);
+	const desktopTestIndex = workspaceQuality.steps.indexOf(desktopTestStep);
+	requireValue(
+		webBuildStepIndex >= 0 && desktopTestIndex > webBuildStepIndex,
+		"workspace-quality: desktop tests must run after building web assets",
+	);
+	requireValue(
+		desktopTestStep?.env?.VIDENOA_WEB_PREBUILT === "1",
+		"workspace-quality: desktop tests must set VIDENOA_WEB_PREBUILT=1",
+	);
 	requireText(requireJob(jobs, "workflow-contracts"), "workflow-contracts", [
 		"npm ci --no-fund",
 		"scripts/tests/package_dist_download_test.sh",
+		"scripts/tests/package_dist_source_copy_test.sh",
 		"scripts/tests/setup_dev_media_tools_test.sh",
 		"validate_ci_release_workflows.test.mjs",
 	]);

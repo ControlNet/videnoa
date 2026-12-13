@@ -11,6 +11,7 @@ import {
 	MiniMap,
 	type Node,
 	type NodeChange,
+	type OnDelete,
 	ReactFlow,
 	ReactFlowProvider,
 	useReactFlow,
@@ -24,7 +25,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useJobStore } from "@/stores/job-store";
 import { useNodeDefinitions } from "@/stores/node-definitions-store";
 import { useUIStore } from "@/stores/ui-store";
-import { selectIsDirty, useWorkflowStore } from "@/stores/workflow-store";
+import { useWorkflowStore } from "@/stores/workflow-store";
 import {
 	type NodeParamValue,
 	type NodeTypeName,
@@ -133,8 +134,8 @@ function EditorCanvas() {
 	const submittedJobId = useWorkflowStore((s) => s.submittedJobId);
 
 	useEffect(() => {
-		void fetchJobs();
-		const id = setInterval(() => void fetchJobs(), 2_000);
+		void fetchJobs().catch(() => undefined);
+		const id = setInterval(() => void fetchJobs().catch(() => undefined), 2_000);
 		return () => clearInterval(id);
 	}, [fetchJobs]);
 
@@ -169,26 +170,14 @@ function EditorCanvas() {
 		};
 	}, []);
 
-	const isDirty = useWorkflowStore(selectIsDirty);
-	useEffect(() => {
-		if (!isDirty) return;
-		// Closing or reloading the page would drop the unsaved canvas.
-		const confirmUnload = (event: BeforeUnloadEvent) => {
-			event.preventDefault();
-			event.returnValue = "";
-		};
-		window.addEventListener("beforeunload", confirmUnload);
-		return () => {
-			window.removeEventListener("beforeunload", confirmUnload);
-		};
-	}, [isDirty]);
-
+	// React Flow reports a deletion as edge removals, then node removals, then
+	// `onDelete`. Removals are applied in `onDelete` alone so one Delete is one
+	// undo step instead of two.
 	const onNodesChange = useCallback(
-		(changes: NodeChange[]) => {
-			const hasStructural = changes.some(
-				(c) => c.type === "remove" || c.type === "add",
-			);
-			if (hasStructural) {
+		(allChanges: NodeChange[]) => {
+			const changes = allChanges.filter((c) => c.type !== "remove");
+			if (changes.length === 0) return;
+			if (changes.some((c) => c.type === "add")) {
 				setNodes(applyNodeChanges(changes, nodes) as Node<PipelineNodeData>[]);
 			} else {
 				useWorkflowStore.setState({
@@ -200,17 +189,26 @@ function EditorCanvas() {
 	);
 
 	const onEdgesChange = useCallback(
-		(changes: EdgeChange[]) => {
-			const hasStructural = changes.some(
-				(c) => c.type === "remove" || c.type === "add",
-			);
-			if (hasStructural) {
+		(allChanges: EdgeChange[]) => {
+			const changes = allChanges.filter((c) => c.type !== "remove");
+			if (changes.length === 0) return;
+			if (changes.some((c) => c.type === "add")) {
 				setEdges(applyEdgeChanges(changes, edges));
 			} else {
 				useWorkflowStore.setState({ edges: applyEdgeChanges(changes, edges) });
 			}
 		},
 		[edges, setEdges],
+	);
+
+	const onDelete: OnDelete = useCallback(
+		({ nodes: deletedNodes, edges: deletedEdges }) => {
+			useWorkflowStore.getState().removeElements(
+				deletedNodes.map((node) => node.id),
+				deletedEdges.map((edge) => edge.id),
+			);
+		},
+		[],
 	);
 
 	const isValidConnection: IsValidConnection = useCallback(
@@ -329,14 +327,26 @@ function EditorCanvas() {
 	);
 
 	useEffect(() => {
+		function isEditableTarget(target: EventTarget | null): boolean {
+			if (!(target instanceof HTMLElement)) return false;
+			const tag = target.tagName;
+			return (
+				tag === "INPUT" ||
+				tag === "TEXTAREA" ||
+				tag === "SELECT" ||
+				target.isContentEditable
+			);
+		}
+
 		function handleKeyDown(e: KeyboardEvent) {
-			if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
+			const key = e.key.toLowerCase();
+			if ((e.ctrlKey || e.metaKey) && key === "z" && !isEditableTarget(e.target)) {
 				e.preventDefault();
-				undo();
-			}
-			if ((e.ctrlKey || e.metaKey) && e.key === "Z" && e.shiftKey) {
-				e.preventDefault();
-				redo();
+				if (e.shiftKey) {
+					redo();
+				} else {
+					undo();
+				}
 			}
 			// A nested dialog (e.g. a delete confirmation) that consumed Escape
 			// must not also close the modal underneath it.
@@ -437,6 +447,7 @@ function EditorCanvas() {
 					edges={styledEdges}
 					onNodesChange={onNodesChange}
 					onEdgesChange={onEdgesChange}
+					onDelete={onDelete}
 					onConnect={onConnect}
 					onDrop={onDrop}
 					onDragOver={onDragOver}

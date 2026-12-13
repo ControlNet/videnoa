@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(
-	path.dirname(new URL(import.meta.url).pathname),
+	path.dirname(fileURLToPath(import.meta.url)),
 	"../..",
 );
 const require = createRequire(
@@ -74,6 +75,11 @@ export function validateJobHygiene(jobs, workflowName) {
 				);
 			}
 			if (typeof step.run !== "string") continue;
+			// Inside double quotes bash reads \\` as a backslash plus a command substitution.
+			requireValue(
+				!step.run.includes("\\\\`"),
+				`${workflowName}.${jobName} must escape backticks with a single backslash`,
+			);
 			for (const line of step.run.split("\n")) {
 				if (!/\bcargo (test|clippy|build)\b/.test(line)) continue;
 				requireValue(

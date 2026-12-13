@@ -1,9 +1,12 @@
 import { z } from "zod"
 
 const unsignedIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
+const positiveIntegerSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
 const positiveU16Schema = z.number().int().min(1).max(65_535)
-const sessionDurationSchema = z.number().int().min(1)
-const durationSchema = z.number().int().min(1).max(604_800)
+const positiveU32Schema = z.number().int().min(1).max(4_294_967_295)
+// One hundred years, the Controller's MAX_DURATION_SECONDS.
+export const MAX_DURATION_SECONDS = 3_153_600_000
+const durationSchema = z.number().int().min(1).max(MAX_DURATION_SECONDS)
 
 // Settings groups are read loosely from responses (a newer Controller may add
 // a field) and sent strictly: settingsUpdateRequestSchema uses `.strict()`.
@@ -15,8 +18,8 @@ export const serverSettingsSchema = z.object({
 export const authSettingsSchema = z
   .object({
     secure_cookie: z.boolean(),
-    session_absolute_seconds: sessionDurationSchema,
-    session_idle_seconds: sessionDurationSchema,
+    session_absolute_seconds: durationSchema,
+    session_idle_seconds: durationSchema,
   })
   .strict()
   .refine((auth) => auth.session_idle_seconds <= auth.session_absolute_seconds, {
@@ -32,20 +35,39 @@ export const schedulerStatusSchema = z.object({
   max_concurrent_downloads: positiveU16Schema,
 })
 
+// Response schemas follow startup validation (config/validate.rs) so a valid
+// controller.toml never makes the Settings page unloadable.
 export const timeoutSettingsSchema = z.object({
-  health_seconds: durationSchema,
-  poll_seconds: durationSchema,
-  transfer_seconds: durationSchema,
+  health_seconds: positiveIntegerSchema,
+  poll_seconds: positiveIntegerSchema,
+  transfer_seconds: positiveIntegerSchema,
 })
 
+const timeoutSettingsUpdateSchema = z
+  .object({
+    health_seconds: durationSchema,
+    poll_seconds: durationSchema,
+    transfer_seconds: durationSchema,
+  })
+  .strict()
+
 const retrySettingsObject = z.object({
-  initial_seconds: durationSchema,
-  maximum_seconds: durationSchema,
-  max_attempts: z.number().int().min(1).max(100),
+  initial_seconds: positiveIntegerSchema,
+  maximum_seconds: positiveIntegerSchema,
+  max_attempts: positiveU32Schema,
 })
-const retryInOrder = (retry: z.infer<typeof retrySettingsObject>) => retry.initial_seconds <= retry.maximum_seconds
+const retrySettingsUpdateObject = z
+  .object({
+    initial_seconds: durationSchema,
+    maximum_seconds: durationSchema,
+    max_attempts: positiveU32Schema,
+  })
+  .strict()
+const retryInOrder = (retry: { readonly initial_seconds: number; readonly maximum_seconds: number }) =>
+  retry.initial_seconds <= retry.maximum_seconds
 const retryOrderIssue = { message: "Initial delay must not exceed maximum delay.", path: ["initial_seconds"] }
 export const retrySettingsSchema = retrySettingsObject.refine(retryInOrder, retryOrderIssue)
+const retrySettingsUpdateSchema = retrySettingsUpdateObject.refine(retryInOrder, retryOrderIssue)
 
 // Mirrors the Controller check: each relay is an absolute http or https URL.
 const relayUrlSchema = z.string().refine((value) => {
@@ -63,8 +85,8 @@ export const settingsUpdateRequestSchema = z
     server: serverSettingsSchema.strict(),
     auth: authSettingsSchema,
     scheduler: schedulerStatusSchema.strict(),
-    timeouts: timeoutSettingsSchema.strict(),
-    retry: retrySettingsObject.strict().refine(retryInOrder, retryOrderIssue),
+    timeouts: timeoutSettingsUpdateSchema,
+    retry: retrySettingsUpdateSchema,
     iroh: z.object({ relay_urls: z.array(relayUrlSchema), use_public_relays: z.boolean() }).strict().optional(),
   })
   .strict()
@@ -79,8 +101,8 @@ export const settingsResponseSchema = z
     restart_required: z.boolean(),
     server: serverSettingsSchema,
     secure_cookie: z.boolean(),
-    session_absolute_seconds: sessionDurationSchema,
-    session_idle_seconds: sessionDurationSchema,
+    session_absolute_seconds: durationSchema,
+    session_idle_seconds: durationSchema,
     scheduler: schedulerStatusSchema,
     timeouts: timeoutSettingsSchema,
     retry: retrySettingsSchema,

@@ -481,6 +481,128 @@ async fn a_malformed_workflow_interface_is_listed_invalid_without_hiding_the_oth
 }
 
 #[tokio::test]
+async fn a_per_workflow_4xx_interface_error_lists_only_that_workflow_invalid() -> TestResult {
+    // Given: a Worker whose first workflow's interface route returns a per-workflow 4xx
+    // while another workflow and the presets are healthy.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    for status in [400, 409, 422] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Workflows,
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!([
+                    {
+                        "filename": "broken-interface.json",
+                        "name": "Broken",
+                        "description": "",
+                        "workflow": {},
+                        "has_interface": true,
+                    },
+                    {
+                        "filename": "eligible-workflow.json",
+                        "name": "Eligible",
+                        "description": "",
+                        "workflow": {},
+                        "has_interface": true,
+                    },
+                ]))?,
+            }))
+            .await;
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Interface,
+                status,
+                body: br#"{"error":"invalid JSON"}"#.to_vec(),
+            }))
+            .await;
+
+        // When: the catalog is refreshed.
+        let capabilities = client.capabilities().await?;
+
+        // Then: only the failing workflow is invalid and the rest of the catalog loads.
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("broken-interface.json")),
+            Some(Compatibility::Incompatible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("eligible-workflow.json")),
+            Some(Compatibility::Eligible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.compatibility(&WorkflowName::new("eligible-preset")),
+            Some(Compatibility::Eligible),
+            "HTTP {status}"
+        );
+        assert_eq!(
+            capabilities.invalid_workflows(),
+            vec![InvalidWorkflow {
+                name: WorkflowName::new("broken-interface.json"),
+                kind: WorkflowKind::Workflow,
+                reason: "the worker rejected this workflow's interface request".to_owned(),
+            }],
+            "HTTP {status}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_level_errors_on_workflow_interface_still_fail_capabilities() -> TestResult {
+    // Given: a Worker whose workflow interface route fails with worker-level errors.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    for (status, expected) in [
+        (
+            401,
+            VidenoaClientError::ClientStatus {
+                status: 401,
+                reason: None,
+                code: None,
+            },
+        ),
+        (
+            403,
+            VidenoaClientError::ClientStatus {
+                status: 403,
+                reason: None,
+                code: None,
+            },
+        ),
+        (429, VidenoaClientError::RateLimited),
+        (503, VidenoaClientError::ServerStatus { status: 503 }),
+    ] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::Interface,
+                status,
+                body: Vec::new(),
+            }))
+            .await;
+
+        // When / Then: worker-level failures still abort capability refresh.
+        let error = client
+            .capabilities()
+            .await
+            .expect_err("worker-level status must fail capabilities");
+        assert_eq!(error, expected, "HTTP {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_preset_shadowed_by_a_saved_workflow_is_invalid() -> TestResult {
     // Given: a Worker with a saved workflow `eligible-workflow.json` and a
     // preset `eligible-workflow`, which `/api/run` resolves to the workflow.
@@ -1030,6 +1152,44 @@ async fn a_refused_host_name_is_reported_by_every_job_request() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_refused_host_name_is_reported_by_file_downloads_and_deletes() -> TestResult {
+    // Given: a Worker whose file routes refuse the Host this Controller uses.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    let reason = "host 'nas.local' is not allowed; add it to the worker's allowed hosts";
+    let body = format!(r#"{{"error":"{reason}","code":"host_not_allowed"}}"#).into_bytes();
+    let refused = VidenoaClientError::ClientStatus {
+        status: 403,
+        reason: Some(reason.to_owned()),
+        code: Some(ErrorCode::HostNotAllowed),
+    };
+    for route in [Route::Download, Route::DeleteFile] {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route,
+                status: 403,
+                body: body.clone(),
+            }))
+            .await;
+    }
+
+    // When: the Controller downloads and deletes a file.
+    let path = FileApiPath::parse("task-992/output.mp4")?;
+    let download = client.download(&path, &mut TrackedWriter::default()).await;
+    let delete = client.delete_file(&path).await;
+
+    // Then: both say the Worker refused the host, not that the password is wrong.
+    assert_eq!(download.expect_err("refused download"), refused);
+    assert_eq!(delete.expect_err("refused delete"), refused);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_request_stall_and_truncation_errors_remain_distinct() -> TestResult {
     // Given: short configured request/stall bounds and one stored multi-chunk file.
@@ -1121,6 +1281,32 @@ fn remote_paths_and_tls_configuration_are_parse_only_and_platform_independent() 
         FileApiPath::parse("../escape").expect_err("parent path must fail"),
         VidenoaClientError::InvalidFilePath
     );
+    Ok(())
+}
+
+#[test]
+fn sibling_output_path_keeps_the_windows_worker_separator() -> TestResult {
+    // Given: upload paths as a Windows Worker reports them, relative and on another drive.
+    for (uploaded, expected) in [
+        (
+            r"data\workspace\task\input.mkv",
+            r"data\workspace\task\output.mp4",
+        ),
+        (r"C:\w\task\input.mkv", r"C:\w\task\output.mp4"),
+        (
+            r"..\data/workspace\input.mkv",
+            r"..\data/workspace\output.mp4",
+        ),
+    ] {
+        // When: the Controller derives the sibling output path on any platform.
+        let output = sibling_output_path(
+            &videnoa_controller::domain::RemotePath::new(uploaded),
+            "output.mp4",
+        )?;
+
+        // Then: the output stays beside the input, in the Worker's own spelling.
+        assert_eq!(output.as_str(), expected, "{uploaded}");
+    }
     Ok(())
 }
 
@@ -1281,4 +1467,57 @@ impl MonotonicClock for ManualClock {
     fn now(&self) -> Duration {
         Duration::from_millis(self.millis.load(Ordering::SeqCst))
     }
+}
+
+#[tokio::test]
+async fn run_body_cut_after_acceptance_is_a_network_failure() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Given: a Worker that accepts the submission, then drops the connection mid-body.
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let worker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n\
+                  content-length: 200\r\n\r\n{\"id\":\"0000",
+            )
+            .await?;
+        socket.flush().await?;
+        std::io::Result::Ok(())
+    });
+    let client = VidenoaClient::new(
+        WorkerApiUrl::parse(&format!("http://{address}/"))?,
+        RemoteTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )?,
+        PayloadLimits::new(JSON_LIMIT, CHUNK_BYTES)?,
+    )?;
+
+    // When: the Controller submits.
+    let error = client
+        .run(
+            &WorkflowName::new("eligible-workflow.json"),
+            SubmissionKey::random(),
+            &BTreeMap::new(),
+        )
+        .await
+        .expect_err("a cut body must fail");
+    worker.await??;
+
+    // Then: acceptance is unknown, so the failure is worker-level and replayable.
+    assert_eq!(error, VidenoaClientError::Network);
+    Ok(())
 }

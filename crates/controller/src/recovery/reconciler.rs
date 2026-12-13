@@ -93,6 +93,44 @@ impl Reconciler {
         Ok(report)
     }
 
+    /// Records on the task's worker that it refused this Controller during a
+    /// transfer stage, as a task pass does for its own requests: rejected
+    /// credentials block the worker, anything else backs it off.
+    ///
+    /// # Errors
+    /// Returns a typed error when the worker health cannot be persisted.
+    pub async fn defer_rejected_worker(
+        &self,
+        task_id: crate::domain::TaskId,
+        error: &VidenoaClientError,
+        now: DateTime<Utc>,
+    ) -> Result<(), RecoveryError> {
+        let Some(worker_id) = self
+            .store
+            .task(task_id)
+            .await?
+            .and_then(|task| task.worker_id)
+        else {
+            return Ok(());
+        };
+        let Some(worker) = self.store.worker(worker_id).await? else {
+            return Ok(());
+        };
+        let Some(stage) = self.shutdown.begin_stage() else {
+            return Ok(());
+        };
+        tracing::warn!(%worker_id, %task_id, %error, "Worker refused a transfer; task deferred");
+        self.defer_for_worker(
+            &worker,
+            task_id,
+            error,
+            now,
+            &stage,
+            &mut RecoveryReport::default(),
+        )
+        .await
+    }
+
     async fn reconcile_task(
         &self,
         task: TaskRecord,
@@ -102,6 +140,12 @@ impl Reconciler {
     ) -> Result<(), RecoveryError> {
         if task.status == TaskStatus::Queued {
             report.push(task.id, RecoveryCommandKind::AwaitReservation);
+            return Ok(());
+        }
+        // A task that turned terminal since its stage started has nothing
+        // left to reconcile; failing it now would rewrite its outcome.
+        if task.status.is_terminal() {
+            report.push(task.id, RecoveryCommandKind::Terminal);
             return Ok(());
         }
         let Some(attempt) = self.store.current_attempt(task.id).await? else {
@@ -116,6 +160,11 @@ impl Reconciler {
                 )
                 .await;
         };
+        if attempt.attempt.task_id != task.id || attempt.attempt.status != task.status {
+            return Err(RecoveryError::Lifecycle(
+                crate::lifecycle::LifecycleError::AttemptMismatch,
+            ));
+        }
         if task.cancel_requested_at.is_none() {
             if let Some(command) = local_first_command(Lifecycle::recovery(task.status)) {
                 report.push(task.id, command);
@@ -174,7 +223,7 @@ impl Reconciler {
             }
         };
         let worker = AssignedWorker {
-            record: worker,
+            record: self.recover_disabled_worker(worker, now, stage).await?,
             client,
             protocol,
         };
