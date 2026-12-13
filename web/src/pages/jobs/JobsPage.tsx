@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { ApiError } from "@/api/client";
 import { PageContainer } from "@/components/layout/PageContainer";
@@ -44,7 +45,7 @@ const STATUS_STYLES: Record<JobStatus, string> = {
 
 function getParamsSummary(
 	params: Job["params"],
-	t: (key: string, options?: Record<string, unknown>) => string,
+	t: TFunction<"jobs">,
 ): string {
 	if (!params || typeof params !== "object" || Array.isArray(params)) {
 		return t("jobs.page.history.params.empty");

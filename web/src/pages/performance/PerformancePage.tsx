@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts";
 import { getPerformanceExport, getPerformanceOverview } from "@/api/client";
@@ -20,7 +21,7 @@ import type {
 
 import "./performance-colors.css";
 
-type TranslateFn = (key: string, options?: Record<string, unknown>) => string;
+type TranslateFn = TFunction<"common">;
 
 const EM_DASH = "—";
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
