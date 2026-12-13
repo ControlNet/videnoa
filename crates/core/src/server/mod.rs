@@ -19,6 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(debug_assertions)]
 use tower_http::services::{ServeDir, ServeFile};
+// Only debug builds serve the SPA from disk; this keeps Cargo's
+// unused-dependency check quiet in release builds.
+#[cfg(not(debug_assertions))]
+use tower_http as _;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
