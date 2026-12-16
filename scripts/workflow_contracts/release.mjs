@@ -213,6 +213,14 @@ export function validateReleaseWorkflow(workflow) {
 		`videnoa-controller-v${expression("env.DIST_VERSION")}-windows-x86_64.zip`,
 		'fail_on_unmatched_files":true',
 	]);
+	// Parallel uploads of the multi-GB archives can time out from inactivity.
+	const publishStep = release.steps.find(
+		(step) => step.name === "Publish GitHub Release",
+	);
+	requireValue(
+		publishStep?.with?.preserve_order === true,
+		"github-release: Publish GitHub Release must set preserve_order: true to upload assets sequentially",
+	);
 	const verify = requireJob(jobs, "release-verify");
 	requireNeeds(verify, "release-verify", [
 		"version-gate",

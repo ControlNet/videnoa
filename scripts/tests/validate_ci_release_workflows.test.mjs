@@ -225,7 +225,7 @@ for (const [label, command] of [["lint", "npm run lint"], ["tests", "npm test"]]
 	expectContractFailure(`Worker web ${label} not run`, () => validateUnitWorkflow(workflow), new RegExp(`web-build-check is missing contract: ${command}`));
 }
 
-// Hygiene contracts: timeouts, SHA-pinned actions, and --locked cargo calls.
+// Hygiene contracts: timeouts, SHA-pinned actions, toolchain inputs, and --locked cargo calls.
 {
 	const workflow = structuredClone(loadWorkflow(unitPath));
 	delete workflow.jobs["rust-tests"]["timeout-minutes"];
@@ -246,6 +246,23 @@ for (const [label, command] of [["lint", "npm run lint"], ["tests", "npm test"]]
 	const publish = workflow.jobs["github-release"].steps.at(-1);
 	publish.uses = publish.uses.replace(/@[0-9a-f]{40}$/, "@v3");
 	expectContractFailure("release action pinned to a mutable tag", () => validateReleaseWorkflow(workflow), /softprops\/action-gh-release@v3 to a commit SHA/);
+}
+for (const [workflowPath, job, validate] of [
+	[unitPath, "workspace-quality", validateUnitWorkflow],
+	[releasePath, "package-linux64", validateReleaseWorkflow],
+]) {
+	const workflow = structuredClone(loadWorkflow(workflowPath));
+	const toolchain = workflow.jobs[job].steps.find((step) => step.uses?.startsWith("dtolnay/rust-toolchain@"));
+	assert.ok(toolchain, `${job}: missing Rust toolchain step`);
+	toolchain.with = { ...toolchain.with, toolchain: "1.100.0" };
+	expectContractFailure(`${job} passes an undeclared toolchain input`, () => validate(workflow), new RegExp(`${job} must not pass toolchain`));
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const publish = workflow.jobs["github-release"].steps.find((step) => step.name === "Publish GitHub Release");
+	assert.ok(publish, "github-release: missing Publish GitHub Release step");
+	delete publish.with.preserve_order;
+	expectContractFailure("release assets uploaded in parallel", () => validateReleaseWorkflow(workflow), /github-release.*preserve_order: true/);
 }
 {
 	const workflow = structuredClone(loadWorkflow(unitPath));

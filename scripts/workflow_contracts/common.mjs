@@ -58,6 +58,8 @@ const PINNED_ACTION = /^[^@\s]+@[0-9a-f]{40}$/;
  * Every job must have a timeout (reusable-workflow calls cannot), every
  * third-party action must be pinned to a full commit SHA, and every direct
  * cargo build/test/clippy invocation must use the committed lockfile.
+ * dtolnay/rust-toolchain is pinned to a version branch, which fixes the
+ * toolchain itself and declares no `toolchain` input.
  */
 export function validateJobHygiene(jobs, workflowName) {
 	for (const [jobName, job] of Object.entries(jobs)) {
@@ -72,6 +74,11 @@ export function validateJobHygiene(jobs, workflowName) {
 				requireValue(
 					PINNED_ACTION.test(step.uses),
 					`${workflowName}.${jobName} must pin ${step.uses} to a commit SHA`,
+				);
+				requireValue(
+					!step.uses.startsWith("dtolnay/rust-toolchain@") ||
+						step.with?.toolchain === undefined,
+					`${workflowName}.${jobName} must not pass toolchain to version-pinned dtolnay/rust-toolchain`,
 				);
 			}
 			if (typeof step.run !== "string") continue;
