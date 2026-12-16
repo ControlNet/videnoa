@@ -20,7 +20,7 @@ use ort::{
         builder::{GraphOptimizationLevel, SessionBuilder},
         Session,
     },
-    value::{DynTensorValueType, DynValue},
+    value::{DynTensorValueType, DynValue, Tensor},
 };
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
@@ -64,6 +64,18 @@ pub struct SessionConfig<'a> {
     pub trt_cache_dir: Option<&'a Path>,
     /// CUDA device the session runs on, for both the TensorRT and CUDA EPs.
     pub device_id: i32,
+}
+
+/// The engine cache entry of a TensorRT session that was given none. It is a
+/// directory of its own because recovery moves a whole entry aside, which must
+/// not take the keyed entries in `trt_cache` along.
+const UNKEYED_TRT_CACHE_ENTRY: &str = "trt_cache/unkeyed";
+
+impl<'a> SessionConfig<'a> {
+    fn trt_cache_entry(&self) -> &'a Path {
+        self.trt_cache_dir
+            .unwrap_or_else(|| Path::new(UNKEYED_TRT_CACHE_ENTRY))
+    }
 }
 
 /// The `device_id` input of an inference node: the CUDA device to run on,
@@ -231,17 +243,10 @@ pub(crate) fn ort_environment() -> Result<&'static Environment> {
 ///
 /// In both cases, if CUDA EP is also unavailable, ORT falls back to CPU.
 pub fn build_session(config: &SessionConfig<'_>) -> Result<Session> {
-    let builder = Session::builder(ort_environment()?)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|error| -> ort::Error { error.into() })?;
-
     let session = match config.backend {
-        InferenceBackend::Tensorrt => match config.trt_cache_dir {
-            Some(entry) => open_trt_cache_entry(entry, |cache_dir| {
-                commit_tensorrt_session(builder.clone(), config, cache_dir)
-            })?,
-            None => commit_tensorrt_session(builder, config, Path::new("trt_cache"))?,
-        },
+        InferenceBackend::Tensorrt => open_trt_cache_entry(config.trt_cache_entry(), |entry| {
+            commit_tensorrt_session(config.model_path, config.device_id, entry)
+        })?,
         InferenceBackend::Cuda => {
             if !CUDA::is_available().unwrap_or(false) {
                 warn!("CUDA EP is not available — inference will fall back to CPU");
@@ -253,7 +258,7 @@ pub fn build_session(config: &SessionConfig<'_>) -> Result<Session> {
                 "Building session with CUDA EP"
             );
 
-            builder
+            session_builder()?
                 .with_execution_providers([CUDA::default()
                     .with_device_id(config.device_id)
                     .build()
@@ -269,15 +274,19 @@ pub fn build_session(config: &SessionConfig<'_>) -> Result<Session> {
     Ok(session)
 }
 
+fn session_builder() -> Result<SessionBuilder> {
+    Ok(Session::builder(ort_environment()?)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|error| -> ort::Error { error.into() })?)
+}
+
 /// Create a session with the TensorRT EP (CUDA EP fallback) whose engine
 /// cache is `cache_dir`. A missing engine is built and written there, which
 /// can take several minutes: while the session is created for static input
 /// shapes, at the first run for dynamic ones (see [`open_trt_cache_entry`]).
-fn commit_tensorrt_session(
-    builder: SessionBuilder,
-    config: &SessionConfig<'_>,
-    cache_dir: &Path,
-) -> Result<Session> {
+///
+/// The caller holds the lock of the cache entry.
+fn commit_tensorrt_session(model_path: &Path, device_id: i32, cache_dir: &Path) -> Result<Session> {
     if let Err(e) = std::fs::create_dir_all(cache_dir) {
         warn!(
             dir = %cache_dir.display(),
@@ -292,7 +301,7 @@ fn commit_tensorrt_session(
 
     debug!(
         backend = "tensorrt",
-        device_id = config.device_id,
+        device_id,
         cache_dir = %cache_dir.display(),
         "Building session with TensorRT EP (CUDA EP fallback)"
     );
@@ -304,6 +313,7 @@ fn commit_tensorrt_session(
         "Initializing TensorRT session (first run may take several minutes)"
     );
 
+    let builder = session_builder()?;
     let (stop_tx, stop_rx) = channel::<()>();
     let cache_dir_for_log = cache_dir.display().to_string();
     let progress_thread = thread::spawn(move || {
@@ -332,13 +342,13 @@ fn commit_tensorrt_session(
                 .with_engine_cache(true)
                 .with_engine_cache_path(&cache_path)
                 .with_fp16(true)
-                .with_device_id(config.device_id)
+                .with_device_id(device_id)
                 .build(),
-            CUDA::default().with_device_id(config.device_id).build(),
+            CUDA::default().with_device_id(device_id).build(),
         ])
         .map_err(|error| -> ort::Error { error.into() })?
-        .commit_from_file(config.model_path)
-        .with_context(|| format!("Failed to load ONNX model: {}", config.model_path.display()));
+        .commit_from_file(model_path)
+        .with_context(|| format!("Failed to load ONNX model: {}", model_path.display()));
 
     let _ = stop_tx.send(());
     let _ = progress_thread.join();
@@ -359,6 +369,12 @@ fn commit_tensorrt_session(
                     cache_bytes_before = before.total_bytes,
                     cache_bytes_after = after.total_bytes,
                     "TensorRT session ready; engine cache updated"
+                );
+            } else if after.file_count == 0 {
+                info!(
+                    elapsed_secs = elapsed,
+                    cache_dir = %cache_dir.display(),
+                    "TensorRT session ready; no cached engine, the first run builds it"
                 );
             } else {
                 info!(
@@ -524,13 +540,14 @@ pub fn model_trt_cache_dir(
 /// input shapes (all shipped SR and FI models) and no explicit TensorRT
 /// profiles, the TensorRT EP loads or builds the engine at the first run,
 /// after the session exists, so the engine cannot be built aside and renamed
-/// into place. For a model with static input shapes, the EP loads or builds
-/// it while the session is created.
+/// into place. [`TrtCachedSession`] guards those runs. For a model with static
+/// input shapes, the EP loads or builds it while the session is created.
 ///
 /// - Session creation holds an exclusive lock on `<entry>.lock`, so processes
 ///   that share the cache never create sessions on the same entry at the
 ///   same time. For static shapes this means one build; the next opener waits
 ///   and loads it.
+/// - An entry whose build was interrupted is moved aside first.
 /// - If the session cannot be created because the cached engine does not
 ///   deserialize, the entry is moved aside to `<entry>.broken-<unix-ms>` and
 ///   the session is created once more on a fresh entry. The EP reports a bad
@@ -541,6 +558,7 @@ pub(crate) fn open_trt_cache_entry<T>(
     mut open: impl FnMut(&Path) -> Result<T>,
 ) -> Result<T> {
     let _lock = lock_trt_cache_entry(entry)?;
+    discard_interrupted_trt_build(entry)?;
     create_trt_cache_entry(entry)?;
     match open(entry) {
         Err(error) if is_engine_load_error(&error) => {
@@ -554,6 +572,242 @@ pub(crate) fn open_trt_cache_entry<T>(
             open(entry)
         }
         result => result,
+    }
+}
+
+/// The smallest and largest size seen on each axis of each model input.
+type ShapeBounds = Vec<Vec<(usize, usize)>>;
+
+/// Whether the TensorRT EP runs `shapes` with the engine it already has. It
+/// keeps one range per axis and builds a new engine when a size falls outside.
+fn bounds_cover(bounds: &ShapeBounds, shapes: &[&[usize]]) -> bool {
+    bounds.len() == shapes.len()
+        && bounds.iter().zip(shapes).all(|(axes, shape)| {
+            axes.len() == shape.len()
+                && axes
+                    .iter()
+                    .zip(*shape)
+                    .all(|((min, max), size)| (min..=max).contains(&size))
+        })
+}
+
+fn widen_bounds(bounds: &mut Option<ShapeBounds>, shapes: &[&[usize]]) {
+    let bounds = bounds.get_or_insert_with(|| {
+        shapes
+            .iter()
+            .map(|shape| shape.iter().map(|&size| (size, size)).collect())
+            .collect()
+    });
+    for (axes, shape) in bounds.iter_mut().zip(shapes) {
+        for ((min, max), &size) in axes.iter_mut().zip(*shape) {
+            *min = size.min(*min);
+            *max = size.max(*max);
+        }
+    }
+}
+
+/// A session whose runs may load, build or rewrite the TensorRT engine cache.
+///
+/// For dynamic input shapes the TensorRT EP reads the cached engine at the
+/// first run, and builds and writes one whenever an input size falls outside
+/// the range the engine was built for. Such runs hold the lock of the cache
+/// entry. A `<entry>.building` file marks a run that writes the cache, so a
+/// process killed in the middle of it leaves a trace for the next one.
+struct TrtCachedSession<S> {
+    /// `None` only after the session could not be created again.
+    session: Option<S>,
+    /// The input sizes this session ran, `None` before its first run.
+    warmed_bounds: Option<ShapeBounds>,
+}
+
+impl<S> TrtCachedSession<S> {
+    fn new(session: S) -> Self {
+        Self {
+            session: Some(session),
+            warmed_bounds: None,
+        }
+    }
+
+    /// Runs `run`, whose model inputs have `shapes`, on the session. `rebuild`
+    /// creates the session again on the entry; the lock is already held, so it
+    /// must not take it.
+    ///
+    /// When the first run fails because the cached engine is unusable, the
+    /// entry is moved aside and `run` is called once more on a new session.
+    fn run<T>(
+        &mut self,
+        entry: &Path,
+        shapes: &[&[usize]],
+        mut rebuild: impl FnMut(&Path) -> Result<S>,
+        mut run: impl FnMut(&mut S) -> Result<T>,
+    ) -> Result<T> {
+        if let (Some(session), Some(bounds)) = (&mut self.session, &self.warmed_bounds) {
+            if bounds_cover(bounds, shapes) {
+                return run(session);
+            }
+        }
+
+        let _lock = lock_trt_cache_entry(entry)?;
+        let interrupted = discard_interrupted_trt_build(entry)?;
+        create_trt_cache_entry(entry)?;
+        if interrupted || self.session.is_none() {
+            self.replace_session(entry, &mut rebuild)?;
+        }
+
+        let mut had_cached_files = has_trt_cache_files(entry);
+        // A first run with a cached engine normally only loads it. Being
+        // killed then must not cost the engine, so it is not marked.
+        if !had_cached_files || self.warmed_bounds.is_some() {
+            info!(
+                entry = %entry.display(),
+                ?shapes,
+                "Building the TensorRT engine for new input shapes (may take several minutes)"
+            );
+            mark_trt_build(entry)?;
+        }
+        let session = self.session.as_mut().context("session is not open")?;
+        let mut result = run(session);
+
+        if let Err(error) = &result {
+            if had_cached_files && is_trt_run_cache_error(error) {
+                warn!(
+                    entry = %entry.display(),
+                    error = %format!("{error:#}"),
+                    "Cached TensorRT engine cannot be used; building it again"
+                );
+                set_aside_trt_cache_entry(entry)?;
+                create_trt_cache_entry(entry)?;
+                mark_trt_build(entry)?;
+                had_cached_files = false;
+                result = self.replace_session(entry, &mut rebuild).and_then(&mut run);
+            }
+        }
+
+        if result.is_ok() {
+            widen_bounds(&mut self.warmed_bounds, shapes);
+        } else {
+            // The EP may have dropped its engine, so the next run can use the
+            // cache again.
+            self.warmed_bounds = None;
+            if !had_cached_files {
+                if let Err(error) = remove_trt_cache_files(entry) {
+                    // The marker stays, so the next run discards the entry.
+                    warn!(
+                        entry = %entry.display(),
+                        error = %format!("{error:#}"),
+                        "Failed to remove the files of a failed TensorRT build"
+                    );
+                    return result;
+                }
+            }
+        }
+        unmark_trt_build(entry);
+        result
+    }
+
+    /// Drops the session before creating its replacement, so that both never
+    /// hold GPU memory at the same time.
+    fn replace_session(
+        &mut self,
+        entry: &Path,
+        rebuild: &mut impl FnMut(&Path) -> Result<S>,
+    ) -> Result<&mut S> {
+        self.session = None;
+        self.warmed_bounds = None;
+        let session = rebuild(entry).context("failed to create the TensorRT session again")?;
+        Ok(self.session.insert(session))
+    }
+}
+
+/// A reusable model input tensor and the allocator that owns its memory.
+pub(crate) struct SessionInput {
+    // Declared before the allocator so it is released first.
+    pub(crate) tensor: Tensor<f32>,
+    pub(crate) _allocator: Option<Allocator>,
+}
+
+/// A session and the input tensor allocated from it. The allocator belongs to
+/// the `OrtSession` but does not keep it alive, so a tensor that outlived its
+/// session would free its memory through a released allocator. Storing both
+/// together drops the tensor first, also when the session is replaced.
+struct SessionWithInput {
+    // Declared before the session so it is released first.
+    input: Option<SessionInput>,
+    session: Session,
+}
+
+impl SessionWithInput {
+    fn new(session: Session) -> Self {
+        Self {
+            input: None,
+            session,
+        }
+    }
+}
+
+/// How to create a TensorRT session again.
+struct TrtSessionSource {
+    model_path: PathBuf,
+    device_id: i32,
+    cache_entry: PathBuf,
+}
+
+/// The session of an inference node. Runs on the TensorRT backend are guarded
+/// as described in [`TrtCachedSession`]; other backends run directly.
+pub(crate) struct ManagedSession {
+    cached: TrtCachedSession<SessionWithInput>,
+    trt: Option<TrtSessionSource>,
+}
+
+impl ManagedSession {
+    /// Wraps the `session` that [`build_session`] created from `config`.
+    pub(crate) fn new(session: Session, config: &SessionConfig<'_>) -> Self {
+        let trt = (*config.backend == InferenceBackend::Tensorrt).then(|| TrtSessionSource {
+            model_path: config.model_path.to_path_buf(),
+            device_id: config.device_id,
+            cache_entry: config.trt_cache_entry().to_path_buf(),
+        });
+        Self {
+            cached: TrtCachedSession::new(SessionWithInput::new(session)),
+            trt,
+        }
+    }
+
+    /// Runs `run` on the session. `shapes` are the shapes of the model inputs.
+    /// `run` may be called a second time, on a new session.
+    pub(crate) fn run<T>(
+        &mut self,
+        shapes: &[&[usize]],
+        mut run: impl FnMut(&mut Session) -> Result<T>,
+    ) -> Result<T> {
+        self.run_with_input(shapes, |session, _| run(session))
+    }
+
+    /// Like [`run`](Self::run), with the reusable input tensor that belongs to
+    /// the session. It is `None` until `run` fills it, and again whenever the
+    /// session is new.
+    pub(crate) fn run_with_input<T>(
+        &mut self,
+        shapes: &[&[usize]],
+        mut run: impl FnMut(&mut Session, &mut Option<SessionInput>) -> Result<T>,
+    ) -> Result<T> {
+        let mut run = |open: &mut SessionWithInput| run(&mut open.session, &mut open.input);
+        match &self.trt {
+            Some(source) => self.cached.run(
+                &source.cache_entry,
+                shapes,
+                |entry| {
+                    commit_tensorrt_session(&source.model_path, source.device_id, entry)
+                        .map(SessionWithInput::new)
+                },
+                run,
+            ),
+            None => run(self
+                .cached
+                .session
+                .as_mut()
+                .context("session is not open")?),
+        }
     }
 }
 
@@ -575,6 +829,90 @@ fn is_engine_load_error(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("deserialize engine")
 }
 
+/// Whether a run failed because of the cached engine. For dynamic input shapes
+/// the TensorRT EP of ONNX Runtime 1.23 reports an engine it cannot
+/// deserialize as "TensorRT EP Failed to Build Engine."; a build that fails is
+/// "failed to create engine from network".
+fn is_trt_run_cache_error(error: &anyhow::Error) -> bool {
+    const CACHE_ERRORS: &[&str] = &[
+        "deserialize engine",
+        "failed to build engine",
+        "deserializeprofile",
+        "could not build execution context",
+        "failed to create context",
+    ];
+    let message = format!("{error:#}").to_ascii_lowercase();
+    !message.contains("out of memory") && CACHE_ERRORS.iter().any(|text| message.contains(text))
+}
+
+/// The engine and profile files the TensorRT EP keeps directly in `entry`.
+fn trt_cache_files(entry: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for file in std::fs::read_dir(entry)? {
+        let path = file?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "engine" || extension == "profile")
+        {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn has_trt_cache_files(entry: &Path) -> bool {
+    trt_cache_files(entry).is_ok_and(|files| !files.is_empty())
+}
+
+fn remove_trt_cache_files(entry: &Path) -> Result<()> {
+    for file in trt_cache_files(entry)? {
+        std::fs::remove_file(&file)
+            .with_context(|| format!("failed to remove {}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// Marks `entry` as being written. The marker is next to the entry, which
+/// holds only the files of the TensorRT EP.
+fn mark_trt_build(entry: &Path) -> Result<()> {
+    let marker = trt_cache_sibling(entry, "building");
+    std::fs::File::create(&marker)
+        .with_context(|| format!("failed to create {}", marker.display()))?;
+    Ok(())
+}
+
+fn unmark_trt_build(entry: &Path) {
+    let marker = trt_cache_sibling(entry, "building");
+    match std::fs::remove_file(&marker) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn!(
+            marker = %marker.display(),
+            %error,
+            "Failed to remove the TensorRT build marker; the engine will be built again"
+        ),
+        _ => {}
+    }
+}
+
+/// Moves `entry` aside if a run that was writing it never finished. The caller
+/// holds the lock of the entry, so no such run is still going. Returns whether
+/// there was one.
+fn discard_interrupted_trt_build(entry: &Path) -> Result<bool> {
+    let marker = trt_cache_sibling(entry, "building");
+    if !marker.exists() {
+        return Ok(false);
+    }
+    warn!(
+        entry = %entry.display(),
+        "A TensorRT engine build was interrupted; discarding its cache entry"
+    );
+    if std::fs::read_dir(entry).is_ok_and(|mut files| files.next().is_some()) {
+        set_aside_trt_cache_entry(entry)?;
+    }
+    std::fs::remove_file(&marker)
+        .with_context(|| format!("failed to remove {}", marker.display()))?;
+    Ok(true)
+}
+
 fn lock_trt_cache_entry(entry: &Path) -> Result<std::fs::File> {
     let lock_path = trt_cache_sibling(entry, "lock");
     if let Some(parent) = lock_path.parent() {
@@ -593,7 +931,7 @@ fn lock_trt_cache_entry(entry: &Path) -> Result<std::fs::File> {
         Err(std::fs::TryLockError::WouldBlock) => {
             info!(
                 entry = %entry.display(),
-                "Waiting for another process to finish opening this TensorRT engine"
+                "Waiting for another session to finish opening or building this TensorRT engine"
             );
             lock.lock().with_context(|| {
                 format!("failed to lock TRT cache entry: {}", lock_path.display())
@@ -631,6 +969,7 @@ fn set_aside_trt_cache_entry(entry: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use ort::memory::AllocationDevice;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
 
     #[test]
@@ -974,6 +1313,493 @@ mod tests {
         first.join().unwrap().unwrap();
 
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Stands in for a session on the TensorRT EP of ONNX Runtime 1.23 with
+    /// dynamic input shapes: the first run reads the cached profile and
+    /// engine, and a size outside the known range builds and writes new ones.
+    #[derive(Default)]
+    struct FakeSession {
+        id: usize,
+        ranges: Option<[(usize, usize); 2]>,
+    }
+
+    #[derive(Default)]
+    struct FakeProvider {
+        sessions: AtomicUsize,
+        runs: AtomicUsize,
+        builds: AtomicUsize,
+        /// Returned by every build, after part of the engine was written.
+        build_error: Option<&'static str>,
+    }
+
+    impl FakeProvider {
+        fn failing(error: &'static str) -> Self {
+            Self {
+                build_error: Some(error),
+                ..Self::default()
+            }
+        }
+
+        fn open(&self) -> FakeSession {
+            FakeSession {
+                id: self.sessions.fetch_add(1, SeqCst),
+                ranges: None,
+            }
+        }
+
+        fn run(&self, session: &mut FakeSession, entry: &Path, size: [usize; 2]) -> Result<usize> {
+            self.runs.fetch_add(1, SeqCst);
+            let (engine, profile) = (entry.join("m_sm80.engine"), entry.join("m_sm80.profile"));
+            if session.ranges.is_none() && engine.exists() && profile.exists() {
+                if std::fs::read_to_string(&engine)? != "engine" {
+                    bail!("TensorRT EP Failed to Build Engine.");
+                }
+                session.ranges = Some(serde_json::from_slice(&std::fs::read(&profile)?)?);
+            }
+            let known = session.ranges.unwrap_or(size.map(|size| (size, size)));
+            let wanted = [0, 1].map(|axis| {
+                let (min, max) = known[axis];
+                (min.min(size[axis]), max.max(size[axis]))
+            });
+            if session.ranges != Some(wanted) {
+                let lock = std::fs::File::open(trt_cache_sibling(entry, "lock"))?;
+                assert!(
+                    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    "a build must hold the lock"
+                );
+                self.builds.fetch_add(1, SeqCst);
+                std::fs::write(&profile, serde_json::to_vec(&wanted)?)?;
+                if let Some(error) = self.build_error {
+                    std::fs::write(&engine, "eng")?;
+                    bail!("{error}");
+                }
+                std::fs::write(&engine, "engine")?;
+                session.ranges = Some(wanted);
+            }
+            Ok(session.id)
+        }
+
+        fn run_cached(
+            &self,
+            cached: &mut TrtCachedSession<FakeSession>,
+            entry: &Path,
+            size: [usize; 2],
+        ) -> Result<usize> {
+            cached.run(
+                entry,
+                &[&[1, 3, size[0], size[1]]],
+                |_| Ok(self.open()),
+                |session| self.run(session, entry, size),
+            )
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.sessions.load(SeqCst),
+                self.runs.load(SeqCst),
+                self.builds.load(SeqCst),
+            )
+        }
+    }
+
+    /// An entry in a temporary directory holding `engine` and its profile.
+    fn cached_entry(temp: &tempfile::TempDir, engine: &str, size: usize) -> PathBuf {
+        let entry = temp.path().join("key");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("m_sm80.engine"), engine).unwrap();
+        let ranges = serde_json::to_vec(&[(size, size), (size, size)]).unwrap();
+        std::fs::write(entry.join("m_sm80.profile"), ranges).unwrap();
+        entry
+    }
+
+    #[test]
+    fn concurrent_first_runs_build_the_engine_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        let provider = FakeProvider::default();
+        let start = std::sync::Barrier::new(2);
+
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut cached = TrtCachedSession::new(provider.open());
+                    start.wait();
+                    cached
+                        .run(
+                            &entry,
+                            &[&[1, 3, 64, 64]],
+                            |_| Ok(provider.open()),
+                            |session| {
+                                // Let the other session reach the lock.
+                                thread::sleep(Duration::from_millis(200));
+                                provider.run(session, &entry, [64, 64])
+                            },
+                        )
+                        .unwrap();
+                });
+            }
+        });
+
+        assert_eq!(provider.counts(), (2, 2, 1));
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+    }
+
+    #[test]
+    fn build_interrupted_by_a_crash_is_discarded_at_the_next_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        let provider = FakeProvider::default();
+        // The session was open before the crash of the other one.
+        let mut survivor = TrtCachedSession::new(provider.open());
+
+        let mut crashing = TrtCachedSession::new(provider.open());
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crashing.run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| Ok(provider.open()),
+                |_| -> Result<()> {
+                    std::fs::write(entry.join("m_sm80.engine"), "eng").unwrap();
+                    panic!("killed while writing the engine")
+                },
+            )
+        }));
+        assert!(crash.is_err());
+        assert_eq!(
+            siblings(&entry),
+            vec!["key", "key.building", "key.lock"],
+            "the marker must survive the crash"
+        );
+
+        let session = provider
+            .run_cached(&mut survivor, &entry, [64, 64])
+            .unwrap();
+
+        assert_eq!(session, 2, "the session must be created again");
+        assert_eq!(provider.counts(), (3, 1, 1));
+        let names = siblings(&entry);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("key.broken-"), "{names:?}");
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join(&names[1]).join("m_sm80.engine")).unwrap(),
+            "eng"
+        );
+        assert_eq!(
+            std::fs::read_to_string(entry.join("m_sm80.engine")).unwrap(),
+            "engine"
+        );
+    }
+
+    #[test]
+    fn interrupted_build_is_discarded_before_a_session_is_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        mark_trt_build(&entry).unwrap();
+
+        open_trt_cache_entry(&entry, |dir| {
+            assert!(dir.is_dir());
+            assert!(!has_trt_cache_files(dir), "the partial engine must be gone");
+            Ok(())
+        })
+        .unwrap();
+
+        let names = siblings(&entry);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("key.broken-"), "{names:?}");
+    }
+
+    #[test]
+    fn interrupted_build_without_files_leaves_nothing_aside() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        mark_trt_build(&entry).unwrap();
+
+        open_trt_cache_entry(&entry, |_| Ok(())).unwrap();
+
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+    }
+
+    #[test]
+    fn corrupt_engine_at_the_first_run_is_moved_aside_and_rebuilt_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        let session = provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+
+        assert_eq!(session, 1, "the retry must use a new session");
+        assert_eq!(provider.counts(), (2, 2, 1));
+        assert_eq!(
+            std::fs::read_to_string(entry.join("m_sm80.engine")).unwrap(),
+            "engine"
+        );
+        let names = siblings(&entry);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("key.broken-"), "{names:?}");
+        assert_eq!(names[2], "key.lock");
+    }
+
+    #[test]
+    fn failed_rebuild_of_a_corrupt_engine_is_not_retried_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        let provider = FakeProvider::failing("TensorRT EP Failed to Build Engine.");
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        provider
+            .run_cached(&mut cached, &entry, [64, 64])
+            .expect_err("the second failure must be returned");
+
+        assert_eq!(provider.counts(), (2, 2, 1));
+        assert!(!has_trt_cache_files(&entry));
+        assert!(!trt_cache_sibling(&entry, "building").exists());
+    }
+
+    #[test]
+    fn failed_build_on_an_empty_entry_is_not_retried_and_leaves_no_files() {
+        for error in [
+            "TensorRT EP Failed to Build Engine.",
+            "TensorRT EP failed to create engine from network.",
+            "CUDA out of memory",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let entry = temp.path().join("key");
+            let provider = FakeProvider::failing(error);
+            let mut cached = TrtCachedSession::new(provider.open());
+
+            let returned = provider
+                .run_cached(&mut cached, &entry, [64, 64])
+                .expect_err("the error must be returned");
+
+            assert_eq!(returned.to_string(), error);
+            assert_eq!(provider.counts(), (1, 1, 1), "{error}");
+            assert!(!has_trt_cache_files(&entry), "{error}");
+            assert_eq!(siblings(&entry), vec!["key", "key.lock"], "{error}");
+        }
+    }
+
+    #[test]
+    fn out_of_memory_on_a_warm_entry_keeps_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "engine", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        cached
+            .run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| Ok(provider.open()),
+                |_| -> Result<()> { bail!("failed to create context: out of memory") },
+            )
+            .expect_err("the error must be returned");
+
+        assert_eq!(provider.counts(), (1, 0, 0));
+        assert!(has_trt_cache_files(&entry));
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+    }
+
+    #[test]
+    fn tile_shapes_lock_the_entry_only_while_they_widen_the_range() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+        let lock_path = trt_cache_sibling(&entry, "lock");
+
+        // Interior, right-edge, bottom-edge and corner tiles of two frames.
+        let tiles = [[320, 320], [320, 208], [232, 320], [232, 208]];
+        let mut locked = Vec::new();
+        for size in tiles.into_iter().chain(tiles) {
+            provider.run_cached(&mut cached, &entry, size).unwrap();
+            // Taking the lock creates the file again.
+            locked.push(std::fs::remove_file(&lock_path).is_ok());
+        }
+
+        assert_eq!(
+            locked,
+            [true, true, true, false, false, false, false, false]
+        );
+        assert_eq!(provider.counts(), (1, 8, 3));
+        assert_eq!(siblings(&entry), vec!["key"]);
+
+        // A later session loads the widened engine without building.
+        let mut next = TrtCachedSession::new(provider.open());
+        for size in tiles {
+            provider.run_cached(&mut next, &entry, size).unwrap();
+        }
+        assert_eq!(provider.counts(), (2, 12, 3));
+    }
+
+    #[test]
+    fn runs_mark_the_entry_only_when_they_write_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "engine", 64);
+        let marker = trt_cache_sibling(&entry, "building");
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+        let mut marked_during = |size: usize| {
+            cached
+                .run(
+                    &entry,
+                    &[&[1, 3, size, size]],
+                    |_| Ok(provider.open()),
+                    |session| {
+                        provider.run(session, &entry, [size, size])?;
+                        Ok(marker.exists())
+                    },
+                )
+                .unwrap()
+        };
+
+        // An entry from before the marker existed is loaded as it is.
+        assert!(!marked_during(64));
+        assert!(marked_during(128));
+        assert!(!marked_during(96));
+
+        assert_eq!(provider.counts(), (1, 3, 1));
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+    }
+
+    #[test]
+    fn session_is_dropped_before_its_replacement_is_created() {
+        struct Tracked<'a>(&'a AtomicUsize);
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        let alive = AtomicUsize::new(1);
+        let mut cached = TrtCachedSession::new(Tracked(&alive));
+
+        cached
+            .run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| {
+                    assert_eq!(alive.fetch_add(1, SeqCst), 0);
+                    Ok(Tracked(&alive))
+                },
+                |_| {
+                    if has_trt_cache_files(&entry) {
+                        bail!("TensorRT EP Failed to Build Engine.");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn session_that_could_not_be_created_again_is_created_at_the_next_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        cached
+            .run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| bail!("no session"),
+                |session| provider.run(session, &entry, [64, 64]),
+            )
+            .expect_err("the session error must be returned");
+        assert!(!trt_cache_sibling(&entry, "building").exists());
+
+        provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+        assert_eq!(provider.counts(), (2, 2, 1));
+    }
+
+    #[test]
+    fn run_cache_errors_are_the_ones_of_an_unusable_engine() {
+        let is_cache_error = |message: &str| is_trt_run_cache_error(&anyhow!("{message}"));
+
+        for message in [
+            "TensorRT EP Failed to Build Engine.",
+            "TensorRT EP could not deserialize engine from cache: key.engine",
+            "TensorRT EP could not build execution context for fused node: n",
+            "TensorRT EP failed to create context.",
+            "DeserializeProfileV2 failed",
+        ] {
+            assert!(is_cache_error(message), "{message}");
+        }
+        for message in [
+            "TensorRT EP failed to create engine from network.",
+            "TensorRT EP execution context enqueue failed.",
+            "TensorRT EP failed to create context: CUDA Out Of Memory",
+        ] {
+            assert!(!is_cache_error(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn session_without_a_cache_entry_does_not_use_the_cache_root() {
+        // Recovery moves the whole entry aside, and the root holds the
+        // entries of all models.
+        let config = SessionConfig {
+            model_path: Path::new("model.onnx"),
+            backend: &InferenceBackend::Tensorrt,
+            trt_cache_dir: None,
+            device_id: 0,
+        };
+        assert_eq!(config.trt_cache_entry(), Path::new("trt_cache/unkeyed"));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with TensorRT and the RIFE model"]
+    fn truncated_engine_is_rebuilt_by_the_tensorrt_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/rife_v4.26.onnx");
+        let config = SessionConfig {
+            model_path: &model_path,
+            backend: &InferenceBackend::Tensorrt,
+            trt_cache_dir: Some(&entry),
+            device_id: 0,
+        };
+        let shape = [1_usize, 7, 64, 64];
+        let infer = |session: &mut ManagedSession| {
+            session.run_with_input(&[&shape], |session, input| {
+                // Pinned memory of the session, as the interpolation stage
+                // uses, so replacing the session has to release it.
+                if input.is_none() {
+                    let allocator =
+                        pinned_input_allocator(session).context("no pinned allocator")?;
+                    *input = Some(SessionInput {
+                        tensor: Tensor::new(&allocator, shape)?,
+                        _allocator: Some(allocator),
+                    });
+                }
+                let tensor = &mut input.as_mut().context("no input")?.tensor;
+                tensor.try_extract_tensor_mut::<f32>()?.1.fill(0.5);
+                let outputs = session.run(ort::inputs!["input" => &*tensor])?;
+                Ok(outputs["output"].try_extract_tensor::<f32>()?.1.to_vec())
+            })
+        };
+        let open = || ManagedSession::new(build_session(&config).unwrap(), &config);
+
+        let built = infer(&mut open()).unwrap();
+        let engine = trt_cache_files(&entry)
+            .unwrap()
+            .into_iter()
+            .find(|path| path.extension().is_some_and(|ext| ext == "engine"))
+            .expect("the first run must write an engine");
+        let size = std::fs::metadata(&engine).unwrap().len();
+        let file = std::fs::File::options().write(true).open(&engine).unwrap();
+        file.set_len(size / 2).unwrap();
+
+        let rebuilt = infer(&mut open()).unwrap();
+
+        assert_eq!(built.len(), rebuilt.len());
+        assert!(std::fs::metadata(&engine).unwrap().len() > size / 2);
+        let names = siblings(&entry);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("key.broken-"), "{names:?}");
     }
 
     #[test]

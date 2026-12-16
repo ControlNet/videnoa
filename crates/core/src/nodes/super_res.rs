@@ -25,7 +25,7 @@ use crate::types::{Frame, PortData, PortType};
 
 use crate::nodes::backend::{
     build_session, device_id_port, ensure_inference_output_memory, inference_output_memory_info,
-    read_device_id, InferenceBackend, SessionConfig,
+    read_device_id, InferenceBackend, ManagedSession, SessionConfig,
 };
 use crate::nodes::fp16_rgb::{f16_nchw_to_rgb_into, NchwCrop, Quantization};
 use crate::nodes::nchw_layout::{crop_planes_into, reflect_pad_planes_into};
@@ -81,7 +81,7 @@ struct ModelBindings<'a> {
 }
 
 pub struct SuperResNode {
-    session: Option<Arc<Mutex<Session>>>,
+    session: Option<Arc<Mutex<ManagedSession>>>,
     scale: u32,
     tile_size: u32,
     num_workers: WorkerCount,
@@ -388,7 +388,7 @@ impl FrameProcessor for SuperResPreprocess {
 /// Internally pads to `PAD_ALIGN` multiples, runs `session.run()`, and crops
 /// the output back to `(orig_h * scale, orig_w * scale)`.
 pub struct SuperResInference {
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<ManagedSession>>,
     scale: usize,
     input_name: String,
     output_name: String,
@@ -459,13 +459,13 @@ impl FrameProcessor for SuperResInference {
         let input_values: &[f16] = padded.as_deref().unwrap_or(&data).reinterpret_cast();
         let direct_rgb = self.direct_rgb.load(Ordering::Relaxed);
 
-        let output = {
-            let input_tensor =
-                TensorRef::from_array_view(([1_usize, 3, padded_h, padded_w], input_values))?;
-            let mut session = self.session.lock().unwrap();
+        let input_shape = [1_usize, 3, padded_h, padded_w];
+        let input_tensor = TensorRef::from_array_view((input_shape, input_values))?;
+        let mut session = self.session.lock().unwrap();
+        let output = session.run(&[&input_shape], |session| {
             let mut binding = session.create_binding()?;
             binding.bind_input(self.input_name.as_str(), &input_tensor)?;
-            let output_memory = inference_output_memory_info(&session)?;
+            let output_memory = inference_output_memory_info(session)?;
             binding.bind_output_to_device(self.output_name.as_str(), &output_memory)?;
             let outputs = session.run_binding(&binding)?;
             let output = &outputs[self.output_name.as_str()];
@@ -487,12 +487,12 @@ impl FrameProcessor for SuperResInference {
                     out_w,
                     &mut rgb,
                 )?;
-                Frame::CpuRgb {
+                Ok(Frame::CpuRgb {
                     data: rgb,
                     width: out_w as u32,
                     height: out_h as u32,
                     bit_depth: 8,
-                }
+                })
             } else {
                 let mut cropped = self.pool.take_u16(3 * out_h * out_w);
                 crop_planes_into(
@@ -503,13 +503,14 @@ impl FrameProcessor for SuperResInference {
                     out_w,
                     cropped.reinterpret_cast_mut(),
                 )?;
-                Frame::NchwF16 {
+                Ok(Frame::NchwF16 {
                     data: cropped,
                     height: out_h as u32,
                     width: out_w as u32,
-                }
+                })
             }
-        };
+        })?;
+        drop(session);
 
         if let Some(buffer) = padded {
             self.pool.recycle_u16(buffer);
@@ -773,7 +774,7 @@ impl Node for SuperResNode {
         self.output_name = Some(output_name);
         self.is_fp16_model = is_fp16;
 
-        self.session = Some(Arc::new(Mutex::new(session)));
+        self.session = Some(Arc::new(Mutex::new(ManagedSession::new(session, &config))));
         debug!("Model loaded successfully");
 
         Ok(HashMap::new())
@@ -1444,7 +1445,7 @@ fn f16_nchw_to_cpu_rgb(arr: &ndarray::ArrayD<f16>, out_h: usize, out_w: usize) -
 }
 
 fn run_single_inference(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     input: &Array4<f32>,
     shape: InferenceShape,
     use_iobinding: bool,
@@ -1452,16 +1453,11 @@ fn run_single_inference(
 ) -> Result<Array4<f32>> {
     let (out_h, out_w) = checked_output_dimensions(shape.height, shape.width, shape.scale)?;
     let output_owned = {
+        let input_tensor = Tensor::from_array(input.clone())?;
         let mut session = session_arc.lock().unwrap();
-        if use_iobinding {
-            let input_tensor = Tensor::from_array(input.clone())?;
-            run_with_iobinding(&mut session, bindings.input, &input_tensor, bindings.output)?
-        } else {
-            let input_tensor = Tensor::from_array(input.clone())?;
-            let outputs = session.run(ort::inputs![bindings.input => &input_tensor])?;
-            let output_view = outputs[bindings.output].try_extract_array::<f32>()?;
-            output_view.to_owned()
-        }
+        session.run(&[input.shape()], |session| {
+            run_fp32_inference(session, &input_tensor, use_iobinding, bindings)
+        })?
     };
 
     let padded_h = input.shape()[2];
@@ -1523,6 +1519,20 @@ fn check_output_scale(
         "SuperResolution model output {output_w}x{output_h} does not match scale={scale} for \
          input {input_w}x{input_h}"
     )
+}
+
+fn run_fp32_inference(
+    session: &mut Session,
+    input_tensor: &Tensor<f32>,
+    use_iobinding: bool,
+    bindings: ModelBindings<'_>,
+) -> Result<ndarray::ArrayD<f32>> {
+    if use_iobinding {
+        return run_with_iobinding(session, bindings.input, input_tensor, bindings.output);
+    }
+    let outputs = session.run(ort::inputs![bindings.input => input_tensor])?;
+    let output_view = outputs[bindings.output].try_extract_array::<f32>()?;
+    Ok(output_view.to_owned())
 }
 
 fn run_with_iobinding(
@@ -1681,7 +1691,7 @@ where
 }
 
 fn run_tiled_inference(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     input: &Array4<f32>,
     shape: InferenceShape,
     tile_size: usize,
@@ -1693,23 +1703,19 @@ fn run_tiled_inference(
         shape,
         tile_size,
         |tile_input| {
+            let shape = tile_input.shape().to_vec();
+            let input_tensor = Tensor::from_array(tile_input)?;
             let mut session = session_arc.lock().unwrap();
-            if use_iobinding {
-                let input_tensor = Tensor::from_array(tile_input)?;
-                run_with_iobinding(&mut session, bindings.input, &input_tensor, bindings.output)
-            } else {
-                let input_tensor = Tensor::from_array(tile_input)?;
-                let outputs = session.run(ort::inputs![bindings.input => &input_tensor])?;
-                let output_view = outputs[bindings.output].try_extract_array::<f32>()?;
-                Ok(output_view.to_owned())
-            }
+            session.run(&[&shape], |session| {
+                run_fp32_inference(session, &input_tensor, use_iobinding, bindings)
+            })
         },
         |out_h, out_w| Array4::<f32>::zeros((1, 3, out_h, out_w)),
     )
 }
 
 fn run_single_f16_inference(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     input: &ndarray::ArrayD<f16>,
     orig_h: usize,
     orig_w: usize,
@@ -1720,7 +1726,9 @@ fn run_single_f16_inference(
     let (out_h, out_w) = checked_output_dimensions(orig_h, orig_w, scale)?;
     let output_owned = {
         let mut session = session_arc.lock().unwrap();
-        run_direct_fp16_inference(&mut session, input, input_name, output_name)?
+        session.run(&[input.shape()], |session| {
+            run_direct_fp16_inference(session, input, input_name, output_name)
+        })?
     };
 
     let padded_h = input.shape()[2];
@@ -1825,7 +1833,7 @@ where
 }
 
 fn run_tiled_f16_inference(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     input: &ndarray::ArrayD<f16>,
     shape: InferenceShape,
     tile_size: usize,
@@ -1837,7 +1845,9 @@ fn run_tiled_f16_inference(
         tile_size,
         |tile_input| {
             let mut session = session_arc.lock().unwrap();
-            run_direct_fp16_inference(&mut session, &tile_input, bindings.input, bindings.output)
+            session.run(&[tile_input.shape()], |session| {
+                run_direct_fp16_inference(session, &tile_input, bindings.input, bindings.output)
+            })
         },
         |out_h, out_w| ndarray::ArrayD::from_elem(ndarray::IxDyn(&[1, 3, out_h, out_w]), f16::ZERO),
     )

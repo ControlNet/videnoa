@@ -33,7 +33,8 @@ use crate::types::{Frame, PortData, PortType};
 
 use crate::nodes::backend::{
     build_session, device_id_port, ensure_inference_output_memory, inference_output_memory_info,
-    pinned_input_allocator, read_device_id, InferenceBackend, SessionConfig,
+    pinned_input_allocator, read_device_id, InferenceBackend, ManagedSession, SessionConfig,
+    SessionInput,
 };
 use crate::nodes::nchw_layout::crop_planes_into;
 use crate::nodes::worker_count::WorkerCount;
@@ -75,7 +76,7 @@ pub enum ModelFormat {
 /// - **N×**: inserts N-1 intermediate frames between each pair → multiplies fps by N
 /// - e.g. 2× → t=0.5; 3× → t=0.333, 0.667; 4× → t=0.25, 0.5, 0.75
 pub struct FrameInterpolationNode {
-    session: Option<Arc<Mutex<Session>>>,
+    session: Option<Arc<Mutex<ManagedSession>>>,
     multiplier: u32,
     num_workers: WorkerCount,
     backend: InferenceBackend,
@@ -161,7 +162,6 @@ impl FrameInterpolationNode {
             inference: FrameInterpolationInference {
                 session,
                 use_iobinding: self.use_iobinding,
-                concat_input: Mutex::new(None),
                 multiplier: self.multiplier,
                 pool: Arc::clone(&pool),
             },
@@ -493,7 +493,7 @@ impl Node for FrameInterpolationNode {
             "Detected RIFE model format"
         );
 
-        self.session = Some(Arc::new(Mutex::new(session)));
+        self.session = Some(Arc::new(Mutex::new(ManagedSession::new(session, &config))));
         debug!("RIFE model loaded successfully");
 
         Ok(HashMap::new())
@@ -619,10 +619,8 @@ fn into_standard_layout_vec(array: Array4<f32>) -> Result<Vec<f32>> {
 // ---------------------------------------------------------------------------
 
 pub struct FrameInterpolationInference {
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<ManagedSession>>,
     use_iobinding: bool,
-    /// Only accessed through `&mut self`; the mutex makes the stage `Sync`.
-    concat_input: Mutex<Option<ConcatInput>>,
     multiplier: u32,
     pool: Arc<FramePool>,
 }
@@ -631,41 +629,41 @@ impl FrameInterpolationInference {
     pub fn set_frame_pool(&mut self, pool: Arc<FramePool>) {
         self.pool = pool;
     }
+}
 
-    /// The reusable `[1, 7, H, W]` model input, allocated in CUDA-pinned
-    /// memory when the session supports it.
-    fn concat_input(&mut self, padded_h: usize, padded_w: usize) -> Result<&mut Tensor<f32>> {
-        let shape = [1_i64, 7, padded_h as i64, padded_w as i64];
-        let concat_input = self
-            .concat_input
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
-        if concat_input
-            .as_ref()
-            .is_none_or(|input| input.tensor.shape()[..] != shape)
-        {
-            // Drop the previous tensor before allocating its replacement.
-            *concat_input = None;
-            let session = self.session.lock().unwrap();
-            let allocator = pinned_input_allocator(&session);
-            drop(session);
-            let (tensor, allocator) = allocate_preferring_pinned(
-                allocator,
-                |allocator| Ok(Tensor::new(allocator, shape)?),
-                || Ok(Tensor::new(&Allocator::default(), shape)?),
-            )
-            .with_context(|| format!("failed to allocate the RIFE input tensor {shape:?}"))?;
-            debug!(
-                pinned = allocator.is_some(),
-                padded_h, padded_w, "allocated RIFE concatenated input"
-            );
-            *concat_input = Some(ConcatInput {
-                tensor,
-                _allocator: allocator,
-            });
-        }
-        Ok(&mut concat_input.as_mut().expect("input allocated above").tensor)
+/// Makes `input` the reusable `[1, 7, H, W]` model input, allocated in
+/// CUDA-pinned memory when the session supports it. Returns the tensor and
+/// whether it is new, with undefined contents.
+fn ensure_concat_input<'a>(
+    session: &Session,
+    input: &'a mut Option<SessionInput>,
+    shape: [usize; 4],
+) -> Result<(&'a mut Tensor<f32>, bool)> {
+    let shape = shape.map(|dim| dim as i64);
+    let allocate = input
+        .as_ref()
+        .is_none_or(|input| input.tensor.shape()[..] != shape);
+    if allocate {
+        // Drop the previous tensor before allocating its replacement.
+        *input = None;
+        let (tensor, allocator) = allocate_preferring_pinned(
+            pinned_input_allocator(session),
+            |allocator| Ok(Tensor::new(allocator, shape)?),
+            || Ok(Tensor::new(&Allocator::default(), shape)?),
+        )
+        .with_context(|| format!("failed to allocate the RIFE input tensor {shape:?}"))?;
+        debug!(
+            pinned = allocator.is_some(),
+            ?shape,
+            "allocated RIFE concatenated input"
+        );
+        *input = Some(SessionInput {
+            tensor,
+            _allocator: allocator,
+        });
     }
+    let input = input.as_mut().context("RIFE input was just allocated")?;
+    Ok((&mut input.tensor, allocate))
 }
 
 /// Allocates with the `pinned` allocator when there is one, falling back to
@@ -688,13 +686,6 @@ fn allocate_preferring_pinned<A, T>(
         }
     }
     Ok((allocate_pageable()?, None))
-}
-
-/// A model input tensor and the allocator that owns its memory.
-struct ConcatInput {
-    // Declared before the allocator so it is released first.
-    tensor: Tensor<f32>,
-    _allocator: Option<Allocator>,
 }
 
 impl Node for FrameInterpolationInference {
@@ -747,34 +738,33 @@ impl FrameInterpolator for FrameInterpolationInference {
             curr_data.len()
         );
 
-        let session = Arc::clone(&self.session);
-        let use_iobinding = self.use_iobinding;
-        let pool = Arc::clone(&self.pool);
-        let concat = self.concat_input(padded_h, padded_w)?;
-        {
-            // Channels: img0 RGB, img1 RGB, timestep.
-            let (_, values) = concat
-                .try_extract_tensor_mut::<f32>()
-                .context("FrameInterpolationInference: failed to access the model input")?;
-            values[..image_len].copy_from_slice(prev_data);
-            values[image_len..2 * image_len].copy_from_slice(curr_data);
-        }
-
+        let input_shape = [1, 7, padded_h, padded_w];
+        let mut session = self.session.lock().unwrap();
+        let mut images_written = false;
         let mut results = Vec::with_capacity(steps.len());
         for &t in &steps {
-            concat
-                .try_extract_tensor_mut::<f32>()
-                .context("FrameInterpolationInference: failed to access the model input")?
-                .1[2 * image_len..]
-                .fill(t);
+            let mut cropped = self.pool.take_f32(3 * orig_h * orig_w);
+            session.run_with_input(&[&input_shape], |session, input| {
+                let (concat, is_new) = ensure_concat_input(session, input, input_shape)?;
+                let (_, values) = concat
+                    .try_extract_tensor_mut::<f32>()
+                    .context("FrameInterpolationInference: failed to access the model input")?;
+                // Channels: img0 RGB, img1 RGB, timestep. The images stay in
+                // place for all timesteps unless the session was replaced.
+                if is_new || !images_written {
+                    values[..image_len].copy_from_slice(prev_data);
+                    values[image_len..2 * image_len].copy_from_slice(curr_data);
+                    images_written = true;
+                }
+                values[2 * image_len..].fill(t);
 
-            let mut cropped = pool.take_f32(3 * orig_h * orig_w);
-            run_concatenated_with(&session, concat, use_iobinding, |shape, output| {
-                anyhow::ensure!(
-                    shape == [1, 3, padded_h as i64, padded_w as i64],
-                    "FrameInterpolationInference: unexpected output shape {shape:?}"
-                );
-                crop_planes_into(output, padded_h, padded_w, orig_h, orig_w, &mut cropped)
+                run_concatenated_with(session, concat, self.use_iobinding, |shape, output| {
+                    anyhow::ensure!(
+                        shape == [1, 3, padded_h as i64, padded_w as i64],
+                        "FrameInterpolationInference: unexpected output shape {shape:?}"
+                    );
+                    crop_planes_into(output, padded_h, padded_w, orig_h, orig_w, &mut cropped)
+                })
             })?;
             results.push(Frame::NchwF32 {
                 data: cropped,
@@ -1381,7 +1371,7 @@ fn detect_model_format(session: &Session) -> ModelFormat {
 }
 
 fn run_interpolation(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     img0: &Array4<f32>,
     img1: &Array4<f32>,
     timestep: f32,
@@ -1408,7 +1398,7 @@ fn run_interpolation(
 }
 
 fn run_three_input(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     img0: &Array4<f32>,
     img1: &Array4<f32>,
     timestep: f32,
@@ -1419,56 +1409,58 @@ fn run_three_input(
     let ts_array = ndarray::Array4::<f32>::from_elem((1, 1, 1, 1), timestep);
     let ts_tensor = Tensor::from_array(ts_array)?;
 
+    let shapes = [img0.shape(), img1.shape(), &[1, 1, 1, 1]];
     let mut session = session_arc.lock().unwrap();
-    if use_iobinding {
-        let mut binding = session.create_binding()?;
-        binding.bind_input(INPUT_IMG0, &tensor0)?;
-        binding.bind_input(INPUT_IMG1, &tensor1)?;
-        binding.bind_input(INPUT_TIMESTEP, &ts_tensor)?;
-        let output_memory = inference_output_memory_info(&session)?;
-        binding.bind_output_to_device(OUTPUT_NAME, &output_memory)?;
-        let outputs = session.run_binding(&binding)?;
-        ensure_inference_output_memory(&outputs[OUTPUT_NAME], &output_memory)?;
-        let output_view = outputs[OUTPUT_NAME].try_extract_array::<f32>()?;
-        Ok(output_view.to_owned())
-    } else {
-        let outputs = session.run(
-            ort::inputs![INPUT_IMG0 => &tensor0, INPUT_IMG1 => &tensor1, INPUT_TIMESTEP => &ts_tensor]
-        )?;
-        let output_view = outputs[OUTPUT_NAME].try_extract_array::<f32>()?;
-        Ok(output_view.to_owned())
-    }
+    session.run(&shapes, |session| {
+        if use_iobinding {
+            let mut binding = session.create_binding()?;
+            binding.bind_input(INPUT_IMG0, &tensor0)?;
+            binding.bind_input(INPUT_IMG1, &tensor1)?;
+            binding.bind_input(INPUT_TIMESTEP, &ts_tensor)?;
+            let output_memory = inference_output_memory_info(session)?;
+            binding.bind_output_to_device(OUTPUT_NAME, &output_memory)?;
+            let outputs = session.run_binding(&binding)?;
+            ensure_inference_output_memory(&outputs[OUTPUT_NAME], &output_memory)?;
+            let output_view = outputs[OUTPUT_NAME].try_extract_array::<f32>()?;
+            Ok(output_view.to_owned())
+        } else {
+            let outputs = session.run(
+                ort::inputs![INPUT_IMG0 => &tensor0, INPUT_IMG1 => &tensor1, INPUT_TIMESTEP => &ts_tensor]
+            )?;
+            let output_view = outputs[OUTPUT_NAME].try_extract_array::<f32>()?;
+            Ok(output_view.to_owned())
+        }
+    })
 }
 
 fn run_concatenated(
-    session_arc: &Arc<Mutex<Session>>,
+    session_arc: &Arc<Mutex<ManagedSession>>,
     concat: &Array4<f32>,
     use_iobinding: bool,
 ) -> Result<ndarray::ArrayD<f32>> {
     let tensor = TensorRef::from_array_view(concat.view())?;
-    run_concatenated_with(session_arc, &tensor, use_iobinding, |shape, output| {
-        let shape: Vec<usize> = shape.iter().map(|&dim| dim as usize).collect();
-        Ok(ndarray::ArrayD::from_shape_vec(shape, output.to_vec())?)
+    let mut session = session_arc.lock().unwrap();
+    session.run(&[concat.shape()], |session| {
+        run_concatenated_with(session, &tensor, use_iobinding, |shape, output| {
+            let shape: Vec<usize> = shape.iter().map(|&dim| dim as usize).collect();
+            Ok(ndarray::ArrayD::from_shape_vec(shape, output.to_vec())?)
+        })
     })
 }
 
 /// Runs the concatenated-input model and hands its output (shape and
 /// contiguous samples) to `read` while the output is still borrowed from ORT.
 fn run_concatenated_with<R>(
-    session_arc: &Arc<Mutex<Session>>,
+    session: &mut Session,
     tensor: &Tensor<f32>,
     use_iobinding: bool,
     read: impl FnOnce(&[i64], &[f32]) -> Result<R>,
 ) -> Result<R> {
-    let t_lock = std::time::Instant::now();
-    let mut session = session_arc.lock().unwrap();
-    let lock_ms = t_lock.elapsed().as_secs_f64() * 1000.0;
-
     let t_run = std::time::Instant::now();
     let result = if use_iobinding {
         let mut binding = session.create_binding()?;
         binding.bind_input(INPUT_CONCAT, tensor)?;
-        let output_memory = inference_output_memory_info(&session)?;
+        let output_memory = inference_output_memory_info(session)?;
         binding.bind_output_to_device(OUTPUT_NAME, &output_memory)?;
         let outputs = session.run_binding(&binding)?;
         ensure_inference_output_memory(&outputs[OUTPUT_NAME], &output_memory)?;
@@ -1482,7 +1474,6 @@ fn run_concatenated_with<R>(
     let run_ms = t_run.elapsed().as_secs_f64() * 1000.0;
 
     debug!(
-        lock_ms = format!("{lock_ms:.1}"),
         session_run_ms = format!("{run_ms:.1}"),
         "RIFE run_concatenated detail"
     );
