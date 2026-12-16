@@ -558,7 +558,9 @@ pub(crate) fn open_trt_cache_entry<T>(
     mut open: impl FnMut(&Path) -> Result<T>,
 ) -> Result<T> {
     let _lock = lock_trt_cache_entry(entry)?;
-    discard_interrupted_trt_build(entry)?;
+    if trt_build_was_interrupted(entry) {
+        discard_interrupted_trt_build(entry)?;
+    }
     create_trt_cache_entry(entry)?;
     match open(entry) {
         Err(error) if is_engine_load_error(&error) => {
@@ -591,13 +593,23 @@ fn bounds_cover(bounds: &ShapeBounds, shapes: &[&[usize]]) -> bool {
         })
 }
 
+/// Extends `bounds` to `shapes`, or starts over when the number of inputs or
+/// the rank of one differs.
 fn widen_bounds(bounds: &mut Option<ShapeBounds>, shapes: &[&[usize]]) {
-    let bounds = bounds.get_or_insert_with(|| {
-        shapes
+    let Some(bounds) = bounds.as_mut().filter(|bounds| {
+        bounds.len() == shapes.len()
+            && bounds
+                .iter()
+                .zip(shapes)
+                .all(|(axes, shape)| axes.len() == shape.len())
+    }) else {
+        let fresh = shapes
             .iter()
             .map(|shape| shape.iter().map(|&size| (size, size)).collect())
-            .collect()
-    });
+            .collect();
+        *bounds = Some(fresh);
+        return;
+    };
     for (axes, shape) in bounds.iter_mut().zip(shapes) {
         for ((min, max), &size) in axes.iter_mut().zip(*shape) {
             *min = size.min(*min);
@@ -616,8 +628,12 @@ fn widen_bounds(bounds: &mut Option<ShapeBounds>, shapes: &[&[usize]]) {
 struct TrtCachedSession<S> {
     /// `None` only after the session could not be created again.
     session: Option<S>,
-    /// The input sizes this session ran, `None` before its first run.
+    /// The input sizes this session ran, `None` before its first run. Once
+    /// set, the session has loaded or built a working engine.
     warmed_bounds: Option<ShapeBounds>,
+    /// Set by a failed build. The EP may have dropped its engine and read the
+    /// cache again, so the next run needs the lock whatever its shapes.
+    engine_dropped: bool,
 }
 
 impl<S> TrtCachedSession<S> {
@@ -625,6 +641,7 @@ impl<S> TrtCachedSession<S> {
         Self {
             session: Some(session),
             warmed_bounds: None,
+            engine_dropped: false,
         }
     }
 
@@ -634,6 +651,8 @@ impl<S> TrtCachedSession<S> {
     ///
     /// When the first run fails because the cached engine is unusable, the
     /// entry is moved aside and `run` is called once more on a new session.
+    /// Later runs only build, so their failure says nothing about the cache:
+    /// it is kept, unless the failed run already wrote to it.
     fn run<T>(
         &mut self,
         entry: &Path,
@@ -642,78 +661,100 @@ impl<S> TrtCachedSession<S> {
         mut run: impl FnMut(&mut S) -> Result<T>,
     ) -> Result<T> {
         if let (Some(session), Some(bounds)) = (&mut self.session, &self.warmed_bounds) {
-            if bounds_cover(bounds, shapes) {
+            if !self.engine_dropped && bounds_cover(bounds, shapes) {
                 return run(session);
             }
         }
 
         let _lock = lock_trt_cache_entry(entry)?;
-        let interrupted = discard_interrupted_trt_build(entry)?;
+        if trt_build_was_interrupted(entry) {
+            self.close_session();
+            discard_interrupted_trt_build(entry)?;
+        }
         create_trt_cache_entry(entry)?;
-        if interrupted || self.session.is_none() {
-            self.replace_session(entry, &mut rebuild)?;
+        if self.session.is_none() {
+            self.open_session(entry, &mut rebuild)?;
         }
 
         let mut had_cached_files = has_trt_cache_files(entry);
+        let is_first_run = self.warmed_bounds.is_none();
+        let mut files_before = None;
         // A first run with a cached engine normally only loads it. Being
         // killed then must not cost the engine, so it is not marked.
-        if !had_cached_files || self.warmed_bounds.is_some() {
+        if !had_cached_files {
             info!(
                 entry = %entry.display(),
                 ?shapes,
                 "Building the TensorRT engine for new input shapes (may take several minutes)"
             );
             mark_trt_build(entry)?;
+        } else if !is_first_run {
+            info!(
+                entry = %entry.display(),
+                ?shapes,
+                "Checking or building the TensorRT engine for new input shapes"
+            );
+            files_before = Some(trt_cache_snapshot(entry)?);
+            mark_trt_build(entry)?;
         }
         let session = self.session.as_mut().context("session is not open")?;
         let mut result = run(session);
 
         if let Err(error) = &result {
-            if had_cached_files && is_trt_run_cache_error(error) {
+            if is_first_run && had_cached_files && is_trt_run_cache_error(error) {
                 warn!(
                     entry = %entry.display(),
                     error = %format!("{error:#}"),
                     "Cached TensorRT engine cannot be used; building it again"
                 );
+                self.close_session();
                 set_aside_trt_cache_entry(entry)?;
                 create_trt_cache_entry(entry)?;
                 mark_trt_build(entry)?;
                 had_cached_files = false;
-                result = self.replace_session(entry, &mut rebuild).and_then(&mut run);
+                result = self.open_session(entry, &mut rebuild).and_then(&mut run);
             }
         }
 
+        self.engine_dropped = result.is_err();
         if result.is_ok() {
             widen_bounds(&mut self.warmed_bounds, shapes);
-        } else {
-            // The EP may have dropped its engine, so the next run can use the
-            // cache again.
-            self.warmed_bounds = None;
-            if !had_cached_files {
-                if let Err(error) = remove_trt_cache_files(entry) {
-                    // The marker stays, so the next run discards the entry.
-                    warn!(
-                        entry = %entry.display(),
-                        error = %format!("{error:#}"),
-                        "Failed to remove the files of a failed TensorRT build"
-                    );
-                    return result;
-                }
+        } else if !had_cached_files {
+            if let Err(error) = remove_trt_cache_files(entry) {
+                // The marker stays, so the next run discards the entry.
+                warn!(
+                    entry = %entry.display(),
+                    error = %format!("{error:#}"),
+                    "Failed to remove the files of a failed TensorRT build"
+                );
+                return result;
             }
+        } else if files_before.is_some() && trt_cache_snapshot(entry).ok() != files_before {
+            // The marker stays, so the next run discards the entry.
+            warn!(
+                entry = %entry.display(),
+                "A failed TensorRT build changed the engine cache; the next run discards it"
+            );
+            return result;
         }
         unmark_trt_build(entry);
         result
     }
 
-    /// Drops the session before creating its replacement, so that both never
-    /// hold GPU memory at the same time.
-    fn replace_session(
+    /// Drops the session. This comes before its entry is moved aside, which
+    /// Windows refuses while a file in it is open, and before a replacement is
+    /// created, so that both never hold GPU memory at the same time.
+    fn close_session(&mut self) {
+        self.session = None;
+        self.warmed_bounds = None;
+        self.engine_dropped = false;
+    }
+
+    fn open_session(
         &mut self,
         entry: &Path,
         rebuild: &mut impl FnMut(&Path) -> Result<S>,
     ) -> Result<&mut S> {
-        self.session = None;
-        self.warmed_bounds = None;
         let session = rebuild(entry).context("failed to create the TensorRT session again")?;
         Ok(self.session.insert(session))
     }
@@ -864,6 +905,22 @@ fn has_trt_cache_files(entry: &Path) -> bool {
     trt_cache_files(entry).is_ok_and(|files| !files.is_empty())
 }
 
+/// Name, length and modification time of each engine and profile file.
+type TrtCacheSnapshot = Vec<(PathBuf, u64, SystemTime)>;
+
+fn trt_cache_snapshot(entry: &Path) -> Result<TrtCacheSnapshot> {
+    let snapshot = || -> std::io::Result<TrtCacheSnapshot> {
+        let mut files = Vec::new();
+        for path in trt_cache_files(entry)? {
+            let metadata = std::fs::metadata(&path)?;
+            files.push((path, metadata.len(), metadata.modified()?));
+        }
+        files.sort();
+        Ok(files)
+    };
+    snapshot().with_context(|| format!("failed to read TRT cache entry: {}", entry.display()))
+}
+
 fn remove_trt_cache_files(entry: &Path) -> Result<()> {
     for file in trt_cache_files(entry)? {
         std::fs::remove_file(&file)
@@ -893,14 +950,14 @@ fn unmark_trt_build(entry: &Path) {
     }
 }
 
-/// Moves `entry` aside if a run that was writing it never finished. The caller
-/// holds the lock of the entry, so no such run is still going. Returns whether
-/// there was one.
-fn discard_interrupted_trt_build(entry: &Path) -> Result<bool> {
-    let marker = trt_cache_sibling(entry, "building");
-    if !marker.exists() {
-        return Ok(false);
-    }
+/// Whether a run that was writing `entry` never finished, or failed halfway.
+/// The caller holds the lock of the entry, so no such run is still going.
+fn trt_build_was_interrupted(entry: &Path) -> bool {
+    trt_cache_sibling(entry, "building").exists()
+}
+
+/// Moves `entry` aside and removes its marker.
+fn discard_interrupted_trt_build(entry: &Path) -> Result<()> {
     warn!(
         entry = %entry.display(),
         "A TensorRT engine build was interrupted; discarding its cache entry"
@@ -908,14 +965,16 @@ fn discard_interrupted_trt_build(entry: &Path) -> Result<bool> {
     if std::fs::read_dir(entry).is_ok_and(|mut files| files.next().is_some()) {
         set_aside_trt_cache_entry(entry)?;
     }
-    std::fs::remove_file(&marker)
-        .with_context(|| format!("failed to remove {}", marker.display()))?;
-    Ok(true)
+    let marker = trt_cache_sibling(entry, "building");
+    std::fs::remove_file(&marker).with_context(|| format!("failed to remove {}", marker.display()))
 }
 
 fn lock_trt_cache_entry(entry: &Path) -> Result<std::fs::File> {
     let lock_path = trt_cache_sibling(entry, "lock");
-    if let Some(parent) = lock_path.parent() {
+    if let Some(parent) = lock_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).with_context(|| {
             format!("failed to create TRT cache directory: {}", parent.display())
         })?;
@@ -950,7 +1009,13 @@ fn set_aside_trt_cache_entry(entry: &Path) -> Result<()> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
-    let broken = trt_cache_sibling(entry, &format!("broken-{millis}"));
+    // The caller holds the lock of the entry, so a free name stays free.
+    let mut broken = trt_cache_sibling(entry, &format!("broken-{millis}"));
+    let mut attempt = 0;
+    while broken.exists() {
+        attempt += 1;
+        broken = trt_cache_sibling(entry, &format!("broken-{millis}-{attempt}"));
+    }
     std::fs::rename(entry, &broken).with_context(|| {
         format!(
             "failed to move unusable TRT cache entry {} aside",
@@ -1692,6 +1757,185 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn failed_widening_that_wrote_nothing_keeps_the_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "engine", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+        provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+
+        // The session has used the cache, so even a repeated failure with a
+        // message of a corrupt engine is not the fault of the cache.
+        for _ in 0..2 {
+            let mut runs = 0;
+            cached
+                .run(
+                    &entry,
+                    &[&[1, 3, 128, 128]],
+                    |_| Ok(provider.open()),
+                    |_| -> Result<()> {
+                        runs += 1;
+                        bail!("TensorRT EP failed to deserialize engine.")
+                    },
+                )
+                .expect_err("the build error must be returned");
+            assert_eq!(runs, 1, "a failed build must not be retried");
+            assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+            assert_eq!(
+                std::fs::read_to_string(entry.join("m_sm80.engine")).unwrap(),
+                "engine"
+            );
+        }
+
+        // The provider may read the cache again after a failed build, so this
+        // run takes the lock although its size is known.
+        std::fs::remove_file(trt_cache_sibling(&entry, "lock")).unwrap();
+        provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+        assert_eq!(provider.counts(), (1, 2, 0));
+    }
+
+    #[test]
+    fn failed_widening_that_wrote_the_cache_is_discarded_at_the_next_run() {
+        for file in ["m_sm80.engine", "m_sm80.profile"] {
+            let temp = tempfile::tempdir().unwrap();
+            let entry = cached_entry(&temp, "engine", 64);
+            let provider = FakeProvider::default();
+            let mut cached = TrtCachedSession::new(provider.open());
+            provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+
+            cached
+                .run(
+                    &entry,
+                    &[&[1, 3, 128, 128]],
+                    |_| Ok(provider.open()),
+                    |_| -> Result<()> {
+                        std::fs::write(entry.join(file), "partial")?;
+                        bail!("TensorRT EP failed to create context.")
+                    },
+                )
+                .expect_err("the build error must be returned");
+            assert_eq!(
+                siblings(&entry),
+                vec!["key", "key.building", "key.lock"],
+                "{file}"
+            );
+            assert_eq!(provider.counts(), (1, 1, 0), "{file}");
+
+            let session = provider
+                .run_cached(&mut cached, &entry, [128, 128])
+                .unwrap();
+
+            assert_eq!(session, 1, "the session must be created again");
+            assert_eq!(provider.counts(), (2, 2, 1), "{file}");
+            let names = siblings(&entry);
+            assert_eq!(names.len(), 3, "{names:?}");
+            assert!(names[1].starts_with("key.broken-"), "{names:?}");
+            assert_eq!(
+                std::fs::read_to_string(entry.join("m_sm80.engine")).unwrap(),
+                "engine"
+            );
+        }
+    }
+
+    /// Records whether the entry was still in place when it was dropped.
+    struct DropProbe<'a> {
+        engine: PathBuf,
+        dropped_in_place: &'a AtomicUsize,
+    }
+
+    impl Drop for DropProbe<'_> {
+        fn drop(&mut self) {
+            if self.engine.exists() {
+                self.dropped_in_place.fetch_add(1, SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn session_is_dropped_before_its_entry_is_moved_aside() {
+        for interrupted in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let entry = cached_entry(&temp, "eng", 64);
+            if interrupted {
+                mark_trt_build(&entry).unwrap();
+            }
+            let dropped_in_place = AtomicUsize::new(0);
+            let mut cached = TrtCachedSession::new(DropProbe {
+                engine: entry.join("m_sm80.engine"),
+                dropped_in_place: &dropped_in_place,
+            });
+
+            cached
+                .run(
+                    &entry,
+                    &[&[1, 3, 64, 64]],
+                    |_| bail!("no session"),
+                    |_| -> Result<()> { bail!("TensorRT EP Failed to Build Engine.") },
+                )
+                .expect_err("the session error must be returned");
+
+            assert_eq!(dropped_in_place.load(SeqCst), 1, "{interrupted}");
+            assert!(!has_trt_cache_files(&entry), "{interrupted}");
+            assert!(cached.session.is_none(), "{interrupted}");
+            assert!(cached.warmed_bounds.is_none(), "{interrupted}");
+        }
+    }
+
+    #[test]
+    fn session_is_not_reused_when_its_entry_cannot_be_moved_aside() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "eng", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        cached
+            .run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| Ok(provider.open()),
+                |_| -> Result<()> {
+                    std::fs::remove_dir_all(&entry)?;
+                    bail!("TensorRT EP Failed to Build Engine.")
+                },
+            )
+            .expect_err("the rename error must be returned");
+
+        assert!(cached.session.is_none());
+        assert_eq!(
+            provider.run_cached(&mut cached, &entry, [64, 64]).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn bounds_of_a_different_structure_are_replaced() {
+        let mut bounds = None;
+        widen_bounds(&mut bounds, &[&[1, 64]]);
+        widen_bounds(&mut bounds, &[&[1, 32]]);
+        assert_eq!(bounds, Some(vec![vec![(1, 1), (32, 64)]]));
+
+        // Another rank, then another number of inputs.
+        widen_bounds(&mut bounds, &[&[1, 3, 64]]);
+        assert_eq!(bounds, Some(vec![vec![(1, 1), (3, 3), (64, 64)]]));
+        widen_bounds(&mut bounds, &[&[1, 3, 32], &[1]]);
+        assert_eq!(
+            bounds,
+            Some(vec![vec![(1, 1), (3, 3), (32, 32)], vec![(1, 1)]])
+        );
+    }
+
+    #[test]
+    fn entries_moved_aside_in_the_same_millisecond_are_all_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        for _ in 0..50 {
+            let entry = cached_entry(&temp, "eng", 64);
+            set_aside_trt_cache_entry(&entry).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 50);
     }
 
     #[test]
