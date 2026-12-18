@@ -1,5 +1,6 @@
 mod api_basic;
 mod api_concurrency;
+mod cancellation;
 mod lookup;
 mod persistence;
 mod restart;

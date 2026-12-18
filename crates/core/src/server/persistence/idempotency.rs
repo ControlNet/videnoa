@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use super::{
@@ -8,11 +9,17 @@ use super::{
 };
 use crate::server::{idempotency::RequestFingerprint, CreateJobResponse, Job};
 
+/// Days a cancelled idempotency key keeps refusing runs. Startup prunes
+/// older ones; a Controller retries a lost run within minutes, not days.
+const CANCELLED_KEY_DAYS: i64 = 7;
+
 pub(crate) enum IdempotentJobClaim {
     Created,
     InFlight,
     Replayed(CreateJobResponse),
     Conflict,
+    /// No job exists for the key and a client cancelled it.
+    Cancelled,
 }
 
 pub(crate) enum IdempotentJobLookup {
@@ -20,6 +27,16 @@ pub(crate) enum IdempotentJobLookup {
     InFlight,
     Replayed(CreateJobResponse),
     Conflict,
+    /// No job exists for the key and a client cancelled it.
+    Cancelled,
+}
+
+/// What cancelling an idempotency key found.
+pub(crate) enum IdempotencyKeyCancellation {
+    /// A run with the key was already accepted; the key is left alone.
+    Accepted(CreateJobResponse),
+    /// No run with the key was accepted, and none will be.
+    Fenced,
 }
 
 struct PersistedIdempotencyMapping {
@@ -39,7 +56,12 @@ impl JobsPersistence {
     ) -> Result<IdempotentJobLookup> {
         self.with_connection(|connection| {
             let existing = Self::load_idempotency_mapping(connection, key)?;
-            Self::classify_idempotency_mapping(existing, fingerprint)
+            match Self::classify_idempotency_mapping(existing, fingerprint)? {
+                IdempotentJobLookup::Missing if Self::key_cancelled(connection, key)? => {
+                    Ok(IdempotentJobLookup::Cancelled)
+                }
+                lookup => Ok(lookup),
+            }
         })
         .with_context(|| "failed to inspect durable idempotent job submission")
     }
@@ -78,6 +100,9 @@ impl JobsPersistence {
             let existing = Self::load_idempotency_mapping(&transaction, key)?;
 
             let outcome = match Self::classify_idempotency_mapping(existing, fingerprint)? {
+                IdempotentJobLookup::Missing if Self::key_cancelled(&transaction, key)? => {
+                    IdempotentJobClaim::Cancelled
+                }
                 IdempotentJobLookup::Missing => {
                     transaction.execute(
                         "INSERT INTO jobs (
@@ -114,11 +139,70 @@ impl JobsPersistence {
                 IdempotentJobLookup::InFlight => IdempotentJobClaim::InFlight,
                 IdempotentJobLookup::Replayed(existing) => IdempotentJobClaim::Replayed(existing),
                 IdempotentJobLookup::Conflict => IdempotentJobClaim::Conflict,
+                IdempotentJobLookup::Cancelled => IdempotentJobClaim::Cancelled,
             };
             transaction.commit()?;
             Ok(outcome)
         })
         .with_context(|| "failed to claim durable idempotent job submission")
+    }
+
+    /// Cancels a submission by its key: answers the job a run with `key`
+    /// created if `accepted` says it was accepted, and otherwise records the
+    /// key so a run with it, however late, creates no job. Callers hold the
+    /// key's lock, so no run with the key is being admitted meanwhile.
+    ///
+    /// `accepted` runs under the connection lock; it may take the admission
+    /// lock and read the job map, which nothing holds across `jobs.db` I/O.
+    pub(crate) fn cancel_idempotency_key(
+        &self,
+        key: &str,
+        accepted: impl FnOnce(&str) -> bool,
+    ) -> Result<IdempotencyKeyCancellation> {
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = Self::load_idempotency_mapping(&transaction, key)?
+                .filter(|existing| existing.status != STATUS_ADMITTING && accepted(&existing.id));
+            if let Some(existing) = existing {
+                let status = parse_status(&existing.status)
+                    .ok_or_else(|| anyhow!("persisted idempotency job has invalid status"))?;
+                return Ok(IdempotencyKeyCancellation::Accepted(CreateJobResponse {
+                    id: existing.id,
+                    status: status.into(),
+                    created_at: parse_timestamp(&existing.created_at)?,
+                }));
+            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO cancelled_idempotency_keys (idempotency_key, cancelled_at)
+                 VALUES (?1, ?2)",
+                params![key, cancelled_key_time(Utc::now())],
+            )?;
+            transaction.commit()?;
+            Ok(IdempotencyKeyCancellation::Fenced)
+        })
+        .with_context(|| "failed to cancel idempotency key")
+    }
+
+    /// Forgets keys cancelled more than [`CANCELLED_KEY_DAYS`] before `now`.
+    pub(super) fn prune_cancelled_idempotency_keys(
+        connection: &rusqlite::Connection,
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<usize> {
+        connection.execute(
+            "DELETE FROM cancelled_idempotency_keys WHERE cancelled_at < ?1",
+            params![cancelled_key_time(
+                now - TimeDelta::days(CANCELLED_KEY_DAYS)
+            )],
+        )
+    }
+
+    fn key_cancelled(connection: &rusqlite::Connection, key: &str) -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cancelled_idempotency_keys WHERE idempotency_key = ?1)",
+            params![key],
+            |row| row.get(0),
+        )
     }
 
     fn load_idempotency_mapping(
@@ -218,4 +302,9 @@ impl JobsPersistence {
             .with_context(|| "failed to enforce unique idempotency key")?;
         Ok(())
     }
+}
+
+/// One fixed-width UTC format, so `cancelled_at` values compare as text.
+fn cancelled_key_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }

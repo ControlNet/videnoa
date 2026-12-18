@@ -150,12 +150,14 @@ async fn delete_worker_folder(
         if !(health.is_healthy() && health.protocol_supported() && health.protocol() >= 2) {
             return false;
         }
+        // Fences the key too, so a run still in flight cannot start a job in
+        // the folder deleted below.
         match client
-            .job_by_submission_key(attempt.attempt.submission_key)
+            .cancel_submission_key(attempt.attempt.submission_key)
             .await
         {
-            Err(VidenoaClientError::NotFound) => {}
-            Ok(receipt) => {
+            Ok(None) => {}
+            Ok(Some(receipt)) => {
                 let mut matched_attempt = attempt.clone();
                 matched_attempt.attempt.remote_job_id = Some(receipt.id);
                 if terminal_job(&client, task, &matched_attempt, receipt.id)

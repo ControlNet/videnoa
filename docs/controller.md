@@ -403,7 +403,9 @@ destination file and the Worker's task folder are not touched.
 that the operator will not retry. The task stays `failed`, gains
 `discarded_at`, and rejects Retry and another Discard with 409. Its Controller
 temporary files are released, and its task folder on the Worker is deleted when
-the Worker is online and the task's job, if any, has ended; the response's
+the Worker is online and the task's job, if any, has ended. A task whose
+submission reply was lost is first cancelled on the Worker by its key, so a run
+still on its way cannot start a job there. The response's
 `worker_folder_deleted` says whether that folder is known to be gone. The
 published destination is never touched.
 
@@ -757,10 +759,19 @@ that pin the v0.1.10 JSON byte for byte.
     worker reports the job stopped (or gone) before deleting the task's worker
     workspace.
   - `GET /api/jobs/by-idempotency-key/{key}`: the job a keyed `POST /api/run`
-    created, or 404 `job_not_found`. Controller uses it to learn whether a
-    submission whose reply it lost was accepted when that task is cancelled,
-    so no job is created just to be cancelled. Against a protocol-1 worker it
-    still replays the keyed run.
+    created, or 404 `job_not_found`.
+  - `DELETE /api/jobs/by-idempotency-key/{key}` (workers after v0.1.12): the
+    job a keyed run created, with 200, as the `GET` answers; otherwise 204,
+    and the worker records the key in `jobs.db` so that a later `POST /api/run`
+    with it is refused with 409 `submission_cancelled` and creates no job. The
+    record survives a worker restart and is forgotten after seven days. When a
+    task whose submission reply was lost is cancelled, or discarded after it
+    failed, Controller sends this instead of the `GET`: a run that a crashed
+    Controller left in flight can no longer start a job after the task's worker
+    folder is deleted. A worker up to v0.1.12 answers the `DELETE` with 405, and
+    Controller then asks with the `GET`, which leaves that small window open.
+    No 404 from this route counts as "not accepted". Against a protocol-1
+    worker Controller still replays the keyed run.
 - **Unknown values.** Since v0.1.9, Controller ignores fields it does not know
   in worker responses. Since protocol 2 it also reads an unknown job status,
   health status, cancel reason or error code as "unknown": a job in an unknown

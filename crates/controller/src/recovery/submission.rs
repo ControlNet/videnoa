@@ -354,9 +354,12 @@ impl Reconciler {
     }
 }
 
-/// Asks the worker whether the attempt's submission was accepted. A
-/// protocol-2 Worker answers without creating a job. An older one is asked
-/// by resubmitting with the same key, which creates the job if it was not.
+/// Asks the worker whether the attempt's submission was accepted, for a
+/// cancellation. A protocol-2 Worker answers without creating a job and, when
+/// none was accepted, refuses any run with the key from then on, so a run
+/// still in flight from before a Controller crash cannot start a job after
+/// the task is cancelled. An older one is asked by resubmitting with the same
+/// key, which creates the job if it was not.
 async fn lookup_submission(
     worker: &AssignedWorker,
     task: &TaskRecord,
@@ -377,8 +380,9 @@ async fn lookup_submission(
     }
     worker
         .client
-        .job_by_submission_key(attempt.attempt.submission_key)
+        .cancel_submission_key(attempt.attempt.submission_key)
         .await
+        .and_then(|receipt| receipt.ok_or(VidenoaClientError::NotFound))
         .map_err(|error| {
             // Only the lookup's NotFound proves no job exists; a rejected
             // lookup says nothing about the submission.

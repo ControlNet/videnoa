@@ -111,6 +111,69 @@ pub(crate) async fn lookup(
     response
 }
 
+/// `DELETE /api/jobs/by-idempotency-key/{key}`: the job a keyed run created,
+/// or 204 after recording that a run with the key must create none. A
+/// protocol-1 worker has no such route, and one that routes only the lookup
+/// answers 405.
+pub(crate) async fn cancel_key(
+    State(state): State<Arc<SharedState>>,
+    Path(key): Path<String>,
+    request: Request,
+) -> Response {
+    let Ok((parts, body)) = body_bytes(request, MAX_JSON_BYTES).await else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    if state
+        .protocol
+        .lock()
+        .await
+        .is_none_or(|protocol| protocol < 2)
+    {
+        return error_response(StatusCode::NOT_FOUND, "not_found");
+    }
+    let sequence = state.inner.lock().await.begin(Route::JobLookup);
+    let journal = journal_request(&parts, &body, Route::JobLookup, sequence, BTreeMap::new());
+    if state
+        .key_lookup_only
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let status = StatusCode::METHOD_NOT_ALLOWED;
+        record(&state, journal, status, JournalOutcome::Delivered).await;
+        return status.into_response();
+    }
+    if let Some(fault) = state.take_response_fault(Route::JobLookup).await {
+        let status =
+            StatusCode::from_u16(fault.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        record(&state, journal, status, JournalOutcome::FaultStatus).await;
+        return raw_json_response(status, fault.body);
+    }
+    let creation = {
+        let mut inner = state.inner.lock().await;
+        let creation = inner
+            .persistent
+            .idempotency
+            .get(&key)
+            .and_then(|mapping| inner.persistent.jobs.get(&mapping.job_id))
+            .map(JobRecord::creation_response);
+        if creation.is_none()
+            && inner.persistent.cancelled_keys.insert(key)
+            && state.persist_locked(&inner).await.is_err()
+        {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "persistence_failed");
+        }
+        creation
+    };
+    let (status, response) = match creation {
+        Some(creation) => (StatusCode::OK, json_response(StatusCode::OK, &creation)),
+        None => (
+            StatusCode::NO_CONTENT,
+            StatusCode::NO_CONTENT.into_response(),
+        ),
+    };
+    record(&state, journal, status, JournalOutcome::Delivered).await;
+    response
+}
+
 pub(crate) async fn cancel(
     State(state): State<Arc<SharedState>>,
     Path(id): Path<String>,

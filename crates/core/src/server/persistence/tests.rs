@@ -435,3 +435,105 @@ fn v3_database_migrates_to_v4_and_captures_directory_identity() -> Result<()> {
     assert!(fresh.dir_identity.is_some());
     Ok(())
 }
+
+#[test]
+fn v4_database_migrates_to_v5_and_keeps_its_rows() -> Result<()> {
+    // Given: a schema-4 database with one finished keyed job and a staged file record.
+    let dir = TempDir::new()?;
+    {
+        let conn = Connection::open(dir.path().join("jobs.db"))?;
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                workflow_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                progress_json TEXT,
+                error TEXT,
+                params_json TEXT,
+                workflow_name TEXT NOT NULL,
+                workflow_source TEXT NOT NULL,
+                rerun_of_job_id TEXT,
+                updated_at TEXT NOT NULL,
+                idempotency_key TEXT,
+                request_fingerprint TEXT,
+                cancel_requested_at TEXT,
+                cancel_reason TEXT
+             );
+             CREATE UNIQUE INDEX idx_jobs_idempotency_key
+                 ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+             CREATE TABLE job_staged_files (
+                job_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                dir_dev INTEGER,
+                dir_ino INTEGER,
+                PRIMARY KEY (job_id, path)
+             );
+             INSERT INTO jobs (
+                id, status, workflow_json, created_at, completed_at, workflow_name,
+                workflow_source, updated_at, idempotency_key, request_fingerprint
+             ) VALUES (
+                'v4-job', 'completed', '{\"nodes\":[],\"connections\":[]}',
+                '2026-12-01T00:00:00+00:00', '2026-12-01T00:01:00+00:00', 'v4',
+                'api_run_workflows', '2026-12-01T00:01:00+00:00', 'v4-key', 'v4-fingerprint'
+             );
+             INSERT INTO job_staged_files (job_id, path) VALUES ('v4-job', '/tmp/v4.mkv');
+             PRAGMA user_version = 4;",
+        )?;
+    }
+
+    // When: the current build opens it.
+    let persistence = JobsPersistence::new(dir.path())?;
+
+    // Then: it is at schema 5 with every row kept and no key cancelled.
+    assert_eq!(user_version(dir.path())?, SCHEMA_VERSION);
+    let restored = persistence.load_jobs_for_startup()?;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "v4-job");
+    assert_eq!(restored[0].status, JobStatus::Completed);
+    assert!(persistence.idempotent_job("v4-key")?.is_some());
+    assert_eq!(persistence.list_staged_file_records()?.len(), 1);
+    let conn = Connection::open(dir.path().join("jobs.db"))?;
+    let cancelled: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM cancelled_idempotency_keys",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(cancelled, 0);
+    Ok(())
+}
+
+#[test]
+fn startup_forgets_cancelled_keys_older_than_seven_days() -> Result<()> {
+    // Given: keys cancelled eight days, six days and a moment ago.
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let now = Utc::now();
+    for (key, at) in [
+        ("old-key", now - chrono::TimeDelta::days(8)),
+        ("recent-key", now - chrono::TimeDelta::days(6)),
+        ("fresh-key", now),
+    ] {
+        persistence.lock_connection().execute(
+            "INSERT INTO cancelled_idempotency_keys (idempotency_key, cancelled_at)
+             VALUES (?1, ?2)",
+            rusqlite::params![key, at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)],
+        )?;
+    }
+
+    // When: the worker starts.
+    persistence.load_jobs_for_startup()?;
+
+    // Then: only the key older than a week is forgotten.
+    let conn = Connection::open(dir.path().join("jobs.db"))?;
+    let mut statement = conn.prepare(
+        "SELECT idempotency_key FROM cancelled_idempotency_keys ORDER BY idempotency_key",
+    )?;
+    let kept = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(kept, ["fresh-key", "recent-key"]);
+    Ok(())
+}

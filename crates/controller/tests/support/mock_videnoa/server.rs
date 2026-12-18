@@ -80,6 +80,18 @@ impl MockVidenoa {
         *self.state.protocol.lock().await = protocol;
     }
 
+    /// Answers `DELETE /api/jobs/by-idempotency-key/{key}` with 405, as a
+    /// protocol-2 Worker up to v0.1.12 does, while the `GET` still works.
+    #[allow(
+        dead_code,
+        reason = "Shared harness legacy key lookup is exercised by Task 20"
+    )]
+    pub fn route_key_lookup_only(&self) {
+        self.state
+            .key_lookup_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Drops every job and its idempotency key, as if their history was
     /// deleted on the worker.
     #[allow(

@@ -7,13 +7,15 @@ use chrono::Utc;
 use videnoa_controller::domain::{FailureCode, FailureStage, Task, TaskStatus};
 use videnoa_controller::remote::PROTOCOL_VERSION;
 
-use crate::mock_videnoa::domain::CancelReason;
+use crate::mock_videnoa::api::MockClient;
+use crate::mock_videnoa::checkpoints::Checkpoint;
+use crate::mock_videnoa::domain::{CancelReason, ErrorCode, ErrorResponse};
 use crate::mock_videnoa::faults::Fault;
 use crate::mock_videnoa::journal::Route;
 use crate::mock_videnoa::server::MockVidenoa;
 use crate::remote_scope::{
     deferred, durable_task, durable_worker, fault, processing_task, request_cancellation,
-    submitting_task_with_lost_receipt, wait_for_durable, wait_for_worker_record,
+    staged_task, submitting_task_with_lost_receipt, wait_for_durable, wait_for_worker_record,
 };
 use crate::support::{ControllerFixture, TestResult};
 
@@ -302,6 +304,139 @@ async fn a_worker_500_that_retrying_cannot_fix_fails_the_submission() -> TestRes
     assert!(!failure.retryable);
     assert!(failure.message.ends_with(reason), "{}", failure.message);
     assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(worker.job_count().await, 0);
+    Ok(())
+}
+
+/// The methods and statuses of the key requests the worker received, in order.
+async fn key_requests(worker: &MockVidenoa) -> Vec<(String, u16)> {
+    worker
+        .journal()
+        .await
+        .into_iter()
+        .filter(|entry| entry.route == Route::JobLookup)
+        .map(|entry| (entry.method, entry.response_status))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_left_in_flight_by_a_crashed_controller_cannot_start_after_cancel() -> TestResult {
+    // Given: Controller #1 started a submission that the worker did not
+    // accept, so the task is left Submitting with its key and no job.
+    let (fixture, worker, task) = staged_task("cancel-fence").await?;
+    fault(&worker, Route::Run, 503, b"{}".to_vec()).await;
+    assert!(fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, Utc::now())
+        .await
+        .is_err());
+    let attempt = fixture
+        .store
+        .current_attempt(task.id)
+        .await?
+        .ok_or("attempt missing")?;
+    assert_eq!(attempt.attempt.status, TaskStatus::Submitting);
+    assert_eq!(worker.job_count().await, 0);
+    let retry_at = attempt
+        .attempt
+        .retry
+        .next_retry_at
+        .ok_or("retry deadline missing")?;
+    // And: a run with that key is still on its way to the worker.
+    let held = worker.pause(Checkpoint::BeforeRunPersistence).await;
+    let late = MockClient::new(worker.base_url())?;
+    let workflow = durable_task(&fixture, &task)
+        .await?
+        .request
+        .workflow
+        .run_name()
+        .to_owned();
+    let key = attempt.attempt.submission_key.to_string();
+    let late_run =
+        tokio::spawn(async move { late.run_raw(&workflow, &key, serde_json::json!({})).await });
+    worker.await_checkpoint(&held).await?;
+
+    // When: Controller #2 cancels the task.
+    request_cancellation(&fixture, &task).await?;
+    fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, retry_at)
+        .await?;
+
+    // Then: it fenced the key, cancelled the task and deleted its folder.
+    assert_eq!(
+        durable_task(&fixture, &task).await?.status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(key_requests(&worker).await, [("DELETE".to_owned(), 204)]);
+    assert_eq!(worker.counters().await.get(Route::DeleteFile), 1);
+
+    // When: the late run arrives.
+    worker.release(held).await?;
+    let response = late_run.await??;
+
+    // Then: the worker refuses it and no job is left orphaned.
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: ErrorResponse = response.json().await?;
+    assert_eq!(refusal.code, Some(ErrorCode::SubmissionCancelled));
+    assert_eq!(worker.job_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_only_looks_keys_up_is_asked_with_the_lookup() -> TestResult {
+    // Given: a cancelled Submitting task whose run was accepted, on a
+    // protocol-2 worker from before a key could be cancelled.
+    let (fixture, worker, task, retry_at) =
+        submitting_task_with_lost_receipt("legacy-lookup-found").await?;
+    worker.route_key_lookup_only();
+    request_cancellation(&fixture, &task).await?;
+
+    // When: reconciliation learns whether the worker accepted it.
+    fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, retry_at)
+        .await?;
+
+    // Then: after the 405 it asked with the lookup and cancelled the job found.
+    assert_eq!(
+        key_requests(&worker).await,
+        [("DELETE".to_owned(), 405), ("GET".to_owned(), 200)]
+    );
+    assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(
+        durable_task(&fixture, &task).await?.status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(worker.active_job_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_only_looks_keys_up_reports_a_missing_job_through_the_lookup() -> TestResult {
+    // Given: the same kind of worker, after the run's job and key were deleted.
+    let (fixture, worker, task, retry_at) =
+        submitting_task_with_lost_receipt("legacy-lookup-missing").await?;
+    worker.route_key_lookup_only();
+    request_cancellation(&fixture, &task).await?;
+    worker.forget_jobs().await;
+
+    // When: reconciliation looks the submission up.
+    fixture
+        .reconciler()?
+        .reconcile_task_id(task.id, retry_at)
+        .await?;
+
+    // Then: the lookup's job_not_found cancels the task without creating a job.
+    assert_eq!(
+        key_requests(&worker).await,
+        [("DELETE".to_owned(), 405), ("GET".to_owned(), 404)]
+    );
+    assert_eq!(worker.counters().await.get(Route::Run), 1);
+    assert_eq!(
+        durable_task(&fixture, &task).await?.status,
+        TaskStatus::Cancelled
+    );
     assert_eq!(worker.job_count().await, 0);
     Ok(())
 }

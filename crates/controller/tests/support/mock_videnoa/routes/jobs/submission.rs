@@ -13,7 +13,8 @@ use super::super::{
 };
 use crate::mock_videnoa::checkpoints::Checkpoint;
 use crate::mock_videnoa::domain::{
-    is_active, mock_time, CreateJobResponse, JobRecord, JobResponse, JobStatus, RunWorkflowRequest,
+    is_active, mock_time, CreateJobResponse, ErrorCode, ErrorResponse, JobRecord, JobResponse,
+    JobStatus, RunWorkflowRequest,
 };
 use crate::mock_videnoa::fingerprint::run_fingerprint;
 use crate::mock_videnoa::journal::{JournalOutcome, Route};
@@ -32,6 +33,8 @@ struct PersistedRun {
     sequence: u64,
     status: StatusCode,
     creation: Option<CreateJobResponse>,
+    /// The key was cancelled before any job was created for it.
+    cancelled: bool,
     drop_response: bool,
 }
 
@@ -143,6 +146,13 @@ async fn invalid_workflow(state: &SharedState, name: &str) -> Option<String> {
 fn response(persisted: PersistedRun) -> Response {
     let mut response = match persisted.creation {
         Some(creation) => json_response(persisted.status, &creation),
+        None if persisted.cancelled => json_response(
+            persisted.status,
+            &ErrorResponse {
+                error: "the submission with this idempotency key was cancelled".to_owned(),
+                code: Some(ErrorCode::SubmissionCancelled),
+            },
+        ),
         None if persisted.status == StatusCode::CONFLICT => {
             error_response(persisted.status, "idempotency_conflict")
         }
@@ -209,6 +219,13 @@ async fn persist_run(
         })
     });
     let conflict = matches!(classified, Some(None));
+    // Like the Worker: a job already created for the key is replayed, and
+    // only a key with no job refuses the run.
+    let cancelled = classified.is_none()
+        && prepared
+            .key
+            .as_ref()
+            .is_some_and(|key| inner.persistent.cancelled_keys.contains(key));
     let result = match &classified {
         Some(Some(job_id)) => inner
             .persistent
@@ -216,9 +233,10 @@ async fn persist_run(
             .get(job_id)
             .map(|job| (StatusCode::OK, job.creation_response())),
         Some(None) => None,
+        None if cancelled => None,
         None => Some(create_job(&mut inner, prepared)),
     };
-    let (status, creation) = match (conflict, result) {
+    let (status, creation) = match (conflict || cancelled, result) {
         (true, _) => (StatusCode::CONFLICT, None),
         (false, Some((status, creation))) => (status, Some(creation)),
         (false, None) => (StatusCode::INTERNAL_SERVER_ERROR, None),
@@ -232,6 +250,7 @@ async fn persist_run(
         sequence,
         status,
         creation,
+        cancelled,
         drop_response,
     })
 }

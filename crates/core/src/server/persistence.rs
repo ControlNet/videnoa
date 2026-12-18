@@ -15,7 +15,7 @@ use super::{CancelReason, CancelRequest, Job, JobStatus, PipelineGraph, Progress
 mod idempotency;
 #[cfg(test)]
 mod tests;
-pub(crate) use idempotency::{IdempotentJobClaim, IdempotentJobLookup};
+pub(crate) use idempotency::{IdempotencyKeyCancellation, IdempotentJobClaim, IdempotentJobLookup};
 
 /// Version of the `jobs.db` schema, kept in `PRAGMA user_version`.
 ///
@@ -27,10 +27,12 @@ pub(crate) use idempotency::{IdempotentJobClaim, IdempotentJobLookup};
 ///    interrupted-job cleanup.
 /// 4. `dir_dev` and `dir_ino` on `job_staged_files` so startup cleanup can
 ///    verify the target volume/directory identity before clearing records.
+/// 5. `cancelled_idempotency_keys`: keys a client gave up on before any job
+///    was created for them, so a late run with one creates no job.
 ///
 /// A database with a higher version came from a newer build and is refused,
 /// so a downgrade cannot rewrite rows it does not understand.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const PENDING_TERMINAL_DIR: &str = "pending_terminal";
 
 /// Identifies the filesystem volume and directory inode where a staged output
@@ -452,6 +454,8 @@ impl JobsPersistence {
                 params![STATUS_ADMITTING],
             )
             .context("failed to purge uncommitted admitting jobs at startup")?;
+            Self::prune_cancelled_idempotency_keys(conn, Utc::now())
+                .context("failed to prune old cancelled idempotency keys at startup")?;
 
             let replayed = self.replay_pending_terminal_sidecars(conn)?;
             if replayed > 0 {
@@ -873,6 +877,14 @@ impl JobsPersistence {
                     )
                 })?;
             }
+            if version < 5 {
+                Self::migrate_to_v5(&transaction).with_context(|| {
+                    format!(
+                        "failed to migrate jobs db to schema version 5: {}",
+                        self.db_path.display()
+                    )
+                })?;
+            }
             transaction.commit()?;
             Ok(())
         })
@@ -957,6 +969,17 @@ impl JobsPersistence {
             }
         }
         transaction.execute_batch("PRAGMA user_version = 4;")?;
+        Ok(())
+    }
+
+    fn migrate_to_v5(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cancelled_idempotency_keys (
+                idempotency_key TEXT PRIMARY KEY,
+                cancelled_at TEXT NOT NULL
+             );
+             PRAGMA user_version = 5;",
+        )?;
         Ok(())
     }
 

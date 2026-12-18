@@ -42,6 +42,9 @@ pub enum ErrorCode {
     WorkflowNameIsPreset,
     /// The config changed since it was read (`If-Match` mismatch).
     ConfigChanged,
+    /// A client gave up on the submission with this idempotency key before
+    /// any job was created for it, so a run with the key creates none.
+    SubmissionCancelled,
     /// A code this build does not know, sent by a newer Worker.
     #[serde(other)]
     Unknown,

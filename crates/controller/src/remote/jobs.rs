@@ -147,6 +147,52 @@ impl VidenoaClient {
         self.json(response).await
     }
 
+    /// Cancels the submission with `key` before it creates a job: answers the
+    /// job a run with `key` already created, or `None` once the Worker has
+    /// recorded that a run with `key` must create none, so a run still in
+    /// flight from a crashed Controller cannot start one. Only protocol-2
+    /// Workers serve this. Those up to v0.1.12 route only the lookup and
+    /// answer 405, and are asked by [`Self::job_by_submission_key`] instead,
+    /// which leaves no record.
+    ///
+    /// # Errors
+    /// Returns [`VidenoaClientError`] for transport, status, bounds, or payload
+    /// failures. No 404 is evidence about the key, so every 404 reads as an
+    /// unexpected status.
+    pub async fn cancel_submission_key(
+        &self,
+        key: SubmissionKey,
+    ) -> Result<Option<RunReceipt>, VidenoaClientError> {
+        let key_text = key.to_string();
+        let response = self
+            .send_authenticated(self.http.delete(self.endpoint(&[
+                "api",
+                "jobs",
+                "by-idempotency-key",
+                &key_text,
+            ])?))
+            .await?;
+        match response.status() {
+            StatusCode::OK => self.json(response).await.map(Some),
+            StatusCode::NO_CONTENT => Ok(None),
+            StatusCode::METHOD_NOT_ALLOWED => match self.job_by_submission_key(key).await {
+                Ok(receipt) => Ok(Some(receipt)),
+                Err(VidenoaClientError::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            },
+            StatusCode::FORBIDDEN => Err(self.forbidden(response).await),
+            status @ StatusCode::NOT_FOUND => Err(VidenoaClientError::UnexpectedStatus {
+                status: status.as_u16(),
+            }),
+            status => {
+                ensure_success(status)?;
+                Err(VidenoaClientError::UnexpectedStatus {
+                    status: status.as_u16(),
+                })
+            }
+        }
+    }
+
     /// Polls one remote job by typed identifier.
     ///
     /// # Errors
@@ -189,7 +235,10 @@ fn run_rejection(status: StatusCode, rejection: Rejection) -> VidenoaClientError
         Some(ErrorCode::QueueFull | ErrorCode::ShuttingDown) => VidenoaClientError::ServerStatus {
             status: status.as_u16(),
         },
-        Some(ErrorCode::IdempotencyConflict) => VidenoaClientError::Conflict,
+        // A Controller cancelled this key before any job existed for it.
+        Some(ErrorCode::IdempotencyConflict | ErrorCode::SubmissionCancelled) => {
+            VidenoaClientError::Conflict
+        }
         Some(
             code @ (ErrorCode::InvalidIdempotencyKey
             | ErrorCode::WorkflowNameInvalid

@@ -1107,6 +1107,109 @@ async fn run_validation_reads_the_same_codes() -> TestResult {
 }
 
 #[tokio::test]
+async fn cancelling_a_submission_key_reads_no_stray_answer_as_not_accepted() -> TestResult {
+    // Given: a protocol-2 Worker with one accepted keyed run.
+    let server = MockVidenoa::start().await?;
+    let client = test_client(
+        &server,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        JSON_LIMIT,
+    )?;
+    let params = BTreeMap::new();
+    let workflow = WorkflowName::new("eligible-workflow.json");
+    let accepted: SubmissionKey = "00000000-0000-4000-8000-000000000a01".parse()?;
+    let job = client.run(&workflow, accepted, &params).await?.receipt.id;
+
+    // When: the Controller cancels that key and an unseen one.
+    let found = client.cancel_submission_key(accepted).await?;
+    let fenced: SubmissionKey = "00000000-0000-4000-8000-000000000a02".parse()?;
+    let unseen = client.cancel_submission_key(fenced).await?;
+
+    // Then: the accepted key answers its job, and the unseen key refuses runs.
+    assert_eq!(found.map(|receipt| receipt.id), Some(job));
+    assert!(unseen.is_none());
+    assert_eq!(
+        client
+            .run(&workflow, fenced, &params)
+            .await
+            .expect_err("a cancelled key refuses the run"),
+        VidenoaClientError::Conflict
+    );
+
+    // And: no other answer, a coded 404 included, reads as "not accepted".
+    let reason = "host 'nas.local' is not allowed; add it to the worker's allowed hosts";
+    let cases = [
+        (
+            404,
+            br#"{"error":"not_found"}"#.to_vec(),
+            VidenoaClientError::UnexpectedStatus { status: 404 },
+        ),
+        (
+            404,
+            br#"{"error":"no job","code":"job_not_found"}"#.to_vec(),
+            VidenoaClientError::UnexpectedStatus { status: 404 },
+        ),
+        (
+            302,
+            Vec::new(),
+            VidenoaClientError::UnexpectedStatus { status: 302 },
+        ),
+        (
+            503,
+            br#"{"error":"proxy"}"#.to_vec(),
+            VidenoaClientError::ServerStatus { status: 503 },
+        ),
+        (429, Vec::new(), VidenoaClientError::RateLimited),
+        (
+            401,
+            Vec::new(),
+            VidenoaClientError::ClientStatus {
+                status: 401,
+                reason: None,
+                code: None,
+            },
+        ),
+        (
+            403,
+            format!(r#"{{"error":"{reason}","code":"host_not_allowed"}}"#).into_bytes(),
+            VidenoaClientError::ClientStatus {
+                status: 403,
+                reason: Some(reason.to_owned()),
+                code: Some(ErrorCode::HostNotAllowed),
+            },
+        ),
+    ];
+    let other: SubmissionKey = "00000000-0000-4000-8000-000000000a03".parse()?;
+    for (index, (status, body, expected)) in cases.into_iter().enumerate() {
+        server
+            .set_fault(Fault::Response(ResponseFault {
+                route: Route::JobLookup,
+                status,
+                body,
+            }))
+            .await;
+        let error = client
+            .cancel_submission_key(other)
+            .await
+            .expect_err("scripted answer must fail");
+        assert_eq!(error, expected, "case {index}");
+    }
+
+    // And: a Worker that routes only the lookup is asked through it, which
+    // answers without recording the key.
+    server.route_key_lookup_only();
+    let found = client.cancel_submission_key(accepted).await?;
+    assert_eq!(found.map(|receipt| receipt.id), Some(job));
+    assert!(client.cancel_submission_key(other).await?.is_none());
+    assert_eq!(
+        client.run(&workflow, other, &params).await?.outcome,
+        RunOutcome::Created
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_refused_host_name_is_reported_by_every_job_request() -> TestResult {
     // Given: a Worker whose job routes refuse the Host this Controller uses.
     let server = MockVidenoa::start().await?;

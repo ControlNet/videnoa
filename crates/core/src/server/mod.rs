@@ -59,7 +59,8 @@ use crate::registry::{register_all_nodes, NodeRegistry};
 use crate::streaming_executor::ProgressCallback;
 use idempotency::{IdempotencyKey, RequestFingerprint};
 use persistence::{
-    IdempotentJobClaim, IdempotentJobLookup, JobsPersistence, PendingTerminalTransition,
+    IdempotencyKeyCancellation, IdempotentJobClaim, IdempotentJobLookup, JobsPersistence,
+    PendingTerminalTransition,
 };
 /// A job's progress, as stored and as reported.
 pub use videnoa_protocol::JobProgress as ProgressUpdate;
@@ -1529,7 +1530,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/jobs/{id}/rerun", post(rerun_job))
         .route(
             "/api/jobs/by-idempotency-key/{key}",
-            get(get_job_by_idempotency_key),
+            get(get_job_by_idempotency_key).delete(cancel_idempotency_key),
         )
         .route("/api/nodes", get(list_nodes))
         .route("/api/models", get(list_models))
@@ -2480,6 +2481,7 @@ async fn run_workflow_by_name(
                 }
             }
             IdempotentJobLookup::Conflict => return Err(AppError::IdempotencyConflict),
+            IdempotentJobLookup::Cancelled => return Err(submission_cancelled()),
         }
     }
     let (workflow, workflow_source) = load_run_workflow(&state, &workflow_name).await?;
@@ -2606,6 +2608,7 @@ async fn create_idempotent_job(
                         }
                     }
                     IdempotentJobLookup::Conflict => return Err(AppError::IdempotencyConflict),
+                    IdempotentJobLookup::Cancelled => return Err(submission_cancelled()),
                 }
             }
             return Err(queue_err);
@@ -2645,6 +2648,19 @@ async fn create_idempotent_job(
             )
         }
         IdempotentJobClaim::Conflict => Err(AppError::IdempotencyConflict),
+        IdempotentJobClaim::Cancelled => {
+            drop(admission);
+            Err(submission_cancelled())
+        }
+    }
+}
+
+/// The refusal of a run whose idempotency key a client cancelled before any
+/// job was created for it.
+fn submission_cancelled() -> AppError {
+    AppError::Conflict {
+        code: ErrorCode::SubmissionCancelled,
+        message: "the submission with this idempotency key was cancelled".to_owned(),
     }
 }
 
@@ -2943,6 +2959,34 @@ async fn get_job_by_idempotency_key(
             AppError::NotFound("no job was created with this idempotency key".to_owned())
                 .with_code(ErrorCode::JobNotFound)
         })
+}
+
+/// Cancels the submission with this `Idempotency-Key`. When a run with the
+/// key was already accepted, answers its job like the `GET` does and changes
+/// nothing; the client cancels the job itself. Otherwise records the key and
+/// answers 204: a `POST /api/run` with it that arrives later, for example one
+/// a crashed Controller left in flight, is refused with 409
+/// `submission_cancelled` and creates no job.
+async fn cancel_idempotency_key(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Response, AppError> {
+    let key = IdempotencyKey::parse(&key).map_err(|_| AppError::InvalidIdempotencyKey)?;
+    state.ensure_not_shutting_down()?;
+    let persistence = jobs_persistence(&state)?;
+    let _key_guard = state.lock_idempotency_key(key.as_str()).await;
+    match persistence
+        .cancel_idempotency_key(key.as_str(), |job_id| {
+            state.is_accepted_idempotent_job(job_id)
+        })
+        .map_err(|error| {
+            AppError::Internal(format!("failed to cancel idempotency key: {error:#}"))
+        })? {
+        IdempotencyKeyCancellation::Accepted(existing) => {
+            Ok((StatusCode::OK, Json(existing)).into_response())
+        }
+        IdempotencyKeyCancellation::Fenced => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn rerun_job(

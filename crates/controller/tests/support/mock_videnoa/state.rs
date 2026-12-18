@@ -77,6 +77,9 @@ pub(crate) struct SharedState {
     pub password: Mutex<Option<String>>,
     /// The `protocol` health reports; `None` is a v0.1.10 Worker.
     pub protocol: Mutex<Option<u32>>,
+    /// Routes only `GET` on `/api/jobs/by-idempotency-key/{key}`, as
+    /// protocol-2 Workers up to v0.1.12 do.
+    pub key_lookup_only: std::sync::atomic::AtomicBool,
     pub authentication_failures: std::sync::atomic::AtomicUsize,
     persistence_path: Option<PathBuf>,
 }
@@ -88,6 +91,7 @@ impl SharedState {
             checkpoints: CheckpointHub::new(),
             password: Mutex::new(None),
             protocol: Mutex::new(Some(super::domain::PROTOCOL_VERSION)),
+            key_lookup_only: std::sync::atomic::AtomicBool::new(false),
             authentication_failures: std::sync::atomic::AtomicUsize::new(0),
             persistence_path,
         })

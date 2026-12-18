@@ -19,7 +19,8 @@ pub enum Route {
     Download,
     Stat,
     DeleteFile,
-    /// `GET /api/jobs/by-idempotency-key/{key}` (protocol 2).
+    /// `GET` and `DELETE /api/jobs/by-idempotency-key/{key}` (protocol 2);
+    /// the journal entry's method tells them apart.
     JobLookup,
 }
 

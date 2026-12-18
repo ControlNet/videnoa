@@ -43,6 +43,20 @@ fn unknown_enum_values_from_a_newer_worker_are_readable() {
 }
 
 #[test]
+fn submission_cancelled_is_an_additive_code() {
+    // A Controller from before the code reads it as unknown and lets the 409
+    // status decide.
+    let error: ErrorResponse =
+        serde_json::from_value(json!({"error": "cancelled", "code": "submission_cancelled"}))
+            .expect("readable");
+    assert_eq!(error.code, Some(ErrorCode::SubmissionCancelled));
+    assert_eq!(
+        serde_json::to_value(ErrorCode::SubmissionCancelled).expect("serializes"),
+        json!("submission_cancelled")
+    );
+}
+
+#[test]
 fn unknown_fields_are_ignored_on_responses_and_requests() {
     let mut extended = job("cancelled");
     extended["added_by_a_newer_worker"] = json!({"nested": [1, 2]});
