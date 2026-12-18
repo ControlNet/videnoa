@@ -3,7 +3,6 @@
 //! libx264/libx265, so every default job failed at encoder start).
 
 use std::collections::BTreeSet;
-use std::process::Stdio;
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -123,11 +122,9 @@ fn available_encoders() -> Option<&'static BTreeSet<String>> {
     static ENCODERS: OnceLock<Option<BTreeSet<String>>> = OnceLock::new();
     ENCODERS
         .get_or_init(|| {
-            let output = crate::runtime::command_for("ffmpeg")
-                .args(["-hide_banner", "-encoders"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
+            let mut command = crate::runtime::command_for("ffmpeg");
+            command.args(["-hide_banner", "-encoders"]);
+            let output = crate::subprocess::child_output(command)
                 .ok()
                 .filter(|output| output.status.success())?;
             let encoders = parse_ffmpeg_encoders(&String::from_utf8_lossy(&output.stdout));

@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -31,8 +31,9 @@ use crate::node::{ExecutionContext, Node, PortDefinition, StagedOutputHook};
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::streaming_executor::{FrameSink, SinkFinish};
 use crate::subprocess::{
-    describe_stderr, output_with_timeout, positional_path, read_to_end_on_thread, wait_or_kill,
-    wait_unless, StderrTail, STDERR_TAIL_BYTES,
+    child_output, child_output_with_timeout, describe_stderr, positional_path,
+    read_to_end_on_thread, spawn_child, wait_or_kill, wait_unless, StderrTail, TrackedChild,
+    STDERR_TAIL_BYTES,
 };
 use crate::types::{Frame, PortData, PortType};
 
@@ -308,7 +309,7 @@ impl EncoderConfig {
             debug!(codec = %self.codec, "NVENC probe already passed for this configuration");
             return Ok(());
         }
-        self.run_nvenc_probe(&mut command())?;
+        self.run_nvenc_probe(command())?;
         probed.insert(key);
         Ok(())
     }
@@ -322,13 +323,13 @@ impl EncoderConfig {
         }
     }
 
-    fn run_nvenc_probe(&self, command: &mut Command) -> Result<()> {
+    fn run_nvenc_probe(&self, command: Command) -> Result<()> {
         self.run_nvenc_probe_with_timeout(command, NVENC_PROBE_TIMEOUT)
     }
 
-    fn run_nvenc_probe_with_timeout(&self, command: &mut Command, timeout: Duration) -> Result<()> {
+    fn run_nvenc_probe_with_timeout(&self, mut command: Command, timeout: Duration) -> Result<()> {
         let cq = self.cq_value.unwrap_or(20).to_string();
-        let mut child = command
+        command
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -359,11 +360,10 @@ impl EncoderConfig {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                self.nvenc_probe_error(&format!("failed to execute FFmpeg probe: {error}"))
-            })?;
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(command).map_err(|error| {
+            self.nvenc_probe_error(&format!("failed to execute FFmpeg probe: {error}"))
+        })?;
         let stderr = child.stderr.take().expect("stderr should be piped");
         let mut stderr_tail = StderrTail::spawn(stderr, |line| {
             debug!(target: "ffmpeg_nvenc_probe_stderr", "{line}");
@@ -549,7 +549,7 @@ impl EncoderConfig {
 /// FFmpeg encode subprocess. Accepts raw RGB frames via stdin pipe, drains
 /// stderr in a background thread, kills FFmpeg on [`Drop`].
 pub struct VideoEncoder {
-    child: Child,
+    child: TrackedChild,
     stdin: Option<ChildStdin>,
     stderr: StderrTail,
     frame_size: usize,
@@ -606,7 +606,7 @@ impl MuxPlan {
         identify
             .args(["--identify", "--identification-format", "json"])
             .arg(&*positional_path(&config.source_path));
-        let output = output_with_timeout(&mut identify, None, MKVMERGE_IDENTIFY_TIMEOUT).map_err(
+        let output = child_output_with_timeout(identify, None, MKVMERGE_IDENTIFY_TIMEOUT).map_err(
             |error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     anyhow::anyhow!(
@@ -722,7 +722,7 @@ fn resolve_mkvmerge_sync_ms(
 /// warnings. On any failure the output is left as it was and the encoded
 /// video is kept so the expensive encode is not lost.
 fn mux_with_mkvmerge(
-    command: &mut Command,
+    mut command: Command,
     config: &EncoderConfig,
     video_only: TempPath,
     sync_offset_ms: i64,
@@ -741,13 +741,12 @@ fn mux_with_mkvmerge(
     };
 
     info!(output = %output_path.display(), "mkvmerge: adding the source's other streams");
-    let mut child = match command
+    command
         .args(config.build_mkvmerge_args_with_sync(&video_only, &merged, sync_offset_ms))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    let mut child = match spawn_child(command) {
         Ok(child) => child,
         Err(error) => bail!(
             "failed to run mkvmerge: {error}; the encoded video {}",
@@ -874,13 +873,13 @@ impl VideoEncoder {
             "launching FFmpeg encoder"
         );
 
-        let mut child = command
+        command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to launch ffmpeg — is it installed?")?;
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_child(command).context("failed to launch ffmpeg — is it installed?")?;
 
         let stdin = child
             .stdin
@@ -1012,7 +1011,7 @@ impl VideoEncoder {
             // mkvmerge writes the track statistics tags itself.
             MuxPlan::Mkvmerge {
                 video_only,
-                mut command,
+                command,
                 sync_offset_ms,
             } => {
                 if is_cancelled() {
@@ -1020,7 +1019,7 @@ impl VideoEncoder {
                     return Ok(SinkFinish::Discarded);
                 }
                 return mux_with_mkvmerge(
-                    &mut command,
+                    *command,
                     &self.config,
                     video_only,
                     sync_offset_ms,
@@ -1036,7 +1035,7 @@ impl VideoEncoder {
 
 /// Reports how a failed encoder process ended, quoting its stderr tail.
 /// Waits briefly for the exit, killing the process if it is still running.
-pub(crate) fn describe_encoder_exit(child: &mut Child, stderr: &mut StderrTail) -> String {
+pub(crate) fn describe_encoder_exit(child: &mut TrackedChild, stderr: &mut StderrTail) -> String {
     let exit = match wait_or_kill(child, ENCODER_FAILURE_EXIT_TIMEOUT) {
         Ok(Some(status)) => format!("ffmpeg exited with {status}"),
         Ok(None) => "ffmpeg was still running and has been killed".to_string(),
@@ -1132,7 +1131,8 @@ impl FrameSink for VideoEncoder {
 }
 
 pub fn verify_output(output_path: &Path, expected_width: u32, expected_height: u32) -> Result<()> {
-    let output = crate::runtime::command_for("ffprobe")
+    let mut command = crate::runtime::command_for("ffprobe");
+    command
         .args([
             "-v",
             "quiet",
@@ -1142,11 +1142,8 @@ pub fn verify_output(output_path: &Path, expected_width: u32, expected_height: u
             "-show_streams",
             "-show_chapters",
         ])
-        .arg(output_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("failed to execute ffprobe for verification")?;
+        .arg(output_path);
+    let output = child_output(command).context("failed to execute ffprobe for verification")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1408,13 +1405,11 @@ fn add_mkv_statistics_tags_with(output_path: &Path, mkvpropedit: impl Fn() -> Co
         return;
     }
 
-    match mkvpropedit()
+    let mut command = mkvpropedit();
+    command
         .arg(&*positional_path(output_path))
-        .arg("--add-track-statistics-tags")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
+        .arg("--add-track-statistics-tags");
+    match child_output(command) {
         Ok(result) if result.status.success() => {
             info!(
                 path = %output_path.display(),
@@ -1991,7 +1986,7 @@ mod tests {
 
         // When: the actual probe execution returns a non-zero status.
         let error = config
-            .run_nvenc_probe(&mut command)
+            .run_nvenc_probe(command)
             .expect_err("unsupported NVENC hardware should fail encoder creation");
         let message = error.to_string();
 
@@ -2017,7 +2012,7 @@ mod tests {
 
         // When: the actual probe execution returns a non-zero status.
         let error = config
-            .run_nvenc_probe(&mut command)
+            .run_nvenc_probe(command)
             .expect_err("invalid encoder options should fail encoder creation");
         let message = error.to_string();
 
@@ -2033,11 +2028,11 @@ mod tests {
         let mut config = default_config();
         config.codec = "hevc_nvenc".to_string();
         let temp = tempfile::tempdir().expect("temporary directory should be created");
-        let mut command = std::process::Command::new(temp.path().join("missing-ffmpeg"));
+        let command = std::process::Command::new(temp.path().join("missing-ffmpeg"));
 
         // When: the operating system cannot start the probe process.
         let error = config
-            .run_nvenc_probe(&mut command)
+            .run_nvenc_probe(command)
             .expect_err("missing FFmpeg should fail encoder creation");
         let message = error.to_string();
 
@@ -2077,7 +2072,7 @@ mod tests {
         config.pixel_format = "p010le".to_string();
 
         // When: the probe runs.
-        config.run_nvenc_probe(&mut ffmpeg()).unwrap();
+        config.run_nvenc_probe(ffmpeg()).unwrap();
 
         // Then: the test frame is above NVENC's minimum size (an A40 rejects
         // frames smaller than 144x144) and the encoder settings match the job.
@@ -2120,7 +2115,7 @@ mod tests {
 
         // When: the deadline passes.
         let error = config
-            .run_nvenc_probe_with_timeout(&mut command, Duration::from_millis(200))
+            .run_nvenc_probe_with_timeout(command, Duration::from_millis(200))
             .expect_err("a hung probe should fail encoder creation");
 
         // Then: the probe is killed and the failure names the deadline and codec.
@@ -2574,8 +2569,7 @@ printf merged > "$out""#,
         let cancelled = || started.elapsed() > Duration::from_millis(200);
 
         // When: the mux runs.
-        let outcome =
-            mux_with_mkvmerge(&mut mkvmerge(), &config, video_only, 0, &cancelled).unwrap();
+        let outcome = mux_with_mkvmerge(mkvmerge(), &config, video_only, 0, &cancelled).unwrap();
 
         // Then: mkvmerge is stopped promptly and nothing is published.
         assert!(
@@ -3062,7 +3056,7 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
             config.codec = codec.to_string();
             config.pixel_format = pixel_format.to_string();
             config
-                .run_nvenc_probe(&mut crate::runtime::command_for("ffmpeg"))
+                .run_nvenc_probe(crate::runtime::command_for("ffmpeg"))
                 .unwrap_or_else(|error| panic!("{codec}/{pixel_format}: {error}"));
         }
     }
@@ -3124,12 +3118,11 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
         if cfg!(windows) {
             command.args(["/C", "more"]);
         }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn mock encoder process");
+            .stderr(Stdio::null());
+        let mut child = spawn_child(command).expect("failed to spawn mock encoder process");
 
         let stdin = child.stdin.take().expect("mock child stdin must be piped");
         let frame_size = 6usize;
@@ -3161,11 +3154,9 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
     #[cfg(unix)]
     #[test]
     fn released_frames_return_to_the_encoder_pool() {
-        let mut child = std::process::Command::new("true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("failed to spawn mock encoder process");
+        let mut command = std::process::Command::new("true");
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        let mut child = spawn_child(command).expect("failed to spawn mock encoder process");
         let _ = child.wait();
         let pool = FramePool::shared();
         let mut encoder = VideoEncoder {
@@ -3201,12 +3192,12 @@ printf merged > "$out"; printf '{report}\n'; exit {status}"#,
     fn capture_sink_bytes(bit_depth: u8, frame: &Frame) -> Vec<u8> {
         use std::io::Read;
 
-        let mut child = std::process::Command::new("cat")
+        let mut command = std::process::Command::new("cat");
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn mock encoder process");
+            .stderr(Stdio::null());
+        let mut child = spawn_child(command).expect("failed to spawn mock encoder process");
         let stdin = child.stdin.take().expect("mock child stdin must be piped");
         let mut stdout = child
             .stdout

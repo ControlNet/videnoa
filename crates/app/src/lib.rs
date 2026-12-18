@@ -398,6 +398,9 @@ async fn run_server(
             "Jobs still running at exit; the next start marks them cancelled and removes their staged outputs"
         );
     }
+    // Jobs that did not stop in time (or were not waited for) must not leave
+    // FFmpeg or mkvmerge running after the worker exits.
+    videnoa_core::subprocess::kill_active_children();
     let _ = stop_accepting.send(());
     // WebSockets and event streams never finish by themselves. Closing iroh
     // in the same grace tells tunnel peers right away that this worker is gone.

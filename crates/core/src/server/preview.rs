@@ -13,7 +13,7 @@ use crate::nodes::rescale::RescaleNode;
 use crate::nodes::resize::ResizeNode;
 use crate::nodes::video_input::{decode_first_frame, extract_metadata, run_ffprobe_within};
 use crate::registry::NodeRegistry;
-use crate::subprocess::output_with_timeout;
+use crate::subprocess::child_output_with_timeout;
 use crate::types::{Frame, PortData, PortType};
 
 /// Deadline for each FFmpeg/ffprobe child of a preview. Preview processing
@@ -208,7 +208,7 @@ fn write_png_with(
             "1",
         ])
         .arg(output);
-    output_with_timeout(&mut command, Some(data), timeout)
+    child_output_with_timeout(command, Some(data), timeout)
         .context("failed to start preview PNG encoder")?
         .check("preview PNG encoder")
 }

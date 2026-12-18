@@ -1,7 +1,6 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -1348,13 +1347,11 @@ fn total_frames_probe_args(stream_index: usize) -> Vec<String> {
 }
 
 fn estimate_total_frames(input: &Path, stream_index: usize, fps: f64) -> Option<u64> {
-    let output = crate::runtime::command_for("ffprobe")
+    let mut command = crate::runtime::command_for("ffprobe");
+    command
         .args(total_frames_probe_args(stream_index))
-        .arg(&*crate::subprocess::positional_path(input))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+        .arg(&*crate::subprocess::positional_path(input));
+    let output = crate::subprocess::child_output(command).ok()?;
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 
 use crate::frame_pool::FramePool;
 use crate::node::{ExecutionContext, Node, PortDefinition};
-use crate::subprocess::output_with_timeout;
+use crate::subprocess::{child_output, child_output_with_timeout, spawn_child, TrackedChild};
 use crate::types::{Chapter, Frame, MediaMetadata, PortData, PortType, StreamInfo};
 // ffprobe JSON model (serde)
 // ---------------------------------------------------------------------------
@@ -270,20 +270,19 @@ pub(crate) fn run_ffprobe_within(path: &Path, timeout: Duration) -> Result<Ffpro
     command
         .args(FFPROBE_ARGS)
         .arg(&*crate::subprocess::positional_path(path));
-    let output = output_with_timeout(&mut command, None, timeout)
+    let output = child_output_with_timeout(command, None, timeout)
         .context("failed to execute ffprobe — is FFmpeg installed?")?;
     output.check("ffprobe")?;
     serde_json::from_slice(&output.stdout).context("failed to parse ffprobe JSON output")
 }
 
 pub fn run_ffprobe(path: &Path) -> Result<FfprobeOutput> {
-    let output = crate::runtime::command_for("ffprobe")
+    let mut command = crate::runtime::command_for("ffprobe");
+    command
         .args(FFPROBE_ARGS)
-        .arg(&*crate::subprocess::positional_path(path))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("failed to execute ffprobe — is FFmpeg installed?")?;
+        .arg(&*crate::subprocess::positional_path(path));
+    let output =
+        child_output(command).context("failed to execute ffprobe — is FFmpeg installed?")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -550,7 +549,7 @@ impl Node for VideoInputNode {
 /// at a time. Uses `rgb24` for 8-bit, `rgb48le` for 10-bit+. Drains stderr in
 /// a background thread to prevent pipe deadlock. Kills FFmpeg on [`Drop`].
 pub struct VideoDecoder {
-    child: Child,
+    child: TrackedChild,
     width: u32,
     height: u32,
     bit_depth: u8,
@@ -674,7 +673,8 @@ fn decode_first_frame_with(
         ["-frames:v".to_string(), "1".to_string()],
     );
 
-    let output = output_with_timeout(command.args(&args), None, timeout)
+    command.args(&args);
+    let output = child_output_with_timeout(command, None, timeout)
         .context("failed to launch ffmpeg — is it installed?")?;
     output.check("ffmpeg frame decoder")?;
     let mut data = output.stdout;
@@ -732,12 +732,13 @@ impl VideoDecoder {
             debug!("NVDEC hardware decode enabled (hwaccel=cuda)");
         }
 
-        let mut child = crate::runtime::command_for("ffmpeg")
+        let mut command = crate::runtime::command_for("ffmpeg");
+        command
             .args(&decode_args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to launch ffmpeg — is it installed?")?;
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_child(command).context("failed to launch ffmpeg — is it installed?")?;
 
         let stderr = child.stderr.take().expect("stderr should be piped");
         let stderr_thread = thread::spawn(move || {
@@ -869,11 +870,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn fault_injected_decoder(script: &str) -> VideoDecoder {
         // Synthetic subprocess output exercises the raw-frame protocol without a codec.
-        let child = std::process::Command::new("sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script]).stdout(Stdio::piped());
+        let child = spawn_child(command).unwrap();
         VideoDecoder {
             child,
             width: 1,

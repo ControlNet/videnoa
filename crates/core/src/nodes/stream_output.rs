@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use tracing::{debug, info};
 
 use crate::node::{ExecutionContext, Node, PortDefinition};
 use crate::nodes::video_output::{describe_encoder_exit, BT709_LIMITED_OUTPUT, BT709_LIMITED_TAGS};
-use crate::subprocess::{describe_stderr, StderrTail};
+use crate::subprocess::{describe_stderr, spawn_child, StderrTail, TrackedChild};
 use crate::types::{PortData, PortType};
 
 fn validate_stream_url(url: &str) -> Result<()> {
@@ -126,7 +126,7 @@ impl StreamEncoderConfig {
 }
 
 pub struct StreamEncoder {
-    child: Child,
+    child: TrackedChild,
     stdin: Option<ChildStdin>,
     stderr: StderrTail,
     frame_size: usize,
@@ -148,13 +148,13 @@ impl StreamEncoder {
             "launching FFmpeg stream encoder"
         );
 
-        let mut child = command
+        command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to launch ffmpeg -- is it installed?")?;
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_child(command).context("failed to launch ffmpeg -- is it installed?")?;
 
         let stdin = child
             .stdin

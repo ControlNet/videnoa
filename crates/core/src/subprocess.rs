@@ -1,12 +1,16 @@
-//! Helpers for the FFmpeg child processes Videnoa drives over pipes: a
-//! bounded stderr capture for error messages, a deadline for `wait`, and a
-//! deadline-bounded run with concurrent stdin/stdout/stderr.
+//! Helpers for the FFmpeg child processes Videnoa drives over pipes: starting
+//! media tools so they cannot outlive Videnoa, a bounded stderr capture for
+//! error messages, a deadline for `wait`, and a deadline-bounded run with
+//! concurrent stdin/stdout/stderr.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path};
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,7 +22,9 @@ pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
 /// - Unix: the child gets its own process group, so a terminal's Ctrl-C
 ///   (sent to the whole foreground group) reaches only Videnoa. Videnoa then
 ///   cancels the job and stops its children in order, instead of FFmpeg
-///   being killed mid-write next to the user's output.
+///   being killed mid-write next to the user's output. Unix has no job
+///   object, so media tools are started with [`spawn_child`], which ties
+///   them to Videnoa's lifetime as far as Unix allows.
 /// - Windows: before the first child starts, this process joins a job
 ///   object that kills its members when Videnoa exits, however it exits;
 ///   children inherit it, so FFmpeg never outlives Videnoa. Each child is
@@ -82,6 +88,303 @@ fn kill_children_with_this_process() -> std::io::Result<()> {
         // and that is what ends the job's other members.
     }
     Ok(())
+}
+
+/// PIDs of the children started by [`spawn_child`] that have not been reaped.
+/// A PID is removed under this lock while its process is still unreaped (at
+/// most a zombie), so no PID in the set can belong to a different process.
+static ACTIVE_CHILDREN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+fn active_children() -> MutexGuard<'static, BTreeSet<u32>> {
+    ACTIVE_CHILDREN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Kills every child started by [`spawn_child`] that is still running,
+/// together with anything it started in its process group. Called when
+/// Videnoa exits without its jobs having stopped, so FFmpeg or mkvmerge do not
+/// keep running (and writing) after the worker is gone.
+///
+/// A no-op on Windows, where the job object set up by [`configure_child`]
+/// already kills children when Videnoa exits.
+pub fn kill_active_children() {
+    #[cfg(unix)]
+    for &pid in active_children().iter() {
+        // SAFETY: kill only sends a signal. Each PID in the set is an
+        // unreaped child that leads its own process group (see
+        // `configure_child`), and the lock keeps it from being reaped while
+        // the signal is sent, so the group cannot have been reused.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+/// A running child process. Unlike [`Child`], reaping it (with `wait` or a
+/// `try_wait` that sees the exit) also removes it from the set that
+/// [`kill_active_children`] reads, without a window in which its PID could be
+/// reused by another process.
+pub(crate) struct TrackedChild {
+    child: Child,
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdout: Option<ChildStdout>,
+    pub(crate) stderr: Option<ChildStderr>,
+}
+
+impl TrackedChild {
+    /// Wraps `child`; registering it for [`kill_active_children`] is up to
+    /// the caller.
+    fn wrap(mut child: Child) -> Self {
+        Self {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            child,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Sends SIGKILL (Unix) or terminates the process (Windows). The child
+    /// still has to be reaped with `wait` or `try_wait`.
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        // Reap and unregister under one lock, so `kill_active_children`
+        // never signals a PID that was reaped and then reused.
+        let mut active = active_children();
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            active.remove(&self.child.id());
+        }
+        Ok(status)
+    }
+
+    /// Closes stdin (as [`Child::wait`] does) and waits for the child to exit.
+    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        // Block without the lock until the child has exited but is not yet
+        // reaped, so `kill_active_children` can still reach it meanwhile.
+        wait_for_exit(&mut self.child)?;
+        let mut active = active_children();
+        let status = self.child.wait();
+        active.remove(&self.child.id());
+        status
+    }
+}
+
+impl Drop for TrackedChild {
+    fn drop(&mut self) {
+        // Reaps (and unregisters) a child that has exited. One still running
+        // stays registered: unreaped, its PID cannot be reused, and
+        // `kill_active_children` still stops it.
+        let _ = self.try_wait();
+    }
+}
+
+/// Blocks until `child` has exited, leaving it unreaped where the platform
+/// allows it, so the following [`Child::wait`] returns at once.
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child) -> std::io::Result<()> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t. WNOWAIT leaves the
+        // child unreaped, so its PID stays reserved until `Child::wait`.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // Already reaped by an earlier wait: `Child::wait` has its status.
+            Some(libc::ECHILD) => return Ok(()),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Windows has no wait that leaves the child unreaped, and nothing there
+/// signals PIDs from the set, so a plain wait is enough.
+#[cfg(windows)]
+fn wait_for_exit(child: &mut Child) -> std::io::Result<()> {
+    child.wait().map(drop)
+}
+
+/// Starts a media tool (FFmpeg, FFprobe, mkvmerge, mkvpropedit) so it does
+/// not outlive Videnoa:
+///
+/// - It is registered for [`kill_active_children`] before anyone can reap it.
+/// - On Linux it also gets SIGKILL when Videnoa dies, even from SIGKILL or a
+///   crash (see the `spawner` module).
+/// - On Windows the job object from [`configure_child`] covers both.
+pub(crate) fn spawn_child(mut command: Command) -> std::io::Result<TrackedChild> {
+    // `kill_active_children` signals the child's process group.
+    configure_child(&mut command);
+    #[cfg(target_os = "linux")]
+    {
+        spawner::run(move || spawn_registered(command))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        spawn_registered(command)
+    }
+}
+
+fn spawn_registered(mut command: Command) -> std::io::Result<TrackedChild> {
+    #[cfg(target_os = "linux")]
+    spawner::die_with_this_process(&mut command);
+    // Spawning under the lock means `kill_active_children` either runs
+    // before the child exists or sees it.
+    let mut active = active_children();
+    let child = command.spawn()?;
+    active.insert(child.id());
+    Ok(TrackedChild::wrap(child))
+}
+
+/// [`spawn_child`] for a child driven by Tokio. It is not registered for
+/// [`kill_active_children`]: Tokio reaps it internally at moments that cannot
+/// be coordinated with the registry. It is killed when the returned child is
+/// dropped (also when the runtime shuts down) and, on Linux, when Videnoa dies.
+pub(crate) async fn spawn_async_child(
+    mut command: Command,
+) -> std::io::Result<tokio::process::Child> {
+    configure_child(&mut command);
+    #[cfg(target_os = "linux")]
+    {
+        let handle = tokio::runtime::Handle::current();
+        let (reply, spawned) = tokio::sync::oneshot::channel();
+        spawner::submit(Box::new(move || {
+            spawner::die_with_this_process(&mut command);
+            // Tokio registers the child with the runtime's process driver.
+            let _runtime = handle.enter();
+            // If the caller is gone, dropping the child here kills it.
+            let _ = reply.send(killed_on_drop(command).spawn());
+        }))?;
+        spawned
+            .await
+            .map_err(|_| std::io::Error::other("the child spawner failed"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    killed_on_drop(command).spawn()
+}
+
+fn killed_on_drop(command: Command) -> tokio::process::Command {
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    command
+}
+
+/// Linux binds a child to its parent with `PR_SET_PDEATHSIG`, but the signal
+/// fires when the *thread* that forked the child exits, not the process. A
+/// Tokio worker or a job thread that retires would kill the FFmpeg it
+/// started. So media tools are forked from one dedicated thread that lives
+/// as long as the process does.
+#[cfg(target_os = "linux")]
+mod spawner {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// Hands `job` to the spawner thread, starting it first if needed.
+    pub(super) fn submit(job: Job) -> std::io::Result<()> {
+        static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+        let jobs = JOBS.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Job>();
+            // The thread never exits: `JOBS` keeps the sender alive, so the
+            // loop never ends.
+            std::thread::Builder::new()
+                .name("videnoa-child-spawner".into())
+                .spawn(move || {
+                    for job in receiver {
+                        // A panicking job must not end the thread: its exit
+                        // would kill every child it started.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        });
+        jobs.as_ref()
+            .and_then(|jobs| jobs.send(job).ok())
+            .ok_or_else(|| std::io::Error::other("the child spawner thread could not start"))
+    }
+
+    /// Runs `job` on the spawner thread and returns its result.
+    pub(super) fn run<T: Send + 'static>(
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<T> {
+        let (reply, result) = mpsc::sync_channel(1);
+        submit(Box::new(move || {
+            let _ = reply.send(job());
+        }))?;
+        result
+            .recv()
+            .map_err(|_| std::io::Error::other("the child spawner failed"))
+    }
+
+    /// Makes the child get SIGKILL when the thread spawning it exits. Only
+    /// call this on the spawner thread, which never exits before the process.
+    pub(super) fn die_with_this_process(command: &mut Command) {
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the hook runs in the forked child before exec and only
+        // calls prctl, getppid and _exit, which are async-signal-safe; it
+        // neither allocates nor takes locks.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Videnoa died between fork and prctl, so the signal will
+                // never come: exit now instead of running orphaned.
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// [`Command::output`] for a media tool started with [`spawn_child`]: stdin
+/// is null and stdout and stderr are captured in full.
+pub(crate) fn child_output(mut command: Command) -> std::io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_child(command)?;
+    let stdout = read_to_end_on_thread(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_to_end_on_thread(child.stderr.take().expect("stderr is piped"));
+    let status = child.wait()?;
+    let read = |reader: JoinHandle<std::io::Result<Vec<u8>>>| {
+        reader
+            .join()
+            .map_err(|_| std::io::Error::other("pipe reader panicked"))?
+    };
+    Ok(Output {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
 }
 
 /// `path` as a positional argument for FFmpeg, FFprobe or MKVToolNix. A
@@ -167,7 +470,7 @@ pub(crate) fn describe_stderr(tail: &str) -> String {
 /// Waits for `child` to exit. When `timeout` elapses first, the child is
 /// killed and reaped and `Ok(None)` is returned.
 pub(crate) fn wait_or_kill(
-    child: &mut Child,
+    child: &mut TrackedChild,
     timeout: Duration,
 ) -> std::io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + timeout;
@@ -187,7 +490,7 @@ pub(crate) fn wait_or_kill(
 /// Waits for `child` to exit, polling `stop`. When `stop` returns true
 /// first, the child is killed and reaped and `Ok(None)` is returned.
 pub(crate) fn wait_unless(
-    child: &mut Child,
+    child: &mut TrackedChild,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<Option<ExitStatus>> {
     loop {
@@ -213,7 +516,7 @@ pub(crate) fn read_to_end_on_thread(
     })
 }
 
-/// Result of [`output_with_timeout`].
+/// Result of [`child_output_with_timeout`] and [`output_with_timeout`].
 pub(crate) struct TimedOutput {
     /// `None` when the deadline passed and the child was killed.
     pub(crate) status: Option<ExitStatus>,
@@ -247,27 +550,51 @@ impl TimedOutput {
     }
 }
 
-/// Runs `command` to completion within `timeout`, killing it on expiry.
+/// Runs the media tool `command` to completion within `timeout`, killing it
+/// on expiry. It is started with [`spawn_child`].
 ///
 /// `stdin` (if any) is written from its own thread while stdout and stderr
 /// are drained concurrently, so a child that writes a lot before reading its
 /// input cannot deadlock the pipes. stdout is kept in full and stderr as a
 /// bounded tail.
+pub(crate) fn child_output_with_timeout(
+    mut command: Command,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> std::io::Result<TimedOutput> {
+    pipe_all(&mut command, stdin.is_some());
+    collect_with_timeout(spawn_child(command)?, stdin, timeout)
+}
+
+/// [`child_output_with_timeout`] for a quick query that is not a media tool
+/// (nvidia-smi): it is started on the calling thread, which keeps the cheap
+/// `posix_spawn` path, and is not tied to Videnoa's lifetime.
+#[cfg(target_os = "linux")]
 pub(crate) fn output_with_timeout(
     command: &mut Command,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
 ) -> std::io::Result<TimedOutput> {
-    let mut child = command
-        .stdin(if stdin.is_some() {
+    pipe_all(command, stdin.is_some());
+    collect_with_timeout(TrackedChild::wrap(command.spawn()?), stdin, timeout)
+}
+
+fn pipe_all(command: &mut Command, has_stdin: bool) {
+    command
+        .stdin(if has_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+}
 
+fn collect_with_timeout(
+    mut child: TrackedChild,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> std::io::Result<TimedOutput> {
     let writer = match (stdin, child.stdin.take()) {
         (Some(data), Some(mut pipe)) => Some(thread::spawn(move || {
             // Dropping the pipe afterwards signals EOF.
@@ -346,14 +673,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[cfg(unix)]
-    fn spawn_sh(script: &str) -> Child {
-        Command::new("sh")
-            .args(["-c", script])
+    fn spawn_sh(script: &str) -> TrackedChild {
+        let mut command = sh(script);
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        spawn_child(command).unwrap()
     }
 
     #[test]
@@ -411,8 +737,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn output_with_timeout_feeds_stdin_and_collects_stdout_and_stderr() {
-        let output = output_with_timeout(
-            &mut sh("printf 'note\\n' >&2; tr a-z A-Z"),
+        let output = child_output_with_timeout(
+            sh("printf 'note\\n' >&2; tr a-z A-Z"),
             Some(b"pixels".to_vec()),
             Duration::from_secs(10),
         )
@@ -432,8 +758,8 @@ mod tests {
         let script = "i=0; while [ $i -lt 4000 ]; do \
                       printf 'warning line %06d padding padding\\n' $i >&2; i=$((i+1)); done; \
                       exec cat > /dev/null";
-        let output = output_with_timeout(
-            &mut sh(script),
+        let output = child_output_with_timeout(
+            sh(script),
             Some(vec![7_u8; 4 * 1024 * 1024]),
             Duration::from_secs(30),
         )
@@ -449,8 +775,8 @@ mod tests {
     #[cfg(unix)]
     fn output_with_timeout_kills_a_hung_child() {
         let start = Instant::now();
-        let output = output_with_timeout(
-            &mut sh("printf 'waiting for GPU\\n' >&2; exec sleep 30"),
+        let output = child_output_with_timeout(
+            sh("printf 'waiting for GPU\\n' >&2; exec sleep 30"),
             Some(vec![0_u8; 16]),
             Duration::from_millis(200),
         )
@@ -466,8 +792,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn output_with_timeout_reports_failures_with_stderr() {
-        let output = output_with_timeout(
-            &mut sh("printf 'Invalid data found\\n' >&2; exit 4"),
+        let output = child_output_with_timeout(
+            sh("printf 'Invalid data found\\n' >&2; exit 4"),
             None,
             Duration::from_secs(10),
         )
@@ -478,5 +804,210 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("Invalid data found"), "{message}");
+    }
+
+    /// Names the helper test a test runs in a child copy of this test binary.
+    #[cfg(unix)]
+    const HELPER_ENV: &str = "VIDENOA_SUBPROCESS_TEST_HELPER";
+
+    /// Whether this process was started by [`helper_process`] to run `name`.
+    #[cfg(unix)]
+    fn running_as_helper(name: &str) -> bool {
+        std::env::var(HELPER_ENV).as_deref() == Ok(name)
+    }
+
+    /// This test binary running only the helper test `name`, in its own
+    /// process: the helpers kill children globally, or are killed themselves.
+    #[cfg(unix)]
+    fn helper_process(name: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                &format!("subprocess::tests::{name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER_ENV, name);
+        command
+    }
+
+    /// Polls until no process is left in process group `group`.
+    #[cfg(unix)]
+    fn group_is_gone_within(group: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: signal 0 only checks that the group exists.
+            if unsafe { libc::kill(-(group as libc::pid_t), 0) } != 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn children_outlive_the_thread_that_started_them() {
+        run_helper("helper_spawns_from_a_short_lived_thread");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_spawns_from_a_short_lived_thread() {
+        if !running_as_helper("helper_spawns_from_a_short_lived_thread") {
+            return;
+        }
+        // PR_SET_PDEATHSIG fires when the forking thread exits. Spawning from
+        // a thread that then ends must not kill the child.
+        let mut child = thread::spawn(|| {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            spawn_child(command).unwrap()
+        })
+        .join()
+        .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let status = child.try_wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            status.is_none(),
+            "the child died with its spawning thread: {status:?}"
+        );
+        println!("HELPER_DONE");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn children_die_when_videnoa_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut helper = helper_process("helper_starts_a_child_and_waits");
+        helper.stdout(Stdio::piped());
+        let mut helper = helper.spawn().unwrap();
+        // libtest prints the test name on the same line before the output.
+        let pid: Option<u32> = BufReader::new(helper.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.split_once("CHILD_PID=")?.1.trim().parse().ok());
+        let running = pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
+
+        helper.kill().unwrap();
+        assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let pid = pid.expect("the helper should report its child's PID");
+        assert!(running, "the child should be running");
+
+        // The orphan is reaped by init once dead; until then it is a zombie.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let dead = loop {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat[stat.rfind(')')? + 2..].chars().next());
+            if matches!(state, None | Some('Z')) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        if !dead {
+            // SAFETY: plain kill of the leftover test child.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(dead, "the child outlived the SIGKILLed parent");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_starts_a_child_and_waits() {
+        if !running_as_helper("helper_starts_a_child_and_waits") {
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = spawn_child(command).unwrap();
+        println!("CHILD_PID={}", child.id());
+        // The test SIGKILLs this process now.
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    /// Runs the helper test `name` in its own process and fails unless it
+    /// ran to the end and passed.
+    #[cfg(unix)]
+    fn run_helper(name: &str) {
+        let output = helper_process(name).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("HELPER_DONE"),
+            "{name} did not run: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_active_children_stops_running_children_and_their_groups() {
+        run_helper("helper_kills_active_children");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_kills_active_children() {
+        use std::os::unix::process::ExitStatusExt;
+
+        if !running_as_helper("helper_kills_active_children") {
+            return;
+        }
+        // The shell leads its own process group and starts `sleep` in it.
+        let mut command = sh("sleep 60 & echo started; wait");
+        command.stdout(Stdio::piped());
+        let mut child = spawn_child(command).unwrap();
+        let pid = child.id();
+        let mut started = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut started)
+            .unwrap();
+        assert_eq!(started.trim(), "started");
+        assert!(active_children().contains(&pid));
+
+        let start = Instant::now();
+        kill_active_children();
+        let status = child.wait().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(
+            !active_children().contains(&pid),
+            "reaped child still tracked"
+        );
+        assert!(
+            group_is_gone_within(pid, Duration::from_secs(2)),
+            "the child's process group outlived kill_active_children"
+        );
+        println!("HELPER_DONE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaped_children_are_no_longer_tracked() {
+        let mut child = spawn_sh("exit 0");
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        assert!(!active_children().contains(&pid));
+
+        let mut child = spawn_sh("exit 0");
+        let pid = child.id();
+        assert!(wait_or_kill(&mut child, Duration::from_secs(5))
+            .unwrap()
+            .is_some());
+        assert!(!active_children().contains(&pid));
     }
 }

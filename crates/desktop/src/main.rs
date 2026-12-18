@@ -336,6 +336,9 @@ fn main() {
                 if let Some(state) = app.try_state::<AppState>() {
                     stop_jobs(state.inner().clone());
                 }
+                // Jobs that did not stop in time must not leave FFmpeg or
+                // mkvmerge running after the app exits.
+                videnoa_core::subprocess::kill_active_children();
             }
         });
 }

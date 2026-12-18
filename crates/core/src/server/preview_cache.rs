@@ -236,18 +236,17 @@ impl PreviewCache {
 /// Drain output concurrently, bound memory, reap on timeout/quota failure, and
 /// kill on future cancellation. The caller holds extraction admission throughout.
 pub(super) async fn run_command(
-    command: std::process::Command,
+    mut command: std::process::Command,
     session: &PreviewSession,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let mut command = tokio::process::Command::from(command);
     command
-        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
+    // Killed when this future is dropped, and on Linux when Videnoa dies.
+    let mut child = crate::subprocess::spawn_async_child(command)
+        .await
         .context("failed to launch preview subprocess")?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
