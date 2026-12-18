@@ -6,7 +6,8 @@ use videnoa_controller::domain::RemoteJobId;
 use super::retry_support::{create_processing_failure, retry_job, retry_remote};
 use super::support::{json_body, Fixture, TestResult};
 use super::task_support::{
-    create_api_task, create_online_retry_worker, install_post_update_corruption,
+    create_api_task, create_online_retry_worker, create_online_worker,
+    install_post_update_corruption,
 };
 
 pub async fn create_and_cancel_task(fixture: &Fixture) -> TestResult {
@@ -182,13 +183,24 @@ async fn create_submitting_failure_without_job_id(
     worker_id: videnoa_controller::domain::WorkerId,
     key: &str,
 ) -> TestResult<videnoa_controller::domain::TaskId> {
+    let task_id = create_api_task(fixture, key).await?;
+    fail_during_submission(fixture, task_id, worker_id).await?;
+    Ok(task_id)
+}
+
+/// Fails a queued task on `worker_id` after its submission started, before
+/// any job id was known.
+async fn fail_during_submission(
+    fixture: &Fixture,
+    task_id: videnoa_controller::domain::TaskId,
+    worker_id: videnoa_controller::domain::WorkerId,
+) -> TestResult {
     use videnoa_controller::domain::{AttemptId, RemotePath, SubmissionKey};
     use videnoa_controller::lifecycle::{
         AdvanceCommand, LifecycleFailure, LifecycleService, RemoteAmbiguityStage, ReserveCommand,
         UploadEvidence,
     };
 
-    let task_id = create_api_task(fixture, key).await?;
     let service = LifecycleService::new(fixture.store.clone());
     let attempt_id = AttemptId::random();
     let now = chrono::Utc::now();
@@ -235,7 +247,7 @@ async fn create_submitting_failure_without_job_id(
             now,
         )
         .await?;
-    Ok(task_id)
+    Ok(())
 }
 
 #[tokio::test]
@@ -546,5 +558,249 @@ async fn a_task_discarded_with_its_folder_deleted_is_purged_normally() -> TestRe
     assert!(fixture.store.task(task_id).await?.is_none());
     assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.abort();
+    Ok(())
+}
+
+/// Inserts a queued task whose id sorts as `rank` does, so tests can order
+/// tasks the way retention visits them.
+async fn insert_ranked_task(
+    fixture: &Fixture,
+    rank: u128,
+) -> TestResult<videnoa_controller::domain::TaskId> {
+    use videnoa_controller::domain::{
+        InputExtension, InputPath, OutputExtension, OutputPath, TaskCreateRequest, TaskId,
+        TaskSource, WorkflowName,
+    };
+    use videnoa_controller::persistence::{InputContentIdentity, InputIdentity, NewTask};
+
+    let id = TaskId::from_uuid(uuid::Uuid::from_u128(rank));
+    let now = chrono::Utc::now();
+    fixture
+        .store
+        .insert_task(&NewTask {
+            id,
+            request: TaskCreateRequest {
+                input_path: InputPath::new(format!("/input/{id}.mkv")),
+                output_path: OutputPath::new(format!("/output/{id}.mp4")),
+                workflow: WorkflowName::new("anime-upscale"),
+                priority: 0,
+                source: TaskSource::Api,
+                source_reference: None,
+            },
+            input_extension: InputExtension::new("mkv"),
+            output_extension: OutputExtension::new("mp4"),
+            input_size: 4_096,
+            input_mtime: now,
+            input_identity: InputIdentity::new([1; 16]),
+            input_content_identity: InputContentIdentity::new([2; 16]),
+            created_at: now,
+        })
+        .await?;
+    Ok(id)
+}
+
+/// Fails a task, ranked as `rank`, on `worker_id` during its submission and
+/// discards it as Discard does when it cannot delete the Worker folder. It
+/// skips the HTTP route, which takes about 0.6 s a call in debug builds.
+async fn discard_ranked_failure(
+    fixture: &Fixture,
+    worker_id: videnoa_controller::domain::WorkerId,
+    rank: u128,
+) -> TestResult<videnoa_controller::domain::TaskId> {
+    let task_id = insert_ranked_task(fixture, rank).await?;
+    fail_during_submission(fixture, task_id, worker_id).await?;
+    let failed = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    videnoa_controller::lifecycle::LifecycleService::new(fixture.store.clone())
+        .discard(&failed, chrono::Utc::now())
+        .await?;
+    let discarded = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert!(discarded.discarded_worker_folder_pending);
+    Ok(task_id)
+}
+
+/// A Worker whose discarded task sorts after every other and still has its
+/// folder. Returns the task, the Worker's folder delete count and its server.
+async fn idle_worker_with_last_pending_task(
+    fixture: &Fixture,
+) -> TestResult<(
+    videnoa_controller::domain::TaskId,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<Result<(), std::io::Error>>,
+)> {
+    let (address, deletes, _key_cancels, server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+    )
+    .await?;
+    let worker_id =
+        create_online_worker(fixture, address, "idle-worker", &["anime-upscale"]).await?;
+    let task_id = discard_ranked_failure(fixture, worker_id, u128::MAX).await?;
+    Ok((task_id, deletes, server))
+}
+
+#[tokio::test]
+async fn retention_resumes_folder_cleanup_where_the_last_sweep_ran_out() -> TestResult {
+    use std::sync::atomic::Ordering::SeqCst;
+    use videnoa_controller::tasks::FOLDER_CLEANUPS_PER_SWEEP;
+
+    // Given: more discarded tasks than one sweep tries, whose running jobs
+    // keep their folders, ahead of a task whose folder can go.
+    let fixture = Fixture::new().await?;
+    let (busy_address, _, busy_cancels, busy_server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::Job { status: "running" },
+        true,
+    )
+    .await?;
+    let busy =
+        create_online_worker(&fixture, busy_address, "busy-worker", &["anime-upscale"]).await?;
+    for rank in 1..=FOLDER_CLEANUPS_PER_SWEEP + 1 {
+        discard_ranked_failure(&fixture, busy, u128::try_from(rank)?).await?;
+    }
+    let (last, idle_deletes, idle_server) = idle_worker_with_last_pending_task(&fixture).await?;
+    let retention = retention(&fixture)?;
+
+    // When: the first sweep runs out of folder deletions on the busy Worker.
+    let first = retention.sweep(after_retention()).await?;
+
+    // Then: it tried exactly its budget there and never reached the last task.
+    assert_eq!(first.purged_tasks, 0);
+    assert_eq!(busy_cancels.load(SeqCst), FOLDER_CLEANUPS_PER_SWEEP);
+    assert_eq!(idle_deletes.load(SeqCst), 0);
+
+    // When: the next sweep runs.
+    let second = retention.sweep(after_retention()).await?;
+
+    // Then: it goes on after the tasks already tried and frees the last one.
+    assert_eq!(second.purged_tasks, 1);
+    assert_eq!(idle_deletes.load(SeqCst), 1);
+    assert!(fixture.store.task(last).await?.is_none());
+    busy_server.abort();
+    idle_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_protocol_1_worker_does_not_use_up_the_folder_cleanups_of_a_sweep() -> TestResult {
+    use std::sync::atomic::Ordering::SeqCst;
+    use videnoa_controller::tasks::FOLDER_CLEANUPS_PER_SWEEP;
+
+    // Given: more discarded submissions than one sweep tries on a protocol-1
+    // Worker, which cannot fence keys, ahead of a task whose folder can go.
+    let fixture = Fixture::new().await?;
+    let (old_address, old_deletes, _, old_server) = discard_mock_worker(
+        None,
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+    )
+    .await?;
+    let old = create_online_worker(&fixture, old_address, "old-worker", &["anime-upscale"]).await?;
+    for rank in 1..=FOLDER_CLEANUPS_PER_SWEEP + 1 {
+        discard_ranked_failure(&fixture, old, u128::try_from(rank)?).await?;
+    }
+    let (last, idle_deletes, idle_server) = idle_worker_with_last_pending_task(&fixture).await?;
+
+    // When: one sweep runs.
+    let sweep = retention(&fixture)?.sweep(after_retention()).await?;
+
+    // Then: the old Worker cost it one try, and the last task's folder went.
+    assert_eq!(sweep.purged_tasks, 1);
+    assert_eq!(idle_deletes.load(SeqCst), 1);
+    assert_eq!(old_deletes.load(SeqCst), 0);
+    assert!(fixture.store.task(last).await?.is_none());
+    old_server.abort();
+    idle_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_sweep_waiting_on_a_silent_worker() -> TestResult {
+    use std::time::Duration;
+
+    // Given: a discarded task whose Worker accepts connections but never answers.
+    let fixture = Fixture::new().await?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let silent = axum::Router::new().fallback(std::future::pending::<StatusCode>);
+    let server = tokio::spawn(async move { axum::serve(listener, silent).await });
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    let task_id =
+        create_submitting_failure_without_job_id(&fixture, worker_id, "retain-silent").await?;
+    set_worker_online(&fixture, worker_id, false).await?;
+    discard_task(&fixture, task_id).await?;
+    set_worker_online(&fixture, worker_id, true).await?;
+
+    // When: the Controller shuts down while a sweep waits on that Worker,
+    // well before the 10-second health timeout.
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let cancel = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    let retention = retention(&fixture)?;
+    let sweep = tokio::time::timeout(
+        Duration::from_secs(3),
+        retention.sweep_until(after_retention(), &shutdown),
+    )
+    .await??;
+
+    // Then: the sweep ends at once and the task still waits for its folder.
+    assert_eq!(sweep.purged_tasks, 0);
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert!(task.discarded_worker_folder_pending);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_clears_a_pending_flag_no_worker_can_act_on() -> TestResult {
+    for (label, detach) in [
+        (
+            "worker",
+            "UPDATE task_attempts SET worker_id = NULL WHERE task_id = ?",
+        ),
+        ("attempt", "DELETE FROM task_attempts WHERE task_id = ?"),
+    ] {
+        // Given: a discarded task left waiting for a folder although its
+        // attempt has no Worker, or there is no attempt.
+        let fixture = Fixture::new().await?;
+        let (address, deletes, _, server) = discard_mock_worker(
+            Some(2),
+            RemoteJobId::random(),
+            SubmissionLookupReply::NotFound,
+            true,
+        )
+        .await?;
+        let worker_id = create_online_retry_worker(&fixture, address).await?;
+        let task_id = create_submitting_failure_without_job_id(&fixture, worker_id, label).await?;
+        discard_task(&fixture, task_id).await?;
+        let pool = fixture.store.database().pool();
+        sqlx::query("UPDATE tasks SET discarded_worker_folder_pending = 1 WHERE id = ?")
+            .bind(task_id.to_string())
+            .execute(pool)
+            .await?;
+        sqlx::query(detach)
+            .bind(task_id.to_string())
+            .execute(pool)
+            .await?;
+
+        // When: retention sweeps after the task expired.
+        let sweep = retention(&fixture)?.sweep(after_retention()).await?;
+
+        // Then: it clears the flag and purges the task without asking a Worker.
+        assert_eq!(sweep.purged_tasks, 1, "{label}");
+        assert!(fixture.store.task(task_id).await?.is_none(), "{label}");
+        assert_eq!(
+            deletes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}"
+        );
+        server.abort();
+    }
     Ok(())
 }

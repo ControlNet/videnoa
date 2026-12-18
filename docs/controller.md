@@ -118,12 +118,13 @@ A discarded task whose Worker folder Discard could not delete (the Worker was
 offline, its job had not ended, or the Worker failed the delete) is kept: each
 sweep tries the delete again once the Worker is online, and purges the task
 in the same sweep when the folder is gone. A sweep tries at most 100 such
-folders and skips a Worker for the rest of the sweep after it is offline or
-fails. A protocol-1 Worker cannot confirm that a submission without a known
-job never started one, so those folders stay; deleting a Worker from the
-Controller releases its discarded tasks to the normal retention period. The
-section is only edited in the file, is kept when Web Settings saves, and
-applies after the next Controller start.
+folders, and the next sweep starts after the last one it tried. It skips a
+Worker for the rest of the sweep after it is offline or fails. A protocol-1
+Worker cannot confirm that a submission without a known job never started
+one, so those folders stay; deleting a Worker from the Controller releases its
+discarded tasks to the normal retention period. The section is only edited in
+the file, is kept when Web Settings saves, and applies after the next
+Controller start.
 The in-memory `ControllerConfig` is the active runtime configuration.
 `controller.sqlite3` holds durable operational/application state: tasks, attempts,
 workers, recovery evidence, idempotency, administrator credential, and sessions.
@@ -415,9 +416,9 @@ the Worker is online and the task's job, if any, has ended. A task whose
 submission reply was lost is first cancelled on the Worker by its key, so a run
 still on its way cannot start a job there. The response's
 `worker_folder_deleted` says whether that folder is known to be gone. When it
-is not, `[history] retention_days` keeps the task until a later sweep deletes
-the folder. The
-published destination is never touched.
+is not and the Worker still exists, `[history] retention_days` keeps the task
+until a later sweep deletes the folder. The published destination is never
+touched.
 
 ## No-Clobber and Ambiguity
 
@@ -774,7 +775,7 @@ that pin the v0.1.10 JSON byte for byte.
     job a keyed run created, with 200, as the `GET` answers; otherwise 204,
     and the worker records the key in `jobs.db` so that a later `POST /api/run`
     with it is refused with 409 `submission_cancelled` and creates no job. The
-    record survives a worker restart and is forgotten after seven days. When a
+    record survives a worker restart and is pruned at startup after seven days. When a
     task whose submission reply was lost is cancelled, or discarded after it
     failed, Controller sends this instead of the `GET`: a run that a crashed
     Controller left in flight can no longer start a job after the task's worker
