@@ -5289,14 +5289,20 @@ mod tests {
         )
     }
 
+    fn next_test_temp_id() -> u64 {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn test_config_path() -> PathBuf {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "videnoa-core-server-test-{}-{timestamp}.toml",
-            std::process::id()
+            "videnoa-core-server-test-{}-{timestamp}-{}.toml",
+            std::process::id(),
+            next_test_temp_id()
         ))
     }
 
@@ -5344,8 +5350,9 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "videnoa-test-data-{}-{timestamp}",
-            std::process::id()
+            "videnoa-test-data-{}-{timestamp}-{}",
+            std::process::id(),
+            next_test_temp_id()
         ))
     }
 
@@ -5362,7 +5369,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("{prefix}-{}-{timestamp}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{timestamp}-{}",
+            std::process::id(),
+            next_test_temp_id()
+        ))
     }
 
     fn write_json_file(path: &StdPath, value: &serde_json::Value) {
