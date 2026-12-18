@@ -86,7 +86,10 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE tasks SET worker_id = NULL, version = version + 1
+            // Nothing can reach a deleted Worker's folders any more, so its
+            // discarded tasks no longer wait for them.
+            "UPDATE tasks SET worker_id = NULL, discarded_worker_folder_pending = 0,
+                 version = version + 1
              WHERE worker_id = ? AND {deletable}"
         )))
         .bind(&id)

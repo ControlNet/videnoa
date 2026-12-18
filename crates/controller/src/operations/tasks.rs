@@ -12,6 +12,7 @@ use crate::lifecycle::{
     TerminalRemoteEvidence, WorkspaceCleaned,
 };
 use crate::remote::{FileApiPath, JobStatus, VidenoaClient, VidenoaClientError};
+use crate::scheduler::{DiscardedWorkerFolders, WorkerFolderCleanup};
 
 use super::request_failure::OperationsError;
 use super::OperationsState;
@@ -102,84 +103,35 @@ pub(super) async fn discard(
     if let Err(error) = crate::scheduler::remove_task_workspace(&state.paths, id).await {
         tracing::warn!(task_id = %id, %error, "Discarded task kept its temporary files");
     }
-    let worker_folder_deleted = match attempt {
-        Some(attempt) => delete_worker_folder(&state, &task, &attempt).await,
-        None => true,
+    // `settled`: no folder is left that anything could still delete.
+    let (worker_folder_deleted, settled) = match attempt {
+        Some(attempt) if attempt.attempt.worker_id.is_some() => {
+            let deleted = DiscardedWorkerFolders::new(
+                state.store.clone(),
+                state.scheduler.runtime_settings().clone(),
+                state.payload_limits,
+            )
+            .delete(&task, &attempt)
+            .await
+                == WorkerFolderCleanup::Deleted;
+            (deleted, deleted)
+        }
+        // Its Worker was deleted: nothing can reach the folder any more.
+        Some(_) => (false, true),
+        None => (true, true),
     };
+    // A folder that may still exist keeps the task from history retention,
+    // which tries to delete it again later.
+    if settled {
+        if let Err(error) = state.store.clear_discarded_worker_folder_pending(id).await {
+            tracing::warn!(task_id = %id, %error, "Discarded task stays until retention checks its Worker folder");
+        }
+    }
     Ok(Json(DiscardTaskResponse {
         task_id: id,
         status: committed.status(),
         worker_folder_deleted,
     }))
-}
-
-/// Deletes a discarded task's folder on the Worker of its attempt when that
-/// is safe. Returns whether the folder is known to be gone.
-async fn delete_worker_folder(
-    state: &OperationsState,
-    task: &crate::persistence::TaskRecord,
-    attempt: &crate::persistence::AttemptRecord,
-) -> bool {
-    let Some(worker_id) = attempt.attempt.worker_id else {
-        return false;
-    };
-    let worker = match state.workers.worker(worker_id).await {
-        Ok(Some(worker)) if worker.online => worker,
-        Ok(_) | Err(_) => return false,
-    };
-    let Ok(client) = VidenoaClient::new_with_password(
-        worker.api_url,
-        state.scheduler.runtime_settings().remote_timeouts(),
-        state.payload_limits,
-        worker.password.as_ref(),
-    ) else {
-        return false;
-    };
-    if let Some(remote_job_id) = attempt.attempt.remote_job_id {
-        // A job that may still run reads and writes the folder.
-        if terminal_job(&client, task, attempt, remote_job_id)
-            .await
-            .is_err()
-        {
-            return false;
-        }
-    } else if task.lifecycle.submission_started_at.is_some() {
-        let Ok(health) = client.health().await else {
-            return false;
-        };
-        if !(health.is_healthy() && health.protocol_supported() && health.protocol() >= 2) {
-            return false;
-        }
-        // Fences the key too, so a run still in flight cannot start a job in
-        // the folder deleted below.
-        match client
-            .cancel_submission_key(attempt.attempt.submission_key)
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(receipt)) => {
-                let mut matched_attempt = attempt.clone();
-                matched_attempt.attempt.remote_job_id = Some(receipt.id);
-                if terminal_job(&client, task, &matched_attempt, receipt.id)
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(_) => return false,
-        }
-    }
-    let Ok(workspace) = FileApiPath::parse(&task.id.to_string()) else {
-        return false;
-    };
-    match client.delete_file(&workspace).await {
-        Ok(()) | Err(VidenoaClientError::NotFound) => true,
-        Err(error) => {
-            tracing::warn!(task_id = %task.id, %error, "Discarded task kept its Worker folder");
-            false
-        }
-    }
 }
 
 pub(super) async fn retry(

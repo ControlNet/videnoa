@@ -67,6 +67,9 @@ pub struct TaskRecord {
     pub cancel_requested_at: Option<DateTime<Utc>>,
     /// When an operator discarded this failed task; it can no longer be retried.
     pub discarded_at: Option<DateTime<Utc>>,
+    /// The task was discarded and its folder on the Worker may still exist;
+    /// history retention keeps it until the folder is known to be gone.
+    pub discarded_worker_folder_pending: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub lifecycle: TaskLifecycle,

@@ -18,6 +18,8 @@ use videnoa_controller::domain::{
 use videnoa_controller::lifecycle::Lifecycle;
 use videnoa_controller::paths::PathCapabilities;
 use videnoa_controller::persistence::{Database, DatabaseOptions, Store, WorkerDeleteOutcome};
+use videnoa_controller::remote::PayloadLimits;
+use videnoa_controller::scheduler::Scheduler;
 use videnoa_controller::tasks::HistoryRetention;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -224,7 +226,7 @@ async fn released_history_is_purged_only_when_retention_is_set() -> TestResult {
     let now = chrono::Utc::now();
 
     // When: the sweep runs with retention off.
-    let off = HistoryRetention::new(store.clone(), paths.clone(), HistoryConfig::default())
+    let off = retention(&store, paths.clone(), HistoryConfig::default())?
         .sweep(now)
         .await?;
 
@@ -237,9 +239,7 @@ async fn released_history_is_purged_only_when_retention_is_set() -> TestResult {
     let thirty_days = HistoryConfig {
         retention_days: NonZeroU32::new(30),
     };
-    let on = HistoryRetention::new(store.clone(), paths, thirty_days)
-        .sweep(now)
-        .await?;
+    let on = retention(&store, paths, thirty_days)?.sweep(now).await?;
 
     // Then: finished tasks go with their attempts, key and temp folder; a
     // failure Retry can still resume and unfinished tasks stay.
@@ -271,7 +271,7 @@ async fn retention_older_than_representable_dates_purges_nothing() -> TestResult
     };
 
     // When: the sweep runs.
-    let sweep = HistoryRetention::new(store.clone(), paths, forever)
+    let sweep = retention(&store, paths, forever)?
         .sweep(chrono::Utc::now())
         .await?;
 
@@ -279,6 +279,20 @@ async fn retention_older_than_representable_dates_purges_nothing() -> TestResult
     assert_eq!((sweep.expired_batch_receipts, sweep.purged_tasks), (1, 0));
     assert_eq!(count(&store, "tasks").await?, 7);
     Ok(())
+}
+
+fn retention(
+    store: &Store,
+    paths: PathCapabilities,
+    config: HistoryConfig,
+) -> TestResult<HistoryRetention> {
+    Ok(HistoryRetention::new(
+        store.clone(),
+        paths,
+        config,
+        Scheduler::load(store.clone())?.runtime_settings().clone(),
+        PayloadLimits::new(1024 * 1024, 4096)?,
+    ))
 }
 
 async fn count(store: &Store, table: &str) -> TestResult<i64> {

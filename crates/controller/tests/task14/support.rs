@@ -31,6 +31,7 @@ pub struct Fixture {
     pub output: PathBuf,
     pub scheduler: Scheduler,
     pub store: Store,
+    pub paths: PathCapabilities,
     pub events: EventHub,
     pub workspace: PathBuf,
     pub config_file: PathBuf,
@@ -105,7 +106,7 @@ impl Fixture {
             events: events.clone(),
             payload_limits: PayloadLimits::new(1024 * 1024, 4096)?,
         });
-        let tasks = TaskService::new(store.clone(), paths);
+        let tasks = TaskService::new(store.clone(), paths.clone());
         let router = controller_app_router(&assets(&workspace)?, auth, tasks, operations);
         Ok(Self {
             config_file: bootstrap.config_file().to_path_buf(),
@@ -115,6 +116,7 @@ impl Fixture {
             output,
             scheduler,
             store,
+            paths,
             events,
             workspace,
         })

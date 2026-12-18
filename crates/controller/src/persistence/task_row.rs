@@ -22,7 +22,7 @@ pub(super) const TASK_COLUMNS: &str = "id, version, status, input_path, output_p
     input_extension, output_extension, workflow, priority, source, source_reference, input_size, \
     input_mtime_ms, input_identity, input_content_identity, worker_id, requested_worker_id, progress_json, attempt_count, failure_stage, failure_code, \
     failure_message, failure_retryable, retry_count, next_retry_at_ms, cancel_requested_at_ms, \
-    discarded_at_ms, \
+    discarded_at_ms, discarded_worker_folder_pending, \
     created_at_ms, updated_at_ms, reserved_at_ms, upload_started_at_ms, staged_at_ms, \
     submission_started_at_ms, processing_started_at_ms, remote_completed_at_ms, \
     download_started_at_ms, verified_at_ms, publishing_started_at_ms, \
@@ -50,14 +50,6 @@ pub(super) fn map_task(row: &SqliteRow) -> Result<TaskRecord, PersistenceError> 
         }),
         values => return Err(corrupt("failure", format_args!("{values:?}"))),
     };
-    let sha: Option<Vec<u8>> = row.try_get("expected_output_sha256")?;
-    let expected_output_sha256 = sha
-        .map(|bytes| {
-            <[u8; 32]>::try_from(bytes)
-                .map(Sha256Digest::new)
-                .map_err(|bytes| corrupt("expected_output_sha256", bytes.len()))
-        })
-        .transpose()?;
     let worker_id = optional_worker_id(row, "worker_id")?;
     let requested_worker_id = optional_worker_id(row, "requested_worker_id")?;
     let remote_job_id = row
@@ -119,17 +111,33 @@ pub(super) fn map_task(row: &SqliteRow) -> Result<TaskRecord, PersistenceError> 
             row.try_get("cancel_requested_at_ms")?,
         )?,
         discarded_at: optional_time(row, "discarded_at_ms")?,
+        discarded_worker_folder_pending: boolean(
+            "discarded_worker_folder_pending",
+            row.try_get("discarded_worker_folder_pending")?,
+        )?,
         created_at: parse_timestamp("created_at_ms", row.try_get("created_at_ms")?)?,
         updated_at: parse_timestamp("updated_at_ms", row.try_get("updated_at_ms")?)?,
         lifecycle: lifecycle(row)?,
-        publication: PublicationEvidence {
-            expected_output_size: row
-                .try_get::<Option<i64>, _>("expected_output_size")?
-                .map(|value| rust_u64("expected_output_size", value))
-                .transpose()?,
-            expected_output_sha256,
-            destination_staging_name: row.try_get("destination_staging_name")?,
-        },
+        publication: publication(row)?,
+    })
+}
+
+fn publication(row: &SqliteRow) -> Result<PublicationEvidence, PersistenceError> {
+    let sha: Option<Vec<u8>> = row.try_get("expected_output_sha256")?;
+    let expected_output_sha256 = sha
+        .map(|bytes| {
+            <[u8; 32]>::try_from(bytes)
+                .map(Sha256Digest::new)
+                .map_err(|bytes| corrupt("expected_output_sha256", bytes.len()))
+        })
+        .transpose()?;
+    Ok(PublicationEvidence {
+        expected_output_size: row
+            .try_get::<Option<i64>, _>("expected_output_size")?
+            .map(|value| rust_u64("expected_output_size", value))
+            .transpose()?,
+        expected_output_sha256,
+        destination_staging_name: row.try_get("destination_staging_name")?,
     })
 }
 

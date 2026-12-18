@@ -113,9 +113,17 @@ purges a completed, cancelled or discarded task, or a failed task that Retry
 cannot resume, once it has not changed for that many days. It removes the
 task's Controller temporary files, attempts and `Idempotency-Key`; afterwards
 that key can create a new task. Failed tasks that Retry can still resume stay
-until they are retried or discarded, and published outputs and Worker folders
-are never touched. The section is only edited in the file, is kept when Web
-Settings saves, and applies after the next Controller start.
+until they are retried or discarded, and published outputs are never touched.
+A discarded task whose Worker folder Discard could not delete (the Worker was
+offline, its job had not ended, or the Worker failed the delete) is kept: each
+sweep tries the delete again once the Worker is online, and purges the task
+in the same sweep when the folder is gone. A sweep tries at most 100 such
+folders and skips a Worker for the rest of the sweep after it is offline or
+fails. A protocol-1 Worker cannot confirm that a submission without a known
+job never started one, so those folders stay; deleting a Worker from the
+Controller releases its discarded tasks to the normal retention period. The
+section is only edited in the file, is kept when Web Settings saves, and
+applies after the next Controller start.
 The in-memory `ControllerConfig` is the active runtime configuration.
 `controller.sqlite3` holds durable operational/application state: tasks, attempts,
 workers, recovery evidence, idempotency, administrator credential, and sessions.
@@ -406,7 +414,9 @@ temporary files are released, and its task folder on the Worker is deleted when
 the Worker is online and the task's job, if any, has ended. A task whose
 submission reply was lost is first cancelled on the Worker by its key, so a run
 still on its way cannot start a job there. The response's
-`worker_folder_deleted` says whether that folder is known to be gone. The
+`worker_folder_deleted` says whether that folder is known to be gone. When it
+is not, `[history] retention_days` keeps the task until a later sweep deletes
+the folder. The
 published destination is never touched.
 
 ## No-Clobber and Ambiguity

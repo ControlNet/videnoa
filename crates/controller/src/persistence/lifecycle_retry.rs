@@ -114,7 +114,11 @@ impl Store {
     ) -> Result<CasOutcome, PersistenceError> {
         let occurred_at = timestamp(occurred_at);
         let result = sqlx::query(
-            "UPDATE tasks SET discarded_at_ms = ?, version = version + 1, updated_at_ms = ?
+            // The flag is written with the discard, so a crash before the
+            // Worker folder is deleted still keeps the task from retention.
+            "UPDATE tasks SET discarded_at_ms = ?,
+                 discarded_worker_folder_pending = CASE WHEN worker_id IS NOT NULL THEN 1 ELSE 0 END,
+                 version = version + 1, updated_at_ms = ?
              WHERE id = ? AND status = 'failed' AND version = ? AND discarded_at_ms IS NULL",
         )
         .bind(occurred_at)
@@ -130,5 +134,23 @@ impl Store {
         Ok(CasOutcome::Applied {
             new_version: task_version + 1,
         })
+    }
+
+    /// Records that a discarded task's Worker folder is gone. `updated_at`
+    /// stays as it was: the discard just set it, and a task retention cleans
+    /// up stays as old as it was, so the same sweep can purge it. Returns
+    /// whether the flag was set.
+    pub(crate) async fn clear_discarded_worker_folder_pending(
+        &self,
+        task_id: TaskId,
+    ) -> Result<bool, PersistenceError> {
+        let result = sqlx::query(
+            "UPDATE tasks SET discarded_worker_folder_pending = 0, version = version + 1
+             WHERE id = ? AND discarded_at_ms IS NOT NULL AND discarded_worker_folder_pending = 1",
+        )
+        .bind(task_id.to_string())
+        .execute(self.database.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 }

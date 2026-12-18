@@ -46,8 +46,12 @@ impl Store {
     }
 
     /// Deletes a finished task with its attempts and idempotency key, unless
-    /// it changed since `version` was read. Returns whether it was deleted.
-    pub(crate) async fn purge_finished_task(
+    /// it changed since `version` was read or it was discarded while its
+    /// Worker folder may still exist. Returns whether it was deleted.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError`] when the task cannot be read or deleted.
+    pub async fn purge_finished_task(
         &self,
         task_id: TaskId,
         version: u64,
@@ -55,7 +59,8 @@ impl Store {
         let id = task_id.to_string();
         let version = sqlite_u64("task_version", version)?;
         let unchanged = format!(
-            "EXISTS (SELECT 1 FROM tasks WHERE id = ? AND version = ? AND status IN {})",
+            "EXISTS (SELECT 1 FROM tasks WHERE id = ? AND version = ? AND status IN {}
+                 AND discarded_worker_folder_pending = 0)",
             *TERMINAL
         );
         let mut transaction = self.database.pool().begin().await?;
@@ -77,7 +82,8 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM tasks WHERE id = ? AND version = ? AND status IN {}",
+            "DELETE FROM tasks WHERE id = ? AND version = ? AND status IN {}
+             AND discarded_worker_folder_pending = 0",
             *TERMINAL
         )))
         .bind(&id)

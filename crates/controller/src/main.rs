@@ -96,7 +96,7 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
         shutdown.clone(),
         &events,
     );
-    let history = HistoryRetention::new(store.clone(), paths.clone(), config.history);
+    let history = history_retention(&store, &paths, &config, &scheduler, payload_limits);
     let runtime = run_background_services(orchestration, worker_health, &auth, history, &shutdown);
     let tasks = TaskService::with_events(store.clone(), paths.clone(), events.clone());
     warn_runtime_config(&config);
@@ -217,6 +217,22 @@ fn warn_runtime_config(config: &ControllerConfig) {
             "Controller is exposed beyond localhost; the first administrator setup request claims instance ownership"
         );
     }
+}
+
+fn history_retention(
+    store: &Store,
+    paths: &PathCapabilities,
+    config: &ControllerConfig,
+    scheduler: &Scheduler,
+    payload_limits: PayloadLimits,
+) -> HistoryRetention {
+    HistoryRetention::new(
+        store.clone(),
+        paths.clone(),
+        config.history,
+        scheduler.runtime_settings().clone(),
+        payload_limits,
+    )
 }
 
 struct RecoveryRuntime {
