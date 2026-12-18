@@ -465,7 +465,8 @@ async fn wait_for_instance_lock_release(data_dir: &std::path::Path) {
                 .read(true)
                 .write(true)
                 .open(&lock_path)
-                .is_ok_and(|file| file.try_lock().is_ok());
+                // Unlock before closing: a child forked meanwhile would keep it held.
+                .is_ok_and(|file| file.try_lock().is_ok() && file.unlock().is_ok());
             if unlocked {
                 return;
             }

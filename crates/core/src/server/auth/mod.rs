@@ -1,6 +1,6 @@
 //! Optional service authentication. WebSockets and health checks remain public.
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 
 use super::AppState;
 use crate::config::AuthConfig;
+use crate::file_lock::FileLock;
 
 const COOKIE_PREFIX: &str = "videnoa_service_session";
 
@@ -33,7 +34,7 @@ struct Inner {
     policy: RwLock<AuthConfig>,
     tasks: Arc<Semaphore>,
     password_set: Arc<AtomicBool>,
-    _lock: File,
+    _lock: FileLock,
 }
 struct Database {
     connection: Connection,
@@ -215,7 +216,7 @@ fn session_cookie(cookie_name: &str, policy: &AuthConfig, token: &str, clear: bo
         if policy.secure_cookie { "; Secure" } else { "" }
     )
 }
-fn open_database(dir: &Path) -> anyhow::Result<(File, Connection)> {
+fn open_database(dir: &Path) -> anyhow::Result<(FileLock, Connection)> {
     std::fs::create_dir_all(dir)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -228,6 +229,7 @@ fn open_database(dir: &Path) -> anyhow::Result<(File, Connection)> {
             "Authentication data is in use; stop this instance before resetting its password"
         )
     })?;
+    let lock = FileLock::new(lock);
     let database_path = dir.join("auth.sqlite3");
     #[cfg(unix)]
     {

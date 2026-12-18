@@ -5,6 +5,7 @@ pub mod config;
 pub mod debug_event;
 pub mod descriptor;
 pub mod executor;
+mod file_lock;
 pub mod frame_pool;
 pub mod graph;
 pub mod jellyfin;

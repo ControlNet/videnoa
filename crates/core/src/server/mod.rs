@@ -134,7 +134,7 @@ struct AppStateInner {
     /// after every store above has closed: once `instance.lock` is free, a
     /// new instance can open the data directory.
     #[allow(dead_code)]
-    instance_lock: std::result::Result<std::fs::File, String>,
+    instance_lock: std::result::Result<crate::file_lock::FileLock, String>,
 }
 
 #[derive(Default)]
@@ -237,7 +237,7 @@ const TERMINAL_WRITE_RETRY_DELAYS_MS: [u64; 5] = [250, 1_000, 4_000, 15_000, 30_
 
 /// Locks `<data_dir>/instance.lock` for this process; fails when another
 /// instance holds it.
-fn acquire_instance_lock(data_dir: &StdPath) -> Result<std::fs::File> {
+fn acquire_instance_lock(data_dir: &StdPath) -> Result<crate::file_lock::FileLock> {
     use anyhow::Context as _;
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("failed to create data directory {}", data_dir.display()))?;
@@ -250,7 +250,7 @@ fn acquire_instance_lock(data_dir: &StdPath) -> Result<std::fs::File> {
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(crate::file_lock::FileLock::new(file)),
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
             "another Videnoa instance is using the data directory {}; stop it first, or give this instance its own --data-dir or VIDENOA_DATA_DIR",
             data_dir.display()
@@ -11987,6 +11987,8 @@ esac
         })
         .await
         .expect("instance.lock should release");
+        // Unlock before closing: a child forked meanwhile would keep it held.
+        lock_file.unlock().unwrap();
         drop(lock_file);
 
         let restarted = test_state_with_data_dir(data_dir.clone());

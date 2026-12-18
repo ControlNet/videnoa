@@ -9,7 +9,18 @@ use iroh::SecretKey;
 /// Private key material deliberately has no Debug/Serialize implementation.
 pub struct Identity {
     pub(crate) key: SecretKey,
-    _lock: File,
+    _lock: FileLock,
+}
+
+/// Unlocks on drop. `flock(2)` locks belong to the open file description, and a
+/// child forked by another thread keeps a copy of it until it execs, so closing
+/// the file alone can leave the lock held for a moment after its owner is gone.
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Identity {
@@ -27,6 +38,7 @@ impl Identity {
         }
         let lock = options.open(lock_path)?;
         lock.try_lock().context("iroh identity is already in use")?;
+        let lock = FileLock(lock);
         reject_symlink(&path)?;
         let mut reader = OpenOptions::new();
         reader.read(true);

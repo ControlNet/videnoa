@@ -1,6 +1,6 @@
 //! Preview cache ownership, bounded admission, and subprocess supervision.
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::AppError;
+use crate::file_lock::FileLock;
 
 const MAX_SESSIONS: usize = 8;
 const MAX_PROCESSED_FRAMES: usize = 8;
@@ -25,7 +26,7 @@ pub(super) const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
 struct CacheRoot {
     path: PathBuf,
     // Also held by active session leases, so a new server cannot sweep their files.
-    _lock: File,
+    _lock: FileLock,
 }
 
 pub(super) struct PreviewSession {
@@ -142,6 +143,7 @@ impl PreviewCache {
             .open(path.join("cache.lock"))?;
         lock.try_lock()
             .context("preview cache is in use by another server")?;
+        let lock = FileLock::new(lock);
         // Only our dedicated, locked cache is swept. Never touch global temporary
         // directories, which may belong to another Worker.
         for entry in std::fs::read_dir(&path)? {
@@ -350,24 +352,8 @@ mod tests {
         let orphan = cache.root.path.join("session-crash-test");
         std::fs::create_dir(&orphan).unwrap();
         drop(cache);
-        let _reopened = reopen_after_release(dir.path());
+        let _reopened = PreviewCache::open(dir.path()).unwrap();
         assert!(!orphan.exists());
-    }
-
-    /// A child process spawned concurrently by another test inherits the lock's
-    /// open file description until it execs, so the released lock can look
-    /// held for a moment. A restarted server is a new process and never sees this.
-    fn reopen_after_release(data_dir: &Path) -> Arc<PreviewCache> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match PreviewCache::open(data_dir) {
-                Ok(cache) => return cache,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error:#}"),
-            }
-        }
     }
 
     #[test]
@@ -397,7 +383,7 @@ mod tests {
         }
         assert!(session.reserve_result().is_err());
         // A sparse synthetic fixture verifies the byte quota without allocating RAM.
-        let file = File::create(session.path().join("frame_0001.png")).unwrap();
+        let file = std::fs::File::create(session.path().join("frame_0001.png")).unwrap();
         file.set_len(MAX_SESSION_BYTES + 1).unwrap();
         assert!(session.check_size().is_err());
     }

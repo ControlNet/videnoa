@@ -88,6 +88,8 @@ impl RunFixture {
             }
         })
         .await?;
+        // Unlock before closing: a child forked meanwhile would keep it held.
+        lock.unlock()?;
         drop(lock);
         let state = build_state(_root.path(), &data_dir, &workflows_dir, &presets_dir);
         state.ensure_auth_ready()?;

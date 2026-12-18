@@ -969,7 +969,7 @@ fn discard_interrupted_trt_build(entry: &Path) -> Result<()> {
     std::fs::remove_file(&marker).with_context(|| format!("failed to remove {}", marker.display()))
 }
 
-fn lock_trt_cache_entry(entry: &Path) -> Result<std::fs::File> {
+fn lock_trt_cache_entry(entry: &Path) -> Result<crate::file_lock::FileLock> {
     let lock_path = trt_cache_sibling(entry, "lock");
     if let Some(parent) = lock_path
         .parent()
@@ -1002,7 +1002,7 @@ fn lock_trt_cache_entry(entry: &Path) -> Result<std::fs::File> {
             });
         }
     }
-    Ok(lock)
+    Ok(crate::file_lock::FileLock::new(lock))
 }
 
 fn set_aside_trt_cache_entry(entry: &Path) -> Result<()> {
