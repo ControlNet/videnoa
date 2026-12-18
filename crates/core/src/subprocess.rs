@@ -127,20 +127,23 @@ pub fn kill_active_children() {
 /// reused by another process.
 pub(crate) struct TrackedChild {
     child: Child,
+    /// Whether the PID is in the set and not yet reaped. Once reaped, the PID
+    /// may belong to another process, so it is never used again.
+    tracked: bool,
     pub(crate) stdin: Option<ChildStdin>,
     pub(crate) stdout: Option<ChildStdout>,
     pub(crate) stderr: Option<ChildStderr>,
 }
 
 impl TrackedChild {
-    /// Wraps `child`; registering it for [`kill_active_children`] is up to
-    /// the caller.
+    /// Wraps `child`, which [`kill_active_children`] does not know about.
     fn wrap(mut child: Child) -> Self {
         Self {
             stdin: child.stdin.take(),
             stdout: child.stdout.take(),
             stderr: child.stderr.take(),
             child,
+            tracked: false,
         }
     }
 
@@ -156,12 +159,16 @@ impl TrackedChild {
     }
 
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if !self.tracked {
+            return self.child.try_wait();
+        }
         // Reap and unregister under one lock, so `kill_active_children`
         // never signals a PID that was reaped and then reused.
         let mut active = active_children();
         let status = self.child.try_wait()?;
         if status.is_some() {
             active.remove(&self.child.id());
+            self.tracked = false;
         }
         Ok(status)
     }
@@ -169,12 +176,17 @@ impl TrackedChild {
     /// Closes stdin (as [`Child::wait`] does) and waits for the child to exit.
     pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
         drop(self.stdin.take());
+        if !self.tracked {
+            // Not registered, or already reaped: `Child` has the status.
+            return self.child.wait();
+        }
         // Block without the lock until the child has exited but is not yet
         // reaped, so `kill_active_children` can still reach it meanwhile.
         wait_for_exit(&mut self.child)?;
         let mut active = active_children();
         let status = self.child.wait();
         active.remove(&self.child.id());
+        self.tracked = false;
         status
     }
 }
@@ -184,7 +196,9 @@ impl Drop for TrackedChild {
         // Reaps (and unregisters) a child that has exited. One still running
         // stays registered: unreaped, its PID cannot be reused, and
         // `kill_active_children` still stops it.
-        let _ = self.try_wait();
+        if self.tracked {
+            let _ = self.try_wait();
+        }
     }
 }
 
@@ -218,8 +232,8 @@ fn wait_for_exit(child: &mut Child) -> std::io::Result<()> {
     }
 }
 
-/// Windows has no wait that leaves the child unreaped, and nothing there
-/// signals PIDs from the set, so a plain wait is enough.
+/// Children are never tracked on Windows (see [`spawn_registered`]); a
+/// plain wait would do if they were, since nothing signals PIDs there.
 #[cfg(windows)]
 fn wait_for_exit(child: &mut Child) -> std::io::Result<()> {
     child.wait().map(drop)
@@ -251,9 +265,13 @@ fn spawn_registered(mut command: Command) -> std::io::Result<TrackedChild> {
     // Spawning under the lock means `kill_active_children` either runs
     // before the child exists or sees it.
     let mut active = active_children();
-    let child = command.spawn()?;
-    active.insert(child.id());
-    Ok(TrackedChild::wrap(child))
+    let mut child = TrackedChild::wrap(command.spawn()?);
+    // Windows needs no set: its job object already kills children.
+    if cfg!(unix) {
+        active.insert(child.child.id());
+        child.tracked = true;
+    }
+    Ok(child)
 }
 
 /// [`spawn_child`] for a child driven by Tokio. It is not registered for
@@ -269,6 +287,10 @@ pub(crate) async fn spawn_async_child(
         let handle = tokio::runtime::Handle::current();
         let (reply, spawned) = tokio::sync::oneshot::channel();
         spawner::submit(Box::new(move || {
+            // The caller gave up while the job was queued: start nothing.
+            if reply.is_closed() {
+                return;
+            }
             spawner::die_with_this_process(&mut command);
             // Tokio registers the child with the runtime's process driver.
             let _runtime = handle.enter();
@@ -350,7 +372,16 @@ mod spawner {
         // neither allocates nor takes locks.
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                // prctl is variadic and reads four unsigned longs after the
+                // option, so pass all of them at that width.
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Videnoa died between fork and prctl, so the signal will
@@ -670,7 +701,8 @@ mod tests {
         assert_eq!(child_group, pid);
         assert_ne!(child_group, own_group);
     }
-    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::sync::Arc;
 
     #[cfg(unix)]
     fn spawn_sh(script: &str) -> TrackedChild {
@@ -864,7 +896,11 @@ mod tests {
         // a thread that then ends must not kill the child.
         let mut child = thread::spawn(|| {
             let mut command = Command::new("sleep");
-            command.arg("60");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             spawn_child(command).unwrap()
         })
         .join()
@@ -905,7 +941,7 @@ mod tests {
         let dead = loop {
             let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
-                .and_then(|stat| stat[stat.rfind(')')? + 2..].chars().next());
+                .and_then(|stat| stat.get(stat.rfind(')')? + 2..)?.chars().next());
             if matches!(state, None | Some('Z')) {
                 break true;
             }
@@ -1009,5 +1045,44 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(!active_children().contains(&pid));
+    }
+
+    /// Stands in for a new child that got the PID of one already reaped.
+    #[cfg(unix)]
+    fn assert_reused_pid_survives(child: TrackedChild, pid: u32) {
+        let mut child = child;
+        active_children().insert(pid);
+        let still_tracked = || active_children().contains(&pid);
+        let again = child.wait();
+        let after_wait = still_tracked();
+        let polled = child.try_wait();
+        let after_try_wait = still_tracked();
+        drop(child);
+        let after_drop = still_tracked();
+        active_children().remove(&pid);
+        assert!(again.unwrap().success());
+        assert!(polled.unwrap().is_some());
+        assert!(after_wait, "a second wait unregistered the reused PID");
+        assert!(after_try_wait, "try_wait unregistered the reused PID");
+        assert!(after_drop, "drop unregistered the reused PID");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_child_never_touches_its_pid_again() {
+        let mut child = spawn_sh("exit 0");
+        let pid = child.id();
+        assert!(child.tracked);
+        assert!(child.wait().unwrap().success());
+        assert!(!child.tracked);
+        assert_reused_pid_survives(child, pid);
+
+        let mut child = spawn_sh("exit 0");
+        let pid = child.id();
+        while child.try_wait().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!child.tracked);
+        assert_reused_pid_survives(child, pid);
     }
 }
