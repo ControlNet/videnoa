@@ -797,13 +797,21 @@ async fn run_workflow(
 
     eprintln!();
     info!("Workflow completed successfully");
+    let node_types: HashMap<&str, &str> = graph
+        .nodes()
+        .map(|node| (node.id.as_str(), node.node_type.as_str()))
+        .collect();
     for (node_id, node_outputs) in &outputs {
+        let node_type = node_types
+            .get(node_id.as_str())
+            .copied()
+            .unwrap_or_default();
         for (port_name, port_data) in node_outputs {
             info!(
                 "  {}:{} = {}",
                 node_id,
                 port_name,
-                format_port_data(port_data)
+                format_output_for_log(node_type, port_name, port_data)
             );
         }
     }
@@ -817,6 +825,19 @@ fn build_registry() -> NodeRegistry {
     register_all_nodes(&mut registry);
 
     registry
+}
+
+/// How a workflow output appears in the log. An `HttpRequest` response body
+/// is shown by its size, and URLs lose their query strings, which often carry
+/// signatures or tokens.
+fn format_output_for_log(node_type: &str, port: &str, data: &PortData) -> String {
+    match data {
+        PortData::Str(body) if node_type == "HttpRequest" && port == "response_body" => {
+            format!("<{} bytes>", body.len())
+        }
+        PortData::Str(value) => format!("\"{}\"", logging::redact_url_queries(value)),
+        _ => format_port_data(data),
+    }
 }
 
 fn format_port_data(data: &PortData) -> String {
@@ -1147,6 +1168,37 @@ mod format_port_data_tests {
         let path = test_temp_path("x");
         let path_str = path.to_string_lossy().to_string();
         assert_eq!(format_port_data(&PortData::Path(path)), path_str);
+    }
+
+    #[test]
+    fn logged_outputs_hide_http_bodies_and_url_queries() {
+        let body = PortData::Str(r#"{"session":"private-response"}"#.into());
+        assert_eq!(
+            format_output_for_log("HttpRequest", "response_body", &body),
+            "<30 bytes>"
+        );
+        // The same text from another node is shown.
+        assert_eq!(
+            format_output_for_log("StringTemplate", "value", &body),
+            r#""{"session":"private-response"}""#
+        );
+
+        let url = PortData::Str(
+            "https://bucket.example/out.mkv?X-Amz-Credential=AKIDEXAMPLE&X-Amz-Signature=beef"
+                .into(),
+        );
+        let logged = format_output_for_log("HttpRequest", "response_url", &url);
+        assert!(!logged.contains("AKIDEXAMPLE"), "{logged}");
+        assert!(!logged.contains("beef"), "{logged}");
+        assert!(
+            logged.starts_with("\"https://bucket.example/out.mkv?"),
+            "{logged}"
+        );
+
+        assert_eq!(
+            format_output_for_log("HttpRequest", "status_code", &PortData::Int(200)),
+            "200"
+        );
     }
 }
 
