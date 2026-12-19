@@ -403,6 +403,33 @@ async fn iroh_refuses_settings_and_password_removal_through_the_tunnel() -> anyh
         ["http://127.0.0.1:9/"]
     );
     assert!(state.iroh_password_enabled().unwrap());
+
+    // A local process that connects to the private API listener directly,
+    // without the tunnel, is refused before any route; disabling iroh from
+    // there would wait for its own listener to stop.
+    let private = state.iroh_api_addr().await.expect("private listener");
+    for request in [
+        format!(
+            "DELETE /api/auth/password HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {password}\r\nConnection: close\r\n\r\n"
+        ),
+        "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(private).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await??;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+    assert!(state.iroh_password_enabled().unwrap());
+    assert!(state.iroh_addr().await.is_some());
     client.shutdown().await;
     state.shutdown_iroh().await;
     http_server.abort();

@@ -26,6 +26,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
 /// Longest time a connection may spend sending one HTTP/1 request head,
@@ -44,6 +45,7 @@ pub struct HttpServer {
     listener: TcpListener,
     router: Router,
     header_read_timeout: Duration,
+    drain_timeout: Option<Duration>,
 }
 
 impl HttpServer {
@@ -53,6 +55,7 @@ impl HttpServer {
             listener,
             router,
             header_read_timeout: HEADER_READ_TIMEOUT,
+            drain_timeout: None,
         }
     }
 
@@ -60,6 +63,16 @@ impl HttpServer {
     #[must_use]
     pub fn header_read_timeout(mut self, timeout: Duration) -> Self {
         self.header_read_timeout = timeout;
+        self
+    }
+
+    /// Bounds how long a graceful shutdown waits for open connections to
+    /// finish; connections still open then are closed. Without it the wait
+    /// has no limit, and a client that never finishes sending a request body
+    /// holds the shutdown forever.
+    #[must_use]
+    pub fn drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = Some(timeout);
         self
     }
 
@@ -95,6 +108,7 @@ impl HttpServer {
             listener,
             router,
             header_read_timeout,
+            drain_timeout,
         } = self;
         let mut builder = http1::Builder::new();
         builder
@@ -105,6 +119,8 @@ impl HttpServer {
         // resolves once the last one has finished.
         let (shutdown_tx, shutdown_rx) = watch::channel(());
         let (close_tx, close_rx) = watch::channel(());
+        // Closes connections that outlast `drain_timeout`.
+        let abort = CancellationToken::new();
         let mut signal = pin!(signal);
 
         loop {
@@ -127,16 +143,20 @@ impl HttpServer {
                 .with_upgrades();
             let mut shutdown_rx = shutdown_rx.clone();
             let close_rx = close_rx.clone();
+            let abort = abort.clone();
             tokio::spawn(async move {
                 let mut connection = pin!(connection);
                 let result = tokio::select! {
-                    result = connection.as_mut() => result,
+                    result = connection.as_mut() => Some(result),
                     _ = shutdown_rx.changed() => {
                         connection.as_mut().graceful_shutdown();
-                        connection.as_mut().await
+                        tokio::select! {
+                            result = connection.as_mut() => Some(result),
+                            () = abort.cancelled() => None,
+                        }
                     }
                 };
-                if let Err(error) = result {
+                if let Some(Err(error)) = result {
                     tracing::trace!("failed to serve connection: {error:#}");
                 }
                 drop(close_rx);
@@ -150,6 +170,18 @@ impl HttpServer {
             "waiting for {} connection(s) to finish",
             close_tx.receiver_count()
         );
+        if let Some(timeout) = drain_timeout {
+            if tokio::time::timeout(timeout, close_tx.closed())
+                .await
+                .is_err()
+            {
+                tracing::debug!(
+                    "closing {} connection(s) still open after the drain timeout",
+                    close_tx.receiver_count()
+                );
+                abort.cancel();
+            }
+        }
         close_tx.closed().await;
     }
 }
@@ -175,4 +207,44 @@ async fn handle_accept_error(error: io::Error) {
     // The process may have hit its open-file limit; give connections time to close.
     tracing::error!(%error, "accept error");
     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::put;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_stalled_request_body_does_not_hold_a_bounded_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route("/upload", put(|body: String| async move { body }));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(
+            HttpServer::new(listener, router)
+                .drain_timeout(Duration::from_millis(200))
+                .serve_with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                }),
+        );
+
+        // A client sends the head and part of the body, then stalls.
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                b"PUT /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npartial",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("shutdown ends after the drain timeout")
+            .unwrap()
+            .unwrap();
+        drop(client);
+    }
 }

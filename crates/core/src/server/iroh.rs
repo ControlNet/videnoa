@@ -1,13 +1,26 @@
 //! Worker iroh lifecycle. Configuration and password mutations share settings_lock.
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::{extract::State, Json};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use serde::Serialize;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use videnoa_transport::{Authorizer, Identity, Network, PeerMap, Server};
 
 use super::{api_router, AppError, AppState};
+
+/// How long stopping iroh waits for requests on the private API listener.
+const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Marks a request that arrived through the iroh tunnel, set on every request
+/// the private API listener serves.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ThroughIroh;
 
 #[derive(Default)]
 pub(super) struct Runtime {
@@ -22,6 +35,8 @@ struct RuntimeInner {
     network: Option<Network>,
     api_stop: Option<CancellationToken>,
     api_task: Option<tokio::task::JoinHandle<()>>,
+    /// Where the private API listener listens.
+    api_addr: Option<SocketAddr>,
     error: Option<String>,
 }
 impl RuntimeInner {
@@ -33,6 +48,7 @@ impl RuntimeInner {
             server.shutdown().await;
         }
         self.network = None;
+        self.api_addr = None;
         if let Some(task) = self.api_task.take() {
             let _ = task.await;
         }
@@ -79,6 +95,11 @@ impl AppState {
             .network
             .as_ref()
             .map(|network| network.relays().iter().map(ToString::to_string).collect())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn iroh_api_addr(&self) -> Option<SocketAddr> {
+        self.inner.iroh.inner.lock().await.api_addr
     }
 
     pub(super) fn iroh_password_enabled(&self) -> Result<bool, AppError> {
@@ -145,9 +166,13 @@ impl AppState {
             .await?;
             let stop = CancellationToken::new();
             let stopped = stop.clone();
-            let router = api_router(self.clone());
+            let router = api_router(self.clone()).layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                admit_tunnel_requests,
+            ));
             let task = tokio::spawn(async move {
                 let _ = super::http_server::HttpServer::new(listener, router)
+                    .drain_timeout(API_DRAIN_TIMEOUT)
                     .serve_with_graceful_shutdown(async move {
                         stopped.cancelled().await;
                     })
@@ -162,26 +187,12 @@ impl AppState {
             runtime.network = Some(network);
             runtime.api_stop = Some(stop);
             runtime.api_task = Some(task);
+            runtime.api_addr = Some(target);
             anyhow::Ok(())
         }
         .await;
         runtime.error = result.as_ref().err().map(ToString::to_string);
         result
-    }
-
-    /// Refuses a request that arrived through the iroh tunnel. Settings changes
-    /// and password removal can stop iroh, which would cut the tunnel carrying
-    /// the request before it is answered.
-    pub(super) fn refuse_through_iroh(
-        &self,
-        peer: Option<std::net::SocketAddr>,
-    ) -> Result<(), AppError> {
-        if peer.is_some_and(|peer| self.inner.iroh.peers.get(peer).is_some()) {
-            return Err(AppError::Forbidden(
-                "change this from the worker itself, not through iroh".into(),
-            ));
-        }
-        Ok(())
     }
 
     pub async fn shutdown_iroh(&self) {
@@ -202,6 +213,42 @@ impl AppState {
         self.shutdown_iroh().await;
         Ok(())
     }
+}
+
+/// Refuses a request that arrived through the iroh tunnel. Settings changes
+/// and password removal can stop iroh, which would cut the tunnel carrying
+/// the request before it is answered, and stopping iroh waits for that
+/// request's own listener.
+pub(super) fn refuse_through_iroh(
+    through_iroh: Option<Extension<ThroughIroh>>,
+) -> Result<(), AppError> {
+    if through_iroh.is_some() {
+        return Err(AppError::Forbidden(
+            "change this from the worker itself, not through iroh".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serves on the private API listener only the connections the tunnel opened,
+/// which it registers in the peer map before connecting, and marks their
+/// requests [`ThroughIroh`]. Any other local process connecting to that
+/// loopback port is refused before it reaches a route.
+async fn admit_tunnel_requests(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    if !peer.is_some_and(|peer| state.inner.iroh.peers.get(peer).is_some()) {
+        return AppError::Forbidden("this listener only serves the iroh tunnel".into())
+            .into_response();
+    }
+    request.extensions_mut().insert(ThroughIroh);
+    next.run(request).await
 }
 
 pub(super) async fn status(State(state): State<AppState>) -> Result<Json<IrohStatus>, AppError> {

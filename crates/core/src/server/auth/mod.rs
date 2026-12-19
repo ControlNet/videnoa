@@ -1053,9 +1053,10 @@ pub(super) async fn disable(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     host: Option<Extension<HostTrusted>>,
+    through_iroh: Option<Extension<super::iroh::ThroughIroh>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(error) = state.refuse_through_iroh(peer.as_ref().map(|v| v.0 .0)) {
+    if let Err(error) = super::iroh::refuse_through_iroh(through_iroh) {
         return error.into_response();
     }
     let _settings = state.inner.settings_lock.lock().await;
