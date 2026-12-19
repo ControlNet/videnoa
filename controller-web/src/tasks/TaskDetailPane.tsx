@@ -123,11 +123,7 @@ function TaskDetailPaneBody({ apiClient, taskId, onClose, onChanged }: TaskDetai
           json: { version: task.version },
           schema: discardTaskResponseSchema,
         })
-        setMessage(
-          discarded.worker_folder_deleted
-            ? "Task discarded. Its temporary files and Worker folder were deleted."
-            : "Task discarded. Its temporary files were deleted; its Worker folder was kept because the Worker could not confirm that the job ended.",
-        )
+        setMessage(discardMessage(discarded.local_workspace_deleted, discarded.worker_folder_deleted))
       } else {
         const retried = await apiClient.request(`api/tasks/${task.id}/retry`, {
           method: "POST",
@@ -308,6 +304,17 @@ function retryMessage(status: string, worker: Worker | undefined): string {
   return worker === undefined
     ? "Retry queued. The task starts when its Worker has a free slot."
     : `Retry queued for ${worker.name}. The original Worker's workspace for this task was deleted.`
+}
+
+function discardMessage(localDeleted: boolean, workerFolderDeleted: boolean): string {
+  if (localDeleted) {
+    return workerFolderDeleted
+      ? "Task discarded. Its temporary files and Worker folder were deleted."
+      : "Task discarded. Its temporary files were deleted; its Worker folder was kept because the Worker could not confirm that the job ended."
+  }
+  return workerFolderDeleted
+    ? "Task discarded. Its Worker folder was deleted, but its temporary files on the Controller could not be deleted; the Controller log has the reason."
+    : "Task discarded. Its temporary files on the Controller could not be deleted (the Controller log has the reason), and its Worker folder was kept because the Worker could not confirm that the job ended."
 }
 
 function conflictMessage(serverMessage: string): string {

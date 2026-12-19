@@ -98,6 +98,37 @@ describe("task detail pane actions", () => {
     expect(await screen.findByText(/Worker folder was kept/)).toBeInTheDocument()
     expect(requests.filter((request) => request.method === "POST")).toHaveLength(1)
   })
+
+  it.each([
+    [{ local_workspace_deleted: true, worker_folder_deleted: true }, "Task discarded. Its temporary files and Worker folder were deleted."],
+    [{ worker_folder_deleted: true }, "Task discarded. Its temporary files and Worker folder were deleted."],
+    [
+      { local_workspace_deleted: true, worker_folder_deleted: false },
+      "Task discarded. Its temporary files were deleted; its Worker folder was kept because the Worker could not confirm that the job ended.",
+    ],
+    [
+      { local_workspace_deleted: false, worker_folder_deleted: true },
+      "Task discarded. Its Worker folder was deleted, but its temporary files on the Controller could not be deleted; the Controller log has the reason.",
+    ],
+    [
+      { local_workspace_deleted: false, worker_folder_deleted: false },
+      "Task discarded. Its temporary files on the Controller could not be deleted (the Controller log has the reason), and its Worker folder was kept because the Worker could not confirm that the job ended.",
+    ],
+  ])("reports what a discard deleted for %o", async (cleanup, expected) => {
+    // Given: a failed task the operator discards.
+    const { apiClient, requests } = controlledApiClient()
+    render(<TaskDetailPane apiClient={apiClient} taskId={taskAId} onClose={() => undefined} onChanged={() => undefined} />)
+    await respondTo(requests, taskAId, detail(discardable(taskAId)))
+    fireEvent.click(await screen.findByRole("button", { name: "Discard Task" }))
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Discard" }))
+
+    // When: the Controller reports which files it removed.
+    const post = await pendingPost(requests, `/api/tasks/${taskAId}/discard`)
+    post.respond({ task_id: taskAId, status: "failed", ...cleanup })
+
+    // Then: the message claims only the deletions that happened.
+    expect(await screen.findByText(expected)).toBeInTheDocument()
+  })
 })
 
 function controlledApiClient() {
@@ -135,6 +166,15 @@ async function pendingPost(requests: readonly PendingRequest[], path: string): P
 
 function detail(taskValue: Task): TaskDetail {
   return { task: taskValue, attempts: [], total: 0, limit: 100, offset: 0 }
+}
+
+function discardable(id: string): Task {
+  return {
+    ...task(id, "/media/task-a.mkv"),
+    status: "failed",
+    failure: { failure_stage: "publication", failure_code: "output_exists", message: "output exists", retryable: false },
+    allowed_actions: ["discard"],
+  }
 }
 
 function task(id: string, inputPath: string): Task {
