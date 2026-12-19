@@ -223,7 +223,7 @@ it("reconciles an off-filter status transition that arrives while a filtered pag
   })
 
   // Then: the hook coalesces a single refresh and never leaves the completed task stuck as processing.
-  await waitFor(() => expect(result.current.loading).toBe(false))
+  await waitFor(() => expect(result.current.loading || result.current.refreshing).toBe(false))
   expect(pageReads).toBe(2)
   expect(result.current.page?.items).toEqual([])
   unmount()
@@ -282,7 +282,7 @@ it("refetches a later page when an off-page task leaves the filter", async () =>
   const query = parseTaskQuery(new URLSearchParams("status=queued&offset=50"))
   const { result, unmount } = renderHook(() => useTasksData(apiClient, query))
   await waitFor(() => expect(result.current.page?.total).toBe(51))
-  await waitFor(() => expect(result.current.loading).toBe(false))
+  await waitFor(() => expect(result.current.loading || result.current.refreshing).toBe(false))
 
   // When: a task from page 1 starts processing and so leaves the queued filter.
   act(() => {

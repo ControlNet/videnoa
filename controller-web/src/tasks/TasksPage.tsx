@@ -133,7 +133,7 @@ export function TasksPage({ apiClient }: TasksPageProps) {
       )}
       <div className="task-workspace">
         <div className="task-table-region">
-          <TaskTable page={data.page} columns={query.columns} loading={data.loading} workerNames={workerNames} selectedTaskId={selectedTaskId} onSelectTask={setSelectedTaskId} />
+          <TaskTable page={data.page} columns={query.columns} loading={data.loading || data.refreshing} workerNames={workerNames} selectedTaskId={selectedTaskId} onSelectTask={setSelectedTaskId} />
         </div>
         {selectedTaskId === null ? null : <TaskDetailPane apiClient={apiClient} taskId={selectedTaskId} onClose={closeDetail} onChanged={data.retry} />}
       </div>

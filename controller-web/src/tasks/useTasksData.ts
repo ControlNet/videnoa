@@ -18,7 +18,10 @@ export type TasksData = {
   readonly page: TaskList | null
   readonly counts: TaskStatusCounts | null
   readonly error: string | null
+  /** A read is in flight and no page for the current query is shown yet. */
   readonly loading: boolean
+  /** A read is in flight behind a page already shown for the current query. */
+  readonly refreshing: boolean
   readonly retry: () => void
 }
 
@@ -225,7 +228,8 @@ export function useTasksData(apiClient: ApiClient, query: TaskQuery): TasksData 
     page,
     counts,
     error: error ?? countsError,
-    loading,
+    loading: loading && page === null,
+    refreshing: loading && page !== null,
     retry: () => {
       setRetryGeneration((generation) => generation + 1)
       setCountsRetryGeneration((generation) => generation + 1)
