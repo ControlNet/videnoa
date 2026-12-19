@@ -46,7 +46,7 @@ impl Store {
                 failure_message = NULL, failure_retryable = NULL, retry_count = 0,
                 next_retry_at_ms = NULL, completed_at_ms = NULL, version = version + 1,
                 updated_at_ms = ?,
-                submission_owner = CASE WHEN ? = 'staged' THEN NULL ELSE submission_owner END
+                submission_owner = CASE WHEN ? IN ('uploading', 'staged') THEN NULL ELSE submission_owner END
              WHERE id = ? AND status = 'failed' AND version = ? AND worker_id IS NOT NULL",
         )
         .bind(status)
@@ -111,8 +111,9 @@ impl Store {
     }
 
     /// Forgets where a failed attempt's input and output are on its Worker,
-    /// before the folder holding them is deleted. The task stays failed; a
-    /// retry of the attempt then uploads its input again. Returns the
+    /// before the folder holding them is deleted, and which Controller owned
+    /// its failed submission. The task stays failed; a retry of the attempt
+    /// then uploads its input again and submits it afresh. Returns the
     /// attempt's new version.
     pub(crate) async fn forget_failed_attempt_remote_paths(
         &self,
@@ -123,7 +124,7 @@ impl Store {
     ) -> Result<CasOutcome, PersistenceError> {
         let result = sqlx::query(
             "UPDATE task_attempts SET remote_input_path = NULL, remote_output_path = NULL,
-                version = version + 1, updated_at_ms = ?
+                submission_owner = NULL, version = version + 1, updated_at_ms = ?
              WHERE id = ? AND task_id = ? AND status = 'failed' AND version = ?
                AND remote_job_id IS NULL
                AND EXISTS (

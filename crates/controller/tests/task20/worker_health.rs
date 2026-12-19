@@ -608,9 +608,11 @@ async fn idle_health_probes_run_every_health_seconds_not_double() -> TestResult 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_stops_the_health_service_while_a_probe_waits_on_a_silent_worker() -> TestResult {
-    // Given: a health service whose probe of a worker is held at the health
-    // response, which the worker never sends.
+async fn a_probe_waiting_on_a_silent_worker_releases_its_stage_when_shutdown_starts() -> TestResult
+{
+    // Given: a health service, polled the way the Controller binary polls it,
+    // whose probe of a worker is held at the health response, which the
+    // worker never sends.
     let worker = MockVidenoa::start_persistent().await?;
     let mut fixture = ControllerFixture::start().await?;
     let registered = fixture.register_worker(&worker, "silent-probe").await?;
@@ -623,6 +625,21 @@ async fn shutdown_stops_the_health_service_while_a_probe_waits_on_a_silent_worke
         .pause(crate::mock_videnoa::checkpoints::Checkpoint::BeforeHealthResponse)
         .await;
     let scheduler = videnoa_controller::scheduler::Scheduler::load(fixture.store.clone())?;
+    // The health request must outlive the drain bound, so only cancellation
+    // can end the probe in time.
+    let settings = fixture.store.config_manager().settings()?;
+    let mut timeouts = settings.timeouts;
+    timeouts.health_seconds = 60;
+    timeouts.poll_seconds = 60;
+    scheduler
+        .update_settings(videnoa_controller::persistence::SettingsUpdate {
+            expected_version: settings.version,
+            scheduler: settings.scheduler,
+            timeouts,
+            retry: settings.retry,
+            updated_at: chrono::Utc::now(),
+        })
+        .await?;
     let shutdown = videnoa_controller::recovery::ShutdownCoordinator::new();
     let service = videnoa_controller::workers::WorkerHealthService::new(
         fixture.store.clone(),
@@ -631,16 +648,23 @@ async fn shutdown_stops_the_health_service_while_a_probe_waits_on_a_silent_worke
         shutdown.clone(),
         &videnoa_controller::operations::EventHub::new(),
     );
-    let run = tokio::spawn(service.run());
-    worker.await_checkpoint(&health).await?;
+    let run = service.run();
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => {
+            return Err(std::io::Error::other(format!("health service stopped: {result:?}")).into());
+        }
+        reached = worker.await_checkpoint(&health) => reached?,
+    }
 
-    // When: the Controller shuts down while the probe still waits.
+    // When: shutdown drains while the service itself is no longer polled,
+    // as the binary does while it waits for the drain.
     let drained = shutdown
         .shutdown(&scheduler, chrono::Utc::now(), Duration::from_secs(3))
         .await;
 
-    // Then: the probe is dropped, so the drain completes and the service
-    // stops without waiting for the worker.
+    // Then: the probe stopped on cancellation and released its stage, and
+    // the service returns once polled again.
     assert!(
         matches!(
             drained,
@@ -648,7 +672,7 @@ async fn shutdown_stops_the_health_service_while_a_probe_waits_on_a_silent_worke
         ),
         "{drained:?}"
     );
-    tokio::time::timeout(Duration::from_secs(2), run).await???;
+    tokio::time::timeout(Duration::from_secs(2), run).await??;
     worker.release(health).await?;
     Ok(())
 }

@@ -139,7 +139,15 @@ impl WorkerHealthService {
                 let observed_at = cache.now();
                 let settings = self.runtime_settings.clone();
                 let limits = self.payload_limits;
-                probes.spawn(probe(worker, cached, observed_at, settings, limits, stage));
+                probes.spawn(probe(
+                    worker,
+                    cached,
+                    observed_at,
+                    settings,
+                    limits,
+                    cancellation.clone(),
+                    stage,
+                ));
             }
             // On shutdown, dropping the set aborts the probes still waiting on
             // a Worker, which releases their stages so the drain can finish.
@@ -150,7 +158,10 @@ impl WorkerHealthService {
             let Some(joined) = joined else {
                 break;
             };
-            let outcome = joined?;
+            let Some(outcome) = joined? else {
+                // Cancelled by shutdown.
+                continue;
+            };
             self.persist(outcome, cache, Utc::now()).await?;
         }
         let workers = if probed_any {

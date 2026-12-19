@@ -183,6 +183,12 @@ async fn a_move_that_does_not_commit_leaves_the_task_to_upload_again() -> TestRe
     let original = gated_retry_remote(retry_job(RemoteJobId::random())).await?;
     let original_id = create_online_retry_worker(&fixture, original.address).await?;
     let task_id = create_submission_rejection(&fixture, original_id).await?;
+    // The Controller that claimed the rejected submission still owns it.
+    sqlx::query("UPDATE task_attempts SET submission_owner = ? WHERE task_id = ?")
+        .bind(SubmissionKey::random().to_string())
+        .bind(task_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
     let other = retry_remote(Ok(retry_job(RemoteJobId::random()))).await?;
     let other_id =
         create_online_worker(&fixture, other.address, "other-worker", &["anime-upscale"]).await?;
@@ -221,8 +227,9 @@ async fn a_move_that_does_not_commit_leaves_the_task_to_upload_again() -> TestRe
     original.release.add_permits(1);
     assert_eq!(moving.await??, StatusCode::CONFLICT);
 
-    // Then: the task is still failed, and a retry on the original Worker
-    // uploads the input again instead of submitting the deleted one.
+    // Then: the task is still failed, without the deleted input or an owner
+    // of its old submission, and a retry on the original Worker uploads the
+    // input again instead of submitting the deleted one.
     let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
     assert_eq!(task.status, TaskStatus::Failed);
     let attempt = fixture
@@ -231,9 +238,34 @@ async fn a_move_that_does_not_commit_leaves_the_task_to_upload_again() -> TestRe
         .await?
         .ok_or("attempt missing")?;
     assert_eq!(attempt.attempt.remote_input_path, None);
+    assert_eq!(submission_owner(&fixture, task_id).await?, None);
     let (status, body) = retry(&fixture, task_id, None).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "uploading");
+
+    // And: once uploaded again, its submission is free to be claimed.
+    let service = LifecycleService::new(fixture.store.clone());
+    for command in [
+        AdvanceCommand::FinishUpload(UploadEvidence {
+            remote_input_path: RemotePath::new("task/input.mkv"),
+            remote_output_path: RemotePath::new("task/output.mp4"),
+        }),
+        AdvanceCommand::StartSubmission,
+    ] {
+        let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+        let attempt = fixture
+            .store
+            .current_attempt(task_id)
+            .await?
+            .ok_or("attempt missing")?;
+        service
+            .advance(&task, &attempt, command, chrono::Utc::now())
+            .await
+            .map_err(|error| std::io::Error::other(format!("advance failed: {error}")))?;
+    }
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert_eq!(task.status, TaskStatus::Submitting);
+    assert_eq!(submission_owner(&fixture, task_id).await?, None);
     original.server.abort();
     other.server.abort();
     Ok(())
@@ -416,6 +448,15 @@ async fn reserve_other_task(fixture: &Fixture, worker_id: WorkerId, output: &str
         .await
         .map_err(|error| std::io::Error::other(format!("reserve failed: {error}")))?;
     Ok(())
+}
+
+async fn submission_owner(fixture: &Fixture, task_id: TaskId) -> TestResult<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT submission_owner FROM task_attempts WHERE task_id = ?")
+            .bind(task_id.to_string())
+            .fetch_one(fixture.store.database().pool())
+            .await?,
+    )
 }
 
 async fn create_submission_rejection(fixture: &Fixture, worker_id: WorkerId) -> TestResult<TaskId> {

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::persistence::WorkerRecord;
 use crate::recovery::StagePermit;
 use crate::remote::{
@@ -76,15 +78,35 @@ impl ProbeFailure {
     }
 }
 
+/// Probes one Worker, or returns `None` once shutdown starts. The probe runs
+/// as its own task, so it watches shutdown itself: the health service that
+/// spawned it is not polled while the Controller drains.
 pub(super) async fn probe(
     record: WorkerRecord,
     cached: Option<CompatibilityCatalog>,
     observed_at: Duration,
     settings: RuntimeSettings,
     limits: PayloadLimits,
-    // Held only while the probe runs: a finished probe waiting to be joined
-    // must not hold up the shutdown drain.
-    _stage: StagePermit,
+    cancellation: CancellationToken,
+    // Held only while the probe runs: a finished or cancelled probe waiting
+    // to be joined must not hold up the shutdown drain.
+    stage: StagePermit,
+) -> Option<ProbeOutcome> {
+    let outcome = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => None,
+        outcome = check(record, cached, observed_at, settings, limits) => Some(outcome),
+    };
+    drop(stage);
+    outcome
+}
+
+async fn check(
+    record: WorkerRecord,
+    cached: Option<CompatibilityCatalog>,
+    observed_at: Duration,
+    settings: RuntimeSettings,
+    limits: PayloadLimits,
 ) -> ProbeOutcome {
     let worker = record;
     let Ok(client) = VidenoaClient::new_with_password(
