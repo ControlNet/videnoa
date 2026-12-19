@@ -38,6 +38,18 @@ export function validateReleaseWorkflow(workflow) {
 		),
 		"version-gate must publish only when git ls-remote --exit-code returns 2 and fail otherwise",
 	);
+	// A forced publish must not attach this commit's artifacts to a tag that
+	// points elsewhere: compare the peeled remote tag with GITHUB_SHA.
+	for (const text of [
+		'f"refs/tags/{tag}^{{}}"',
+		'os.environ["GITHUB_SHA"]',
+		"if tag_commit != head_commit:",
+	]) {
+		requireValue(
+			gateScript.includes(text),
+			`version-gate must fail a forced publish unless the existing tag points at GITHUB_SHA (${text})`,
+		);
+	}
 	for (const step of requireJob(jobs, "release-skipped").steps) {
 		requireValue(
 			!step.run?.includes("${{"),
@@ -187,7 +199,39 @@ export function validateReleaseWorkflow(workflow) {
 		`videnoa-controller-v${expression("needs.version-gate.outputs.version")}-windows-x86_64.zip`,
 		"actions/upload-artifact@",
 	]);
+	// Each packaging job lists every file it uploads, with its size, so
+	// release-verify can tell a missing or truncated volume.
+	for (const [name, label] of [
+		["package-linux64", "linux64"],
+		["package-win64", "win64"],
+		["package-controller-linux", "controller-linux"],
+		["package-controller-windows", "controller-windows"],
+	]) {
+		const steps = jobs[name].steps ?? [];
+		const writeIndex = steps.findIndex((step) => step.run?.includes(`release-manifest/${label}.txt`) || step.run?.includes(`'${label}.txt'`));
+		const uploadIndex = steps.findIndex(
+			(step) =>
+				step.uses?.startsWith("actions/upload-artifact@") &&
+				step.with?.name === `release-manifest-${label}` &&
+				step.with?.["if-no-files-found"] === "error",
+		);
+		requireValue(
+			writeIndex >= 0 && uploadIndex > writeIndex,
+			`${name}: must write and upload release-manifest-${label} with if-no-files-found: error`,
+		);
+	}
 	const release = requireJob(jobs, "github-release");
+	const tagStep = release.steps.find((step) => step.name === "Create and push release tag");
+	for (const text of [
+		'"refs/tags/${RELEASE_TAG}^{}"',
+		'[[ "$tag_commit" != "$GITHUB_SHA" ]]',
+		'[[ "$remote_status" -ne 2 ]]',
+	]) {
+		requireValue(
+			tagStep?.run?.includes(text),
+			`github-release: Create and push release tag must reuse an existing tag only at GITHUB_SHA (${text})`,
+		);
+	}
 	requireNeeds(release, "github-release", [
 		"package-linux64",
 		"package-win64",
@@ -216,6 +260,23 @@ export function validateReleaseWorkflow(workflow) {
 		"github-release",
 		"dockerhub-publish",
 	]);
+	const manifestDownload = verify.steps.find((step) => step.uses?.startsWith("actions/download-artifact@"));
+	requireValue(
+		manifestDownload?.with?.pattern === "release-manifest-*" &&
+			manifestDownload.with["merge-multiple"] === true,
+		"release-verify: must download every release-manifest-* artifact into one directory",
+	);
+	const verifyScript = verify.steps.map((step) => step.run ?? "").join("\n");
+	for (const text of [
+		"for manifest in linux64 win64 controller-linux controller-windows; do",
+		'"\\(.name) \\(.size)"',
+		'grep -Fxq "$asset_name $asset_size" <<<"$release_listing"',
+	]) {
+		requireValue(
+			verifyScript.includes(text),
+			`release-verify: must check every manifest asset name and size against the published release (${text})`,
+		);
+	}
 	requireText(verify, "release-verify", [
 		"expected_linux_part0",
 		"expected_win_part0",

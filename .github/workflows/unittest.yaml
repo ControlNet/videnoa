@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_call:
     inputs:
+      # Packaging jobs test toJSON(inputs.run_packaging_checks): 'null' on push
+      # and pull_request runs them, 'false' or 'true' comes from a caller.
+      # github.event_name is the caller's event here, so it cannot tell them apart.
       run_packaging_checks:
         description: Run packaging and Docker smoke checks in reusable mode
         required: false
@@ -262,7 +265,7 @@ jobs:
 
   controller-package-linux-smoke:
     name: Controller archive smoke (Linux)
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [controller-rust, controller-web]
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -283,7 +286,7 @@ jobs:
 
   controller-package-windows-smoke:
     name: Controller archive smoke (Windows)
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [controller-rust, controller-web]
     runs-on: windows-latest
     timeout-minutes: 60
@@ -308,7 +311,7 @@ jobs:
 
   controller-docker-smoke:
     name: Controller image and content smoke
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [controller-rust, controller-web]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -333,7 +336,7 @@ jobs:
 
   package-linux64-smoke:
     name: Package smoke (Linux)
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [rust-tests, web-build-check]
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -389,7 +392,7 @@ jobs:
 
   package-win64-smoke:
     name: Package smoke (Windows)
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [rust-tests, web-build-check]
     runs-on: windows-latest
     timeout-minutes: 60
@@ -519,7 +522,7 @@ jobs:
 
   docker-build-smoke:
     name: Docker build smoke
-    if: ${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}
+    if: ${{ toJSON(inputs.run_packaging_checks) != 'false' }}
     needs: [rust-tests, web-build-check]
     runs-on: ubuntu-latest
     timeout-minutes: 60

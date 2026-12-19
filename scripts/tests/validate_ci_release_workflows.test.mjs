@@ -524,6 +524,12 @@ for (const [workflowPath, job, validate] of [
 	assert.ok(match, "version-gate: missing inline Python script");
 	const script = match[1];
 
+	const headSha = "1111111111111111111111111111111111111111";
+	const otherSha = "2222222222222222222222222222222222222222";
+	const tagObjectSha = "3333333333333333333333333333333333333333";
+	const workspaceVersion = fs
+		.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8")
+		.match(/^version = "([^"]+)"$/m)[1];
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "videnoa-version-gate-"));
 	try {
 		const binDir = path.join(tmpDir, "bin");
@@ -534,6 +540,7 @@ for (const [workflowPath, job, validate] of [
 			[
 				"#!/bin/sh",
 				'if [ "$1" = "ls-remote" ]; then',
+				'  printf "%s" "$FAKE_LS_REMOTE_STDOUT"',
 				'  echo "simulated ls-remote stderr" >&2',
 				'  exit "$FAKE_LS_REMOTE_EXIT"',
 				"fi",
@@ -545,20 +552,23 @@ for (const [workflowPath, job, validate] of [
 
 		const pythonBin =
 			spawnSync("python3", ["--version"]).status === 0 ? "python3" : "python";
-		const runGate = (exitCode) => {
-			const outputFile = path.join(tmpDir, `github-output-${exitCode}.txt`);
+		let gateRuns = 0;
+		const runGate = (exitCode, { force = false, stdout = "", cwd = repoRoot } = {}) => {
+			const outputFile = path.join(tmpDir, `github-output-${gateRuns++}.txt`);
 			fs.writeFileSync(outputFile, "");
 			const res = spawnSync(pythonBin, ["-c", script], {
-				cwd: repoRoot,
+				cwd,
 				encoding: "utf8",
 				env: {
 					...process.env,
 					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
-					GITHUB_EVENT_NAME: "push",
+					GITHUB_EVENT_NAME: force ? "workflow_dispatch" : "push",
 					GITHUB_REF: "refs/heads/master",
-					FORCE_PUBLISH: "false",
+					GITHUB_SHA: headSha,
+					FORCE_PUBLISH: force ? "true" : "false",
 					GITHUB_OUTPUT: outputFile,
 					FAKE_LS_REMOTE_EXIT: String(exitCode),
+					FAKE_LS_REMOTE_STDOUT: stdout,
 				},
 			});
 			const output = fs.readFileSync(outputFile, "utf8");
@@ -589,9 +599,225 @@ for (const [workflowPath, job, validate] of [
 		console.log(
 			"[workflow-contracts][behavioral] version-gate git ls-remote exit codes (0, 2, 1, 128): PASS",
 		);
+
+		// force_publish may reuse an existing tag only when it already points at GITHUB_SHA.
+		const tag = `v${workspaceVersion}`;
+		for (const [label, exitCode, stdout, expectPublish] of [
+			["annotated tag at HEAD", 0, `${tagObjectSha}\trefs/tags/${tag}\n${headSha}\trefs/tags/${tag}^{}\n`, true],
+			["lightweight tag at HEAD", 0, `${headSha}\trefs/tags/${tag}\n`, true],
+			["tag absent", 2, "", true],
+			["annotated tag at an older commit", 0, `${headSha}\trefs/tags/${tag}\n${otherSha}\trefs/tags/${tag}^{}\n`, false],
+			["lightweight tag at an older commit", 0, `${otherSha}\trefs/tags/${tag}\n`, false],
+		]) {
+			const run = runGate(exitCode, { force: true, stdout });
+			if (expectPublish) {
+				assert.equal(run.res.status, 0, `${label}: ${run.res.stderr}`);
+				assert.match(run.output, /^publish=true$/m, label);
+			} else {
+				assert.notEqual(run.res.status, 0, `forced publish must fail for ${label}`);
+				assert.match(run.res.stderr, /points at .*not /, label);
+				assert.doesNotMatch(run.output, /^publish=true$/m, label);
+			}
+		}
+		console.log(
+			"[workflow-contracts][behavioral] version-gate force_publish rejects a tag at another commit: PASS",
+		);
+
+		// Docker tags and the Controller packagers reject SemVer +build metadata.
+		for (const [version, accepted] of [
+			["1.2.3", true],
+			["1.2.3-rc.1", true],
+			["1.2.3+build.4", false],
+			["1.2.3-rc.1+build.4", false],
+			["1.2.3.4", false],
+		]) {
+			const tree = path.join(tmpDir, `tree-${version}`);
+			fs.mkdirSync(tree);
+			fs.writeFileSync(path.join(tree, "Cargo.toml"), `[workspace.package]\nversion = "${version}"\n`);
+			for (const crate of ["app", "controller", "core", "desktop"]) {
+				fs.mkdirSync(path.join(tree, "crates", crate), { recursive: true });
+				fs.writeFileSync(
+					path.join(tree, "crates", crate, "Cargo.toml"),
+					`[package]\nname = "${crate}"\nversion.workspace = true\n`,
+				);
+			}
+			const run = runGate(2, { cwd: tree });
+			if (accepted) {
+				assert.equal(run.res.status, 0, `${version}: ${run.res.stderr}`);
+			} else {
+				assert.notEqual(run.res.status, 0, `version-gate must reject ${version}`);
+				assert.match(run.res.stderr, /not semver/, version);
+			}
+		}
+		console.log(
+			"[workflow-contracts][behavioral] version-gate rejects 1.2.3+build.4 and other non-tag versions: PASS",
+		);
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+}
+
+// The release tag step must not push or reuse a tag that points at another commit.
+{
+	const workflow = loadWorkflow(releasePath);
+	const tagStep = workflow.jobs["github-release"].steps.find((step) => step.name === "Create and push release tag");
+	assert.ok(tagStep?.run, "github-release: missing Create and push release tag step");
+	const headSha = "1111111111111111111111111111111111111111";
+	const otherSha = "2222222222222222222222222222222222222222";
+	const tagObjectSha = "3333333333333333333333333333333333333333";
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "videnoa-release-tag-"));
+	try {
+		const binDir = path.join(tmpDir, "bin");
+		fs.mkdirSync(binDir);
+		fs.writeFileSync(
+			path.join(binDir, "git"),
+			[
+				"#!/bin/sh",
+				'echo "$*" >> "$FAKE_GIT_LOG"',
+				'case "$1" in',
+				'  ls-remote) printf "%s" "$FAKE_LS_REMOTE_STDOUT"; exit "$FAKE_LS_REMOTE_EXIT" ;;',
+				'  rev-parse) [ -n "$FAKE_LOCAL_TAG_COMMIT" ] || exit 1; [ "$2" = "-q" ] || echo "$FAKE_LOCAL_TAG_COMMIT"; exit 0 ;;',
+				"esac",
+				"exit 0",
+				"",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+		const tag = "v1.2.3";
+		let runs = 0;
+		const runTagStep = (exitCode, stdout, localTagCommit) => {
+			const gitLog = path.join(tmpDir, `git-${runs++}.log`);
+			fs.writeFileSync(gitLog, "");
+			const res = spawnSync("bash", ["-c", tagStep.run], {
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+					RELEASE_TAG: tag,
+					GITHUB_SHA: headSha,
+					FAKE_GIT_LOG: gitLog,
+					FAKE_LS_REMOTE_EXIT: String(exitCode),
+					FAKE_LS_REMOTE_STDOUT: stdout,
+					FAKE_LOCAL_TAG_COMMIT: localTagCommit,
+				},
+			});
+			return { res, pushed: /^push /m.test(fs.readFileSync(gitLog, "utf8")) };
+		};
+		for (const [label, exitCode, stdout, localTagCommit, succeeds, pushes] of [
+			["annotated remote tag at HEAD", 0, `${tagObjectSha}\trefs/tags/${tag}\n${headSha}\trefs/tags/${tag}^{}\n`, "", true, false],
+			["lightweight remote tag at HEAD", 0, `${headSha}\trefs/tags/${tag}\n`, "", true, false],
+			["annotated remote tag at an older commit", 0, `${headSha}\trefs/tags/${tag}\n${otherSha}\trefs/tags/${tag}^{}\n`, "", false, false],
+			["lightweight remote tag at an older commit", 0, `${otherSha}\trefs/tags/${tag}\n`, "", false, false],
+			["remote probe failure", 128, "", "", false, false],
+			["new tag", 2, "", "", true, true],
+			["local tag at HEAD", 2, "", headSha, true, true],
+			["local tag at an older commit", 2, "", otherSha, false, false],
+		]) {
+			const run = runTagStep(exitCode, stdout, localTagCommit);
+			assert.equal(run.res.status === 0, succeeds, `${label}: status ${run.res.status}, stderr ${run.res.stderr}`);
+			assert.equal(run.pushed, pushes, `${label}: unexpected push=${run.pushed}`);
+		}
+		console.log("[workflow-contracts][behavioral] release tag step reuses or pushes a tag only at GITHUB_SHA: PASS");
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+// release-verify must find every manifest volume, at its built size, in the release.
+{
+	const workflow = loadWorkflow(releasePath);
+	const verifyStep = workflow.jobs["release-verify"].steps.find((step) => step.name === "Verify release assets and Docker tags");
+	assert.ok(verifyStep?.run, "release-verify: missing verification step");
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "videnoa-release-verify-"));
+	try {
+		const binDir = path.join(tmpDir, "bin");
+		fs.mkdirSync(binDir);
+		fs.writeFileSync(path.join(binDir, "gh"), '#!/bin/sh\nprintf "%s" "$FAKE_RELEASE_LISTING"\n', { mode: 0o755 });
+		fs.writeFileSync(path.join(binDir, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		const version = "1.2.3";
+		const manifests = {
+			linux64: [[`videnoa-linux64-${version}.7z.001`, 2097152000], [`videnoa-linux64-${version}.7z.002`, 123456]],
+			win64: [[`videnoa-win64-${version}.7z.001`, 2097152000], [`videnoa-win64-${version}.7z.002`, 654321]],
+			"controller-linux": [[`videnoa-controller-v${version}-linux-x86_64.tar.gz`, 1111]],
+			"controller-windows": [[`videnoa-controller-v${version}-windows-x86_64.zip`, 2222]],
+		};
+		const published = Object.values(manifests).flat();
+		let runs = 0;
+		const runVerify = (listing, omitManifest = "") => {
+			const runnerTemp = path.join(tmpDir, `runner-${runs++}`);
+			fs.mkdirSync(path.join(runnerTemp, "release-manifest"), { recursive: true });
+			for (const [name, entries] of Object.entries(manifests)) {
+				if (name === omitManifest) continue;
+				fs.writeFileSync(
+					path.join(runnerTemp, "release-manifest", `${name}.txt`),
+					entries.map(([asset, size]) => `${asset} ${size}\n`).join(""),
+				);
+			}
+			return spawnSync("bash", ["-c", verifyStep.run], {
+				encoding: "utf8",
+				env: {
+					...process.env,
+					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+					RUNNER_TEMP: runnerTemp,
+					GITHUB_STEP_SUMMARY: path.join(runnerTemp, "summary.md"),
+					GH_REPO: "owner/videnoa",
+					RELEASE_TAG: `v${version}`,
+					RELEASE_VERSION: version,
+					RELEASE_PUBLISH: "true",
+					FAKE_RELEASE_LISTING: listing.map(([asset, size]) => `${asset} ${size}\n`).join(""),
+				},
+			});
+		};
+		const complete = runVerify(published);
+		assert.equal(complete.status, 0, complete.stderr);
+		for (const [label, listing, omitManifest, expected] of [
+			["missing .7z.002 volume", published.filter(([asset]) => asset !== `videnoa-linux64-${version}.7z.002`), "", /videnoa-linux64-1\.2\.3\.7z\.002/],
+			["truncated .7z.002 volume", published.map(([asset, size]) => [asset, asset === `videnoa-win64-${version}.7z.002` ? size - 1 : size]), "", /videnoa-win64-1\.2\.3\.7z\.002/],
+			["missing manifest", published, "controller-windows", /missing asset manifest 'controller-windows\.txt'/],
+		]) {
+			const run = runVerify(listing, omitManifest);
+			assert.notEqual(run.status, 0, `release-verify accepted a release with a ${label}`);
+			assert.match(run.stderr, expected, label);
+		}
+		console.log("[workflow-contracts][behavioral] release-verify rejects missing or truncated volumes and missing manifests: PASS");
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+for (const [label, job, change, expected] of [
+	["Linux manifest upload removed", "package-linux64", (steps) => steps.filter((step) => step.with?.name !== "release-manifest-linux64"), /package-linux64: must write and upload release-manifest-linux64/],
+	["Windows Controller manifest not written", "package-controller-windows", (steps) => steps.filter((step) => step.name !== "Write release asset manifest"), /package-controller-windows: must write and upload release-manifest-controller-windows/],
+]) {
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	workflow.jobs[job].steps = change(workflow.jobs[job].steps);
+	expectContractFailure(label, () => validateReleaseWorkflow(workflow), expected);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	workflow.jobs["release-verify"].steps = workflow.jobs["release-verify"].steps.filter((step) => !step.uses?.startsWith("actions/download-artifact@"));
+	expectContractFailure("release-verify ignores the asset manifests", () => validateReleaseWorkflow(workflow), /release-verify: must download every release-manifest-\*/);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const gate = workflow.jobs["version-gate"].steps.find((step) => step.id === "gate");
+	gate.run = gate.run.replace("if tag_commit != head_commit:", "if False:");
+	expectContractFailure("version-gate force_publish skips the tag commit check", () => validateReleaseWorkflow(workflow), /version-gate must fail a forced publish/);
+}
+{
+	const workflow = structuredClone(loadWorkflow(releasePath));
+	const tagStep = workflow.jobs["github-release"].steps.find((step) => step.name === "Create and push release tag");
+	tagStep.run = tagStep.run.replaceAll('[[ "$tag_commit" != "$GITHUB_SHA" ]]', "false");
+	expectContractFailure("release tag step reuses a tag at another commit", () => validateReleaseWorkflow(workflow), /Create and push release tag must reuse an existing tag only at GITHUB_SHA/);
+}
+for (const job of ["package-linux64-smoke", "controller-docker-smoke"]) {
+	const workflow = structuredClone(loadWorkflow(unitPath));
+	workflow.jobs[job].if = "${{ github.event_name != 'workflow_call' || inputs.run_packaging_checks }}";
+	expectContractFailure(
+		`${job} ignores run_packaging_checks: false (github.event_name is the caller's event)`,
+		() => validateUnitWorkflow(workflow),
+		new RegExp(`${job}: must run only when`),
+	);
 }
 
 console.log(

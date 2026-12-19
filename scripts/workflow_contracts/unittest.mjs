@@ -55,6 +55,22 @@ export function validateUnitWorkflow(workflow) {
 	for (const [name, contracts] of Object.entries(legacy))
 		requireText(requireJob(jobs, name), name, contracts);
 	validateWindowsArchiveSteps(jobs["package-win64-smoke"], "package-win64-smoke");
+	// In a reusable workflow github.event_name is the caller's event, so only
+	// the input itself can switch packaging off (null on push/pull_request).
+	const packagingGate = expression("toJSON(inputs.run_packaging_checks) != 'false'");
+	for (const name of [
+		"controller-package-linux-smoke",
+		"controller-package-windows-smoke",
+		"controller-docker-smoke",
+		"package-linux64-smoke",
+		"package-win64-smoke",
+		"docker-build-smoke",
+	]) {
+		requireValue(
+			requireJob(jobs, name).if === packagingGate,
+			`${name}: must run only when ${packagingGate}`,
+		);
+	}
 	// Windows runs multi-line steps in pwsh, which reports only the last
 	// command's exit code; bash -eo pipefail stops at the first failing crate.
 	const cargoStep = jobs["rust-tests"].steps.find((step) => step.run?.includes("cargo test --locked -p videnoa-core"));

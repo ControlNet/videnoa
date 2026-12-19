@@ -112,6 +112,19 @@ EOF
     "$PACKAGE_SCRIPT" --source-dir "$temporary/missing-source" --binary-path "$binary" \
     --output-dir "$temporary/out-a" --force
 
+  # Docker tags and release.yaml forbid +build metadata; prerelease starts with '-'.
+  local bad_version
+  for bad_version in 1.2.3+build.4 1.2.3.4; do
+    mkdir -p "$temporary/bad-version-$bad_version"
+    sed "0,/^version = \".*\"$/s//version = \"$bad_version\"/" "$REPO_ROOT/Cargo.toml" \
+      >"$temporary/bad-version-$bad_version/Cargo.toml"
+    cp "$REPO_ROOT/controller.example.toml" "$REPO_ROOT/README-controller.md" "$REPO_ROOT/LICENSE" \
+      "$temporary/bad-version-$bad_version/"
+    assert_fails_with "workspace version is missing or invalid" \
+      "$PACKAGE_SCRIPT" --source-dir "$temporary/bad-version-$bad_version" --binary-path "$binary" \
+      --output-dir "$temporary/out-a" --force
+  done
+
   mkdir -p "$temporary/injected/$ROOT_NAME/models"
   tar -xzf "$archive_a" -C "$temporary/injected"
   printf 'forbidden\n' >"$temporary/injected/$ROOT_NAME/models/model.onnx"

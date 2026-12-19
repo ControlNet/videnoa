@@ -57,7 +57,7 @@ workspace_version() {
   [[ -f "$manifest" ]] || die "missing required file: Cargo.toml"
   local version
   version="$(awk -F '"' '/^version = "/ { print $2; exit }' "$manifest")"
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] \
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
     || die "workspace version is missing or invalid in Cargo.toml"
   printf '%s\n' "$version"
 }

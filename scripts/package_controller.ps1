@@ -61,7 +61,7 @@ function Get-WorkspaceVersion {
         Fail 'workspace version is missing or invalid in Cargo.toml'
     }
     $version = $match.Matches[0].Groups[1].Value
-    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
+    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
         Fail 'workspace version is missing or invalid in Cargo.toml'
     }
     return $version

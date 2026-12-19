@@ -102,8 +102,10 @@ jobs:
               raise SystemExit(f"Version mismatch detected across crates: {versions}")
 
           version = versions["app"]
-          # The version lands in GITHUB_OUTPUT, tags and file names; accept semver only.
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?", version):
+          # The version lands in GITHUB_OUTPUT, Git and Docker tags and file names;
+          # accept semver without +build metadata, as Docker tags and the
+          # Controller packagers do.
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
               raise SystemExit(f"Workspace version is not semver: {version!r}")
           tag = f"v{version}"
 
@@ -113,8 +115,6 @@ jobs:
 
           if git_ref != "refs/heads/master":
               publish = "false"
-          elif force_publish:
-              publish = "true"
           else:
               subprocess.run(
                   ["git", "fetch", "--tags", "--force"],
@@ -123,15 +123,32 @@ jobs:
                   check=False,
                   text=True,
               )
+              # The peeled ref gives the commit an annotated tag points at.
               probe = subprocess.run(
-                  ["git", "ls-remote", "--tags", "--exit-code", "origin", f"refs/tags/{tag}"],
-                  stdout=subprocess.DEVNULL,
+                  ["git", "ls-remote", "--tags", "--exit-code", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+                  stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
                   check=False,
                   text=True,
               )
               if probe.returncode == 0:
-                  publish = "false"
+                  if force_publish:
+                      # A forced publish builds and pushes this commit, so the
+                      # existing tag must already point at it.
+                      remote_refs = {}
+                      for line in probe.stdout.splitlines():
+                          sha, _, ref = line.partition("\t")
+                          remote_refs[ref] = sha
+                      tag_commit = remote_refs.get(f"refs/tags/{tag}^{{}}") or remote_refs.get(f"refs/tags/{tag}")
+                      head_commit = os.environ["GITHUB_SHA"]
+                      if tag_commit != head_commit:
+                          raise SystemExit(
+                              f"Tag {tag} points at {tag_commit}, not {head_commit}; "
+                              "bump the version instead of force-publishing this commit under an existing tag"
+                          )
+                      publish = "true"
+                  else:
+                      publish = "false"
               elif probe.returncode == 2:
                   publish = "true"
               else:
@@ -222,6 +239,29 @@ jobs:
         with:
           name: videnoa-linux64-${{ env.DIST_VERSION }}
           path: ${{ runner.temp }}/${{ env.ARCHIVE_NAME }}*
+
+      - name: Write release asset manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-manifest"
+          cd "$RUNNER_TEMP"
+          shopt -s nullglob
+          assets=("${ARCHIVE_NAME}"*)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No release assets to list in the manifest" >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            printf '%s %s\n' "$asset" "$(stat -c %s "$asset")"
+          done > "$RUNNER_TEMP/release-manifest/linux64.txt"
+          cat "$RUNNER_TEMP/release-manifest/linux64.txt"
+
+      - name: Upload release asset manifest
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-manifest-linux64
+          path: ${{ runner.temp }}/release-manifest/linux64.txt
+          if-no-files-found: error
 
   package-win64:
     name: Package Windows release
@@ -353,6 +393,27 @@ jobs:
           name: videnoa-win64-${{ env.DIST_VERSION }}
           path: ${{ runner.temp }}/${{ env.ARCHIVE_NAME }}*
 
+      - name: Write release asset manifest
+        shell: pwsh
+        run: |
+          $manifestDir = Join-Path $env:RUNNER_TEMP 'release-manifest'
+          New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+          $assets = @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -File | Where-Object { $_.Name.StartsWith($env:ARCHIVE_NAME) } | Sort-Object Name)
+          if ($assets.Count -eq 0) {
+            throw 'No release assets to list in the manifest'
+          }
+          $manifest = Join-Path $manifestDir 'win64.txt'
+          # LF line endings: release-verify reads the manifest with bash.
+          [IO.File]::WriteAllText($manifest, ((($assets | ForEach-Object { "$($_.Name) $($_.Length)" }) -join "`n") + "`n"))
+          Get-Content -LiteralPath $manifest
+
+      - name: Upload release asset manifest
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-manifest-win64
+          path: ${{ runner.temp }}/release-manifest/win64.txt
+          if-no-files-found: error
+
   package-controller-linux:
     name: Package Controller Linux release
     needs: [version-gate, quality-gate]
@@ -379,6 +440,29 @@ jobs:
         with:
           name: videnoa-controller-linux-${{ needs.version-gate.outputs.version }}
           path: ${{ runner.temp }}/controller-linux/${{ env.ARCHIVE_NAME }}
+          if-no-files-found: error
+
+      - name: Write release asset manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-manifest"
+          cd "$RUNNER_TEMP/controller-linux"
+          shopt -s nullglob
+          assets=("${ARCHIVE_NAME}")
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No release assets to list in the manifest" >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            printf '%s %s\n' "$asset" "$(stat -c %s "$asset")"
+          done > "$RUNNER_TEMP/release-manifest/controller-linux.txt"
+          cat "$RUNNER_TEMP/release-manifest/controller-linux.txt"
+
+      - name: Upload release asset manifest
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-manifest-controller-linux
+          path: ${{ runner.temp }}/release-manifest/controller-linux.txt
           if-no-files-found: error
 
   package-controller-windows:
@@ -409,6 +493,27 @@ jobs:
         with:
           name: videnoa-controller-windows-${{ needs.version-gate.outputs.version }}
           path: ${{ runner.temp }}/controller-windows/${{ env.ARCHIVE_NAME }}
+          if-no-files-found: error
+
+      - name: Write release asset manifest
+        shell: pwsh
+        run: |
+          $manifestDir = Join-Path $env:RUNNER_TEMP 'release-manifest'
+          New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+          $assets = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'controller-windows') -File | Where-Object { $_.Name -eq $env:ARCHIVE_NAME } | Sort-Object Name)
+          if ($assets.Count -eq 0) {
+            throw 'No release assets to list in the manifest'
+          }
+          $manifest = Join-Path $manifestDir 'controller-windows.txt'
+          # LF line endings: release-verify reads the manifest with bash.
+          [IO.File]::WriteAllText($manifest, ((($assets | ForEach-Object { "$($_.Name) $($_.Length)" }) -join "`n") + "`n"))
+          Get-Content -LiteralPath $manifest
+
+      - name: Upload release asset manifest
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-manifest-controller-windows
+          path: ${{ runner.temp }}/release-manifest/controller-windows.txt
           if-no-files-found: error
 
   # Both images are built locally before either is pushed, and only after every
@@ -533,12 +638,32 @@ jobs:
           git config user.email "smczx@hotmail.com"
           git fetch --tags --force
 
-          if git ls-remote --tags --exit-code origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "Tag ${RELEASE_TAG} already exists on origin; continuing."
+          # An existing tag is reused only when it already points at this commit;
+          # the peeled ref gives the commit of an annotated tag.
+          remote_status=0
+          remote_refs="$(git ls-remote --tags --exit-code origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")" || remote_status=$?
+          if [[ "$remote_status" -eq 0 ]]; then
+            tag_commit="$(awk -v ref="refs/tags/${RELEASE_TAG}^{}" '$2 == ref { print $1 }' <<<"$remote_refs")"
+            if [[ -z "$tag_commit" ]]; then
+              tag_commit="$(awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref { print $1 }' <<<"$remote_refs")"
+            fi
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag ${RELEASE_TAG} on origin points at ${tag_commit}, not ${GITHUB_SHA}; refusing to publish this commit under it." >&2
+              exit 1
+            fi
+            echo "Tag ${RELEASE_TAG} already exists on origin at ${GITHUB_SHA}; continuing."
             exit 0
+          elif [[ "$remote_status" -ne 2 ]]; then
+            echo "Failed to probe remote tag ${RELEASE_TAG} (git ls-remote exited ${remote_status})" >&2
+            exit 1
           fi
 
-          if git rev-parse "${RELEASE_TAG}" >/dev/null 2>&1; then
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            tag_commit="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "Local tag ${RELEASE_TAG} points at ${tag_commit}, not ${GITHUB_SHA}; refusing to push it." >&2
+              exit 1
+            fi
             echo "Tag ${RELEASE_TAG} already exists locally; continuing."
           else
             git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
@@ -594,6 +719,13 @@ jobs:
       RELEASE_VERSION: ${{ needs.version-gate.outputs.version }}
       RELEASE_PUBLISH: ${{ needs.version-gate.outputs.publish }}
     steps:
+      - name: Download release asset manifests
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-manifest-*
+          path: ${{ runner.temp }}/release-manifest
+          merge-multiple: true
+
       - name: Verify release assets and Docker tags
         run: |
           set -euo pipefail
@@ -604,7 +736,8 @@ jobs:
           expected_win_single="videnoa-win64-${RELEASE_VERSION}.7z"
           expected_controller_linux="videnoa-controller-v${RELEASE_VERSION}-linux-x86_64.tar.gz"
           expected_controller_windows="videnoa-controller-v${RELEASE_VERSION}-windows-x86_64.zip"
-          release_assets="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name')"
+          release_listing="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json assets --jq '.assets[] | "\(.name) \(.size)"')"
+          release_assets="$(cut -d ' ' -f 1 <<<"$release_listing")"
 
           if [[ -z "$release_assets" ]]; then
             echo "Release verification failed: release '$RELEASE_TAG' has no assets" >&2
@@ -631,6 +764,25 @@ jobs:
             exit 1
           fi
 
+          # Every volume each packaging job produced must be published with the same size.
+          for manifest in linux64 win64 controller-linux controller-windows; do
+            manifest_file="$RUNNER_TEMP/release-manifest/${manifest}.txt"
+            if [[ ! -s "$manifest_file" ]]; then
+              echo "Release verification failed: missing asset manifest '${manifest}.txt'" >&2
+              exit 1
+            fi
+            while read -r asset_name asset_size; do
+              if [[ -z "$asset_name" || ! "$asset_size" =~ ^[0-9]+$ ]]; then
+                echo "Release verification failed: malformed line in '${manifest}.txt': '$asset_name $asset_size'" >&2
+                exit 1
+              fi
+              if ! grep -Fxq "$asset_name $asset_size" <<<"$release_listing"; then
+                echo "Release verification failed: '$asset_name' ($asset_size bytes, from ${manifest}.txt) is missing from release '$RELEASE_TAG' or has a different size" >&2
+                exit 1
+              fi
+            done < "$manifest_file"
+          done
+
           docker pull controlnet/videnoa:${RELEASE_VERSION}
           docker pull controlnet/videnoa:latest
           docker pull controlnet/videnoa-controller:${RELEASE_VERSION}
@@ -642,5 +794,5 @@ jobs:
             echo "- publish flag: \`${RELEASE_PUBLISH}\`"
             echo "- result: **verified**"
             echo
-            echo "Checks passed: GitHub release contains Videnoa and Controller assets, and both products' Docker tags are pullable (version + latest)."
+            echo "Checks passed: GitHub release contains every packaged Videnoa and Controller asset at its built size, and both products' Docker tags are pullable (version + latest)."
           } >> "$GITHUB_STEP_SUMMARY"
