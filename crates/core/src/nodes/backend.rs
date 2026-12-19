@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Mutex, Once, OnceLock};
@@ -23,9 +24,10 @@ use ort::{
     value::{DynTensorValueType, DynValue, Tensor},
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-use crate::node::PortDefinition;
+use crate::node::{check_cancelled_rx, PortDefinition};
 use crate::types::{PortData, PortType};
 
 /// Inference backend selection.
@@ -64,6 +66,9 @@ pub struct SessionConfig<'a> {
     pub trt_cache_dir: Option<&'a Path>,
     /// CUDA device the session runs on, for both the TensorRT and CUDA EPs.
     pub device_id: i32,
+    /// The job's cancel signal. Waiting for another session's TensorRT build
+    /// on the same cache entry stops when it fires.
+    pub cancellation: Option<watch::Receiver<bool>>,
 }
 
 /// The engine cache entry of a TensorRT session that was given none. It is a
@@ -244,9 +249,11 @@ pub(crate) fn ort_environment() -> Result<&'static Environment> {
 /// In both cases, if CUDA EP is also unavailable, ORT falls back to CPU.
 pub fn build_session(config: &SessionConfig<'_>) -> Result<Session> {
     let session = match config.backend {
-        InferenceBackend::Tensorrt => open_trt_cache_entry(config.trt_cache_entry(), |entry| {
-            commit_tensorrt_session(config.model_path, config.device_id, entry)
-        })?,
+        InferenceBackend::Tensorrt => {
+            open_trt_cache_entry(config.trt_cache_entry(), &config.cancellation, |entry| {
+                commit_tensorrt_session(config.model_path, config.device_id, entry)
+            })?
+        }
         InferenceBackend::Cuda => {
             if !CUDA::is_available().unwrap_or(false) {
                 warn!("CUDA EP is not available — inference will fall back to CPU");
@@ -525,12 +532,71 @@ pub fn model_trt_cache_dir(
     model_path: &Path,
     identity: TrtCacheIdentity,
     runtime: &TrtRuntimeIdentity,
+    cancellation: &Option<watch::Receiver<bool>>,
 ) -> Result<PathBuf> {
-    let model = std::fs::read(model_path)
-        .with_context(|| format!("failed to read ONNX model: {}", model_path.display()))?;
-    let model_hash = hex::encode(Sha256::digest(model));
+    let model_hash = hash_model_file(model_path, cancellation)?;
     let key = trt_cache_key(identity, &model_hash, runtime);
     Ok(resolve_trt_cache_dir(base_dir, Some(&key)))
+}
+
+/// Largest model file hashed for a cache key, well above the 2 GiB that an
+/// ONNX protobuf can hold without external data.
+const MAX_HASHED_MODEL_BYTES: u64 = 4 << 30;
+
+/// Bytes hashed between two cancellation checks.
+const MODEL_HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// SHA-256 of the regular file `model_path`, in lowercase hex.
+///
+/// A FIFO, device or directory is rejected before anything is read: opening
+/// a FIFO without `O_NONBLOCK` blocks until a writer appears, and a device
+/// such as `/dev/zero` never ends.
+fn hash_model_file(
+    model_path: &Path,
+    cancellation: &Option<watch::Receiver<bool>>,
+) -> Result<String> {
+    check_cancelled_rx(cancellation)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let read_error = || format!("failed to read ONNX model: {}", model_path.display());
+    let mut file = options.open(model_path).with_context(read_error)?;
+    let metadata = file.metadata().with_context(read_error)?;
+    if !metadata.is_file() {
+        bail!("ONNX model is not a regular file: {}", model_path.display());
+    }
+    if metadata.len() > MAX_HASHED_MODEL_BYTES {
+        bail!(
+            "ONNX model is larger than {MAX_HASHED_MODEL_BYTES} bytes: {}",
+            model_path.display()
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0_u8; MODEL_HASH_CHUNK_BYTES];
+    let mut hashed = 0_u64;
+    loop {
+        check_cancelled_rx(cancellation)?;
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).with_context(read_error),
+        };
+        hashed += read as u64;
+        if hashed > MAX_HASHED_MODEL_BYTES {
+            bail!(
+                "ONNX model grew past {MAX_HASHED_MODEL_BYTES} bytes while it was read: {}",
+                model_path.display()
+            );
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Open a session whose TensorRT engine cache is the keyed directory `entry`.
@@ -555,9 +621,10 @@ pub fn model_trt_cache_dir(
 ///   comes from the first run.
 pub(crate) fn open_trt_cache_entry<T>(
     entry: &Path,
+    cancellation: &Option<watch::Receiver<bool>>,
     mut open: impl FnMut(&Path) -> Result<T>,
 ) -> Result<T> {
-    let _lock = lock_trt_cache_entry(entry)?;
+    let _lock = lock_trt_cache_entry(entry, cancellation)?;
     if trt_build_was_interrupted(entry) {
         discard_interrupted_trt_build(entry)?;
     }
@@ -634,6 +701,9 @@ struct TrtCachedSession<S> {
     /// Set by a failed build. The EP may have dropped its engine and read the
     /// cache again, so the next run needs the lock whatever its shapes.
     engine_dropped: bool,
+    /// Stops a wait for the lock of the entry, which another session may hold
+    /// for minutes while it builds.
+    cancellation: Option<watch::Receiver<bool>>,
 }
 
 impl<S> TrtCachedSession<S> {
@@ -642,6 +712,7 @@ impl<S> TrtCachedSession<S> {
             session: Some(session),
             warmed_bounds: None,
             engine_dropped: false,
+            cancellation: None,
         }
     }
 
@@ -666,7 +737,7 @@ impl<S> TrtCachedSession<S> {
             }
         }
 
-        let _lock = lock_trt_cache_entry(entry)?;
+        let _lock = lock_trt_cache_entry(entry, &self.cancellation)?;
         if trt_build_was_interrupted(entry) {
             self.close_session();
             discard_interrupted_trt_build(entry)?;
@@ -680,7 +751,8 @@ impl<S> TrtCachedSession<S> {
         let is_first_run = self.warmed_bounds.is_none();
         let mut files_before = None;
         // A first run with a cached engine normally only loads it. Being
-        // killed then must not cost the engine, so it is not marked.
+        // killed then must not cost the engine, so it is not marked; should
+        // it fail after changing the files, it is marked then.
         if !had_cached_files {
             info!(
                 entry = %entry.display(),
@@ -688,7 +760,9 @@ impl<S> TrtCachedSession<S> {
                 "Building the TensorRT engine for new input shapes (may take several minutes)"
             );
             mark_trt_build(entry)?;
-        } else if !is_first_run {
+        } else if is_first_run {
+            files_before = Some(trt_cache_snapshot(entry)?);
+        } else {
             info!(
                 entry = %entry.display(),
                 ?shapes,
@@ -735,6 +809,15 @@ impl<S> TrtCachedSession<S> {
                 entry = %entry.display(),
                 "A failed TensorRT build changed the engine cache; the next run discards it"
             );
+            if is_first_run {
+                if let Err(error) = mark_trt_build(entry) {
+                    warn!(
+                        entry = %entry.display(),
+                        error = %format!("{error:#}"),
+                        "Failed to mark the changed TensorRT engine cache"
+                    );
+                }
+            }
             return result;
         }
         unmark_trt_build(entry);
@@ -808,10 +891,9 @@ impl ManagedSession {
             device_id: config.device_id,
             cache_entry: config.trt_cache_entry().to_path_buf(),
         });
-        Self {
-            cached: TrtCachedSession::new(SessionWithInput::new(session)),
-            trt,
-        }
+        let mut cached = TrtCachedSession::new(SessionWithInput::new(session));
+        cached.cancellation = config.cancellation.clone();
+        Self { cached, trt }
     }
 
     /// Runs `run` on the session. `shapes` are the shapes of the model inputs.
@@ -901,8 +983,15 @@ fn trt_cache_files(entry: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Whether `entry` holds an engine. A profile alone, left by a build that
+/// stopped before writing its engine, is not a cache to load.
 fn has_trt_cache_files(entry: &Path) -> bool {
-    trt_cache_files(entry).is_ok_and(|files| !files.is_empty())
+    trt_cache_files(entry).is_ok_and(|files| {
+        files.iter().any(|file| {
+            file.extension()
+                .is_some_and(|extension| extension == "engine")
+        })
+    })
 }
 
 /// Name, length and modification time of each engine and profile file.
@@ -969,7 +1058,16 @@ fn discard_interrupted_trt_build(entry: &Path) -> Result<()> {
     std::fs::remove_file(&marker).with_context(|| format!("failed to remove {}", marker.display()))
 }
 
-fn lock_trt_cache_entry(entry: &Path) -> Result<crate::file_lock::FileLock> {
+/// How often a wait for the lock of a cache entry checks for a cancel.
+const TRT_CACHE_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Takes the lock of `entry`, waiting while another session holds it. The
+/// wait, and the moment after the lock is taken, return
+/// [`crate::node::WorkflowCancelled`] once `cancellation` fires.
+fn lock_trt_cache_entry(
+    entry: &Path,
+    cancellation: &Option<watch::Receiver<bool>>,
+) -> Result<crate::file_lock::FileLock> {
     let lock_path = trt_cache_sibling(entry, "lock");
     if let Some(parent) = lock_path
         .parent()
@@ -985,24 +1083,33 @@ fn lock_trt_cache_entry(entry: &Path) -> Result<crate::file_lock::FileLock> {
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("failed to open TRT cache lock: {}", lock_path.display()))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            info!(
-                entry = %entry.display(),
-                "Waiting for another session to finish opening or building this TensorRT engine"
-            );
-            lock.lock().with_context(|| {
-                format!("failed to lock TRT cache entry: {}", lock_path.display())
-            })?;
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            return Err(error).with_context(|| {
-                format!("failed to lock TRT cache entry: {}", lock_path.display())
-            });
+    let mut waiting = false;
+    loop {
+        check_cancelled_rx(cancellation)?;
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !waiting {
+                    waiting = true;
+                    info!(
+                        entry = %entry.display(),
+                        "Waiting for another session to finish opening or building this TensorRT engine"
+                    );
+                }
+                thread::sleep(TRT_CACHE_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| {
+                    format!("failed to lock TRT cache entry: {}", lock_path.display())
+                });
+            }
         }
     }
-    Ok(crate::file_lock::FileLock::new(lock))
+    let lock = crate::file_lock::FileLock::new(lock);
+    // A cancel that came during a long wait stops before a session is
+    // created or a run starts a build.
+    check_cancelled_rx(cancellation)?;
+    Ok(lock)
 }
 
 fn set_aside_trt_cache_entry(entry: &Path) -> Result<()> {
@@ -1241,7 +1348,7 @@ mod tests {
         let entry = temp.path().join("key");
         let mut opened = Vec::new();
 
-        open_trt_cache_entry(&entry, |dir| {
+        open_trt_cache_entry(&entry, &None, |dir| {
             opened.push(dir.to_path_buf());
             assert!(dir.is_dir(), "the entry must exist before the session");
             write_engine(dir, "engine")
@@ -1264,7 +1371,7 @@ mod tests {
         write_engine(&entry, "cached").unwrap();
         let mut opened = Vec::new();
 
-        open_trt_cache_entry(&entry, |dir| {
+        open_trt_cache_entry(&entry, &None, |dir| {
             opened.push(dir.to_path_buf());
             Ok(())
         })
@@ -1281,7 +1388,7 @@ mod tests {
         write_engine(&entry, "stale").unwrap();
         let mut opened = Vec::new();
 
-        open_trt_cache_entry(&entry, |dir| {
+        open_trt_cache_entry(&entry, &None, |dir| {
             opened.push(dir.to_path_buf());
             if std::fs::read_to_string(dir.join("model.engine")).is_ok_and(|e| e == "stale") {
                 anyhow::bail!(
@@ -1312,7 +1419,7 @@ mod tests {
         write_engine(&entry, "stale").unwrap();
         let mut calls = 0;
 
-        open_trt_cache_entry(&entry, |dir| -> Result<()> {
+        open_trt_cache_entry(&entry, &None, |dir| -> Result<()> {
             calls += 1;
             anyhow::bail!(
                 "TensorRT EP could not deserialize engine from cache: {}",
@@ -1332,7 +1439,7 @@ mod tests {
         write_engine(&entry, "cached").unwrap();
         let mut calls = 0;
 
-        let error = open_trt_cache_entry(&entry, |_| -> Result<()> {
+        let error = open_trt_cache_entry(&entry, &None, |_| -> Result<()> {
             calls += 1;
             anyhow::bail!("CUDA out of memory")
         })
@@ -1365,7 +1472,7 @@ mod tests {
             let builds = Arc::clone(&builds);
             let opening = Arc::clone(&opening);
             thread::spawn(move || {
-                open_trt_cache_entry(&entry, |dir| {
+                open_trt_cache_entry(&entry, &None, |dir| {
                     opening.wait();
                     // Hold the lock while the second opener reaches it.
                     thread::sleep(Duration::from_millis(200));
@@ -1374,7 +1481,7 @@ mod tests {
             })
         };
         opening.wait();
-        open_trt_cache_entry(&entry, |dir| open(&builds, dir)).unwrap();
+        open_trt_cache_entry(&entry, &None, |dir| open(&builds, dir)).unwrap();
         first.join().unwrap().unwrap();
 
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1562,7 +1669,7 @@ mod tests {
         let entry = cached_entry(&temp, "eng", 64);
         mark_trt_build(&entry).unwrap();
 
-        open_trt_cache_entry(&entry, |dir| {
+        open_trt_cache_entry(&entry, &None, |dir| {
             assert!(dir.is_dir());
             assert!(!has_trt_cache_files(dir), "the partial engine must be gone");
             Ok(())
@@ -1580,7 +1687,7 @@ mod tests {
         let entry = temp.path().join("key");
         mark_trt_build(&entry).unwrap();
 
-        open_trt_cache_entry(&entry, |_| Ok(())).unwrap();
+        open_trt_cache_entry(&entry, &None, |_| Ok(())).unwrap();
 
         assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
     }
@@ -1726,6 +1833,172 @@ mod tests {
 
         assert_eq!(provider.counts(), (1, 3, 1));
         assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+    }
+
+    #[test]
+    fn profile_without_an_engine_is_built_under_the_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("m_sm80.profile"), "[[64,64],[64,64]]").unwrap();
+        let marker = trt_cache_sibling(&entry, "building");
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+
+        let marked = cached
+            .run(
+                &entry,
+                &[&[1, 3, 64, 64]],
+                |_| Ok(provider.open()),
+                |session| {
+                    provider.run(session, &entry, [64, 64])?;
+                    Ok(marker.exists())
+                },
+            )
+            .unwrap();
+
+        assert!(
+            marked,
+            "a profile alone is no engine: the build must be marked"
+        );
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+        assert!(entry.join("m_sm80.engine").exists());
+    }
+
+    #[test]
+    fn failed_first_run_that_changed_the_cache_is_discarded_at_the_next_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = cached_entry(&temp, "engine", 64);
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+        let fail_first_run = |cached: &mut TrtCachedSession<FakeSession>, write: bool| {
+            cached
+                .run(
+                    &entry,
+                    &[&[1, 3, 64, 64]],
+                    |_| Ok(provider.open()),
+                    |_| -> Result<()> {
+                        if write {
+                            std::fs::write(entry.join("m_sm80.engine"), "partial")?;
+                        }
+                        bail!("CUDA failure 700: an illegal memory access was encountered")
+                    },
+                )
+                .expect_err("the run error must be returned");
+        };
+
+        // A failure that wrote nothing keeps the cached engine as it is.
+        fail_first_run(&mut cached, false);
+        assert_eq!(siblings(&entry), vec!["key", "key.lock"]);
+
+        fail_first_run(&mut cached, true);
+        assert_eq!(siblings(&entry), vec!["key", "key.building", "key.lock"]);
+
+        let session = provider.run_cached(&mut cached, &entry, [64, 64]).unwrap();
+        assert_eq!(session, 1, "the session must be created again");
+        assert_eq!(provider.counts(), (2, 1, 1));
+        let names = siblings(&entry);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("key.broken-"), "{names:?}");
+        assert_eq!(
+            std::fs::read_to_string(entry.join("m_sm80.engine")).unwrap(),
+            "engine"
+        );
+    }
+
+    #[test]
+    fn waiting_for_a_locked_entry_stops_when_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("key");
+        let holder = lock_trt_cache_entry(&entry, &None).unwrap();
+        let (cancel, rx) = watch::channel(false);
+        let cancellation = Some(rx);
+
+        let (waited, error) = thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let started = Instant::now();
+                let error = open_trt_cache_entry(&entry, &cancellation, |_| -> Result<()> {
+                    panic!("no session may be created after a cancel")
+                })
+                .expect_err("the wait must stop");
+                (started.elapsed(), error)
+            });
+            thread::sleep(Duration::from_millis(150));
+            cancel.send(true).unwrap();
+            waiter.join().unwrap()
+        });
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+
+        // Runs of a session stop the same way, before the run starts.
+        let provider = FakeProvider::default();
+        let mut cached = TrtCachedSession::new(provider.open());
+        cached.cancellation = cancellation.clone();
+        let error = provider
+            .run_cached(&mut cached, &entry, [64, 64])
+            .expect_err("a cancelled run must not start");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+        assert_eq!(provider.counts(), (1, 0, 0));
+        drop(holder);
+    }
+
+    #[test]
+    fn model_hash_reads_regular_files_in_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let model = temp.path().join("model.onnx");
+        let bytes: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&model, &bytes).unwrap();
+        assert_eq!(
+            hash_model_file(&model, &None).unwrap(),
+            hex::encode(Sha256::digest(&bytes))
+        );
+
+        let (_cancel, rx) = watch::channel(true);
+        let error = hash_model_file(&model, &Some(rx)).expect_err("cancelled");
+        assert!(crate::node::is_cancellation(&error), "{error:#}");
+    }
+
+    // Unix filesystems keep the file sparse; NTFS would write 4 GiB.
+    #[cfg(unix)]
+    #[test]
+    fn model_hash_rejects_oversized_files_before_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let model = temp.path().join("huge.onnx");
+        // Sparse: no data is written.
+        std::fs::File::create(&model)
+            .unwrap()
+            .set_len(MAX_HASHED_MODEL_BYTES + 1)
+            .unwrap();
+        let error = hash_model_file(&model, &None).expect_err("too large");
+        assert!(error.to_string().contains("larger than"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_hash_rejects_special_files_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("model.fifo");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+
+        for path in [fifo.as_path(), Path::new("/dev/zero"), temp.path()] {
+            let (done, result) = channel();
+            let owned = path.to_path_buf();
+            // A FIFO without a writer blocks a plain open forever.
+            thread::spawn(move || {
+                let _ = done.send(hash_model_file(&owned, &None));
+            });
+            let error = result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("hashing {} blocked", path.display()))
+                .expect_err("a special file must be rejected");
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{}: {error:#}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -1990,6 +2263,7 @@ mod tests {
             backend: &InferenceBackend::Tensorrt,
             trt_cache_dir: None,
             device_id: 0,
+            cancellation: None,
         };
         assert_eq!(config.trt_cache_entry(), Path::new("trt_cache/unkeyed"));
     }
@@ -2005,6 +2279,7 @@ mod tests {
             backend: &InferenceBackend::Tensorrt,
             trt_cache_dir: Some(&entry),
             device_id: 0,
+            cancellation: None,
         };
         let shape = [1_usize, 7, 64, 64];
         let infer = |session: &mut ManagedSession| {
@@ -2078,11 +2353,11 @@ mod tests {
             tile: None,
         };
         let runtime = runtime("100900", "a83fc4d58c");
-        let baseline = model_trt_cache_dir(&base, &model_a, baseline_identity, &runtime)
+        let baseline = model_trt_cache_dir(&base, &model_a, baseline_identity, &runtime, &None)
             .expect("resolve baseline namespace");
-        let same = model_trt_cache_dir(&base, &model_a, baseline_identity, &runtime)
+        let same = model_trt_cache_dir(&base, &model_a, baseline_identity, &runtime, &None)
             .expect("resolve matching namespace");
-        let other_model = model_trt_cache_dir(&base, &model_b, baseline_identity, &runtime)
+        let other_model = model_trt_cache_dir(&base, &model_b, baseline_identity, &runtime, &None)
             .expect("resolve model namespace");
         let other_device = model_trt_cache_dir(
             &base,
@@ -2092,6 +2367,7 @@ mod tests {
                 ..baseline_identity
             },
             &runtime,
+            &None,
         )
         .expect("resolve device namespace");
         let other_shape = model_trt_cache_dir(
@@ -2103,6 +2379,7 @@ mod tests {
                 ..baseline_identity
             },
             &runtime,
+            &None,
         )
         .expect("resolve shape namespace");
 
@@ -2137,6 +2414,7 @@ mod tests {
             backend: &InferenceBackend::Tensorrt,
             trt_cache_dir: Some(trt_cache_dir.as_path()),
             device_id: 0,
+            cancellation: None,
         };
         assert_eq!(config.backend, &InferenceBackend::Tensorrt);
         assert_eq!(config.trt_cache_dir.unwrap(), trt_cache_dir.as_path());

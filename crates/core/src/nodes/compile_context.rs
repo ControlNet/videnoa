@@ -25,7 +25,10 @@ use crate::nodes::frame_interpolation::{
 use crate::nodes::rescale::rescaled_dimensions;
 use crate::nodes::resize::ResizeAlgorithm;
 use crate::nodes::super_res::{SuperResNode, SuperResOutputMode, SuperResPostprocess};
-use crate::nodes::video_input::{extract_metadata, fps_to_rational, run_ffprobe, VideoDecoder};
+use crate::nodes::video_input::{
+    ensure_regular_file, extract_metadata, fps_to_rational, run_ffprobe_unless_cancelled,
+    VideoDecoder, JOB_PROBE_TIMEOUT,
+};
 use crate::nodes::video_output::{
     compatible_pixel_format, default_pixel_format_for_codec, optional_positive_dimension,
     EncoderConfig, OutputScale, VideoEncoder,
@@ -576,7 +579,17 @@ impl VideoCompileContext {
         let runtime = self
             .trt_runtime
             .get_or_init(|| TrtRuntimeIdentity::current().clone());
-        model_trt_cache_dir(&self.trt_cache_dir, model_path, identity, runtime).map(Some)
+        // Hashing reads the whole model, which can be slow on network storage.
+        let cancellation = self.cancellation.borrow().clone();
+        crate::node::check_cancelled_rx(&cancellation)?;
+        model_trt_cache_dir(
+            &self.trt_cache_dir,
+            model_path,
+            identity,
+            runtime,
+            &cancellation,
+        )
+        .map(Some)
     }
 
     fn create_superres_stages(
@@ -869,13 +882,20 @@ impl CompileContext for VideoCompileContext {
             None => bail!("VideoInput output 'source_path' is missing"),
         };
 
-        let probe = run_ffprobe(&source_path).context("failed to probe input video")?;
+        ensure_regular_file(&source_path)?;
+        let cancellation = self.cancellation.borrow().clone();
+        let probe = run_ffprobe_unless_cancelled(&source_path, JOB_PROBE_TIMEOUT, &cancellation)
+            .context("failed to probe input video")?;
         let (video_info, _metadata) =
             extract_metadata(&probe, &source_path).context("failed to parse input metadata")?;
 
         let (fps_num, fps_den) = fps_to_rational(video_info.fps);
-        let total_frames =
-            estimate_total_frames(&source_path, video_info.stream_index, video_info.fps);
+        let total_frames = estimate_total_frames(
+            &source_path,
+            video_info.stream_index,
+            video_info.fps,
+            &cancellation,
+        )?;
 
         let mut decoder = VideoDecoder::new(&source_path, &video_info, Some("none"))
             .context("failed to create video decoder")?;
@@ -1360,14 +1380,35 @@ fn total_frames_probe_args(stream_index: usize) -> Vec<String> {
     .to_vec()
 }
 
-fn estimate_total_frames(input: &Path, stream_index: usize, fps: f64) -> Option<u64> {
+/// The frame count FFprobe reports for the stream, `None` when it reports
+/// none or fails. Only a cancel is an error: the job then stops here instead
+/// of starting the decoder.
+fn estimate_total_frames(
+    input: &Path,
+    stream_index: usize,
+    fps: f64,
+    cancellation: &Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<u64>> {
+    crate::node::check_cancelled_rx(cancellation)?;
     let mut command = crate::runtime::command_for("ffprobe");
     command
         .args(total_frames_probe_args(stream_index))
         .arg(&*crate::subprocess::positional_path(input));
-    let output = crate::subprocess::child_output(command).ok()?;
+    let output = crate::subprocess::child_output_with_timeout_unless(
+        command,
+        None,
+        JOB_PROBE_TIMEOUT,
+        &|| crate::node::check_cancelled_rx(cancellation).is_err(),
+    );
+    crate::node::check_cancelled_rx(cancellation)?;
+    Ok(output
+        .ok()
+        .filter(|output| output.status.is_some())
+        .and_then(|output| frame_count_from_probe(&output.stdout, fps)))
+}
 
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+fn frame_count_from_probe(stdout: &[u8], fps: f64) -> Option<u64> {
+    let json: serde_json::Value = serde_json::from_slice(stdout).ok()?;
 
     // Try stream-level nb_frames first (MP4/AVI usually have this).
     if let Some(stream) = json

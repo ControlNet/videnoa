@@ -755,8 +755,22 @@ fn mux_with_mkvmerge(
     };
     // Both pipes are drained while mkvmerge runs, so its progress output
     // cannot fill a pipe and stall it.
-    let stdout = read_to_end_on_thread(child.stdout.take().expect("stdout is piped"));
-    let stderr = read_to_end_on_thread(child.stderr.take().expect("stderr is piped"));
+    let readers =
+        read_to_end_on_thread(child.stdout.take().expect("stdout is piped")).and_then(|stdout| {
+            read_to_end_on_thread(child.stderr.take().expect("stderr is piped"))
+                .map(|stderr| (stdout, stderr))
+        });
+    let (stdout, stderr) = match readers {
+        Ok(readers) => readers,
+        Err(error) => {
+            // Dropping the child kills and reaps it before its input is kept.
+            drop(child);
+            bail!(
+                "failed to read mkvmerge output: {error}; the encoded video {}",
+                keep_encoded_video(video_only)
+            )
+        }
+    };
     // A mux from slow storage can take minutes: a cancel stops it.
     let waited = wait_unless(&mut child, cancelled);
     let read = |reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>| {

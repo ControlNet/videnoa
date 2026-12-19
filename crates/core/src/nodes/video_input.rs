@@ -10,8 +10,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use tracing::{debug, warn};
 
 use crate::frame_pool::FramePool;
-use crate::node::{ExecutionContext, Node, PortDefinition};
-use crate::subprocess::{child_output, child_output_with_timeout, spawn_child, TrackedChild};
+use crate::node::{check_cancelled_rx, ExecutionContext, Node, PortDefinition};
+use crate::subprocess::{
+    child_output, child_output_with_timeout, child_output_with_timeout_unless, spawn_child,
+    TrackedChild,
+};
 use crate::types::{Chapter, Frame, MediaMetadata, PortData, PortType, StreamInfo};
 // ffprobe JSON model (serde)
 // ---------------------------------------------------------------------------
@@ -264,16 +267,50 @@ const FFPROBE_ARGS: [&str; 7] = [
     "-show_chapters",
 ];
 
+/// Longest a job waits for FFprobe on its input. FFprobe reads little, but
+/// on a stalled network share it can hang.
+pub(crate) const JOB_PROBE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// [`run_ffprobe`], killed when it does not finish within `timeout`.
 pub(crate) fn run_ffprobe_within(path: &Path, timeout: Duration) -> Result<FfprobeOutput> {
+    run_ffprobe_unless_cancelled(path, timeout, &None)
+}
+
+/// [`run_ffprobe_within`] that also kills FFprobe, and returns
+/// [`crate::node::WorkflowCancelled`], as soon as `cancellation` fires.
+pub(crate) fn run_ffprobe_unless_cancelled(
+    path: &Path,
+    timeout: Duration,
+    cancellation: &Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<FfprobeOutput> {
+    check_cancelled_rx(cancellation)?;
     let mut command = crate::runtime::command_for("ffprobe");
     command
         .args(FFPROBE_ARGS)
         .arg(&*crate::subprocess::positional_path(path));
-    let output = child_output_with_timeout(command, None, timeout)
-        .context("failed to execute ffprobe — is FFmpeg installed?")?;
+    let output = child_output_with_timeout_unless(command, None, timeout, &|| {
+        check_cancelled_rx(cancellation).is_err()
+    })
+    .context("failed to execute ffprobe — is FFmpeg installed?")?;
+    check_cancelled_rx(cancellation)?;
     output.check("ffprobe")?;
     serde_json::from_slice(&output.stdout).context("failed to parse ffprobe JSON output")
+}
+
+/// Fails unless `path` is, or links to, a regular file. FFmpeg blocks
+/// forever opening a FIFO without a writer, and a device or a directory is
+/// no video.
+pub(crate) fn ensure_regular_file(path: &Path) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => bail!("input is not a regular file: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("input file does not exist: {}", path.display())
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read input file: {}", path.display()))
+        }
+    }
 }
 
 pub fn run_ffprobe(path: &Path) -> Result<FfprobeOutput> {
@@ -510,19 +547,17 @@ impl Node for VideoInputNode {
     fn execute(
         &mut self,
         inputs: &HashMap<String, PortData>,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
         let path = match inputs.get("path") {
             Some(PortData::Path(p)) => p.clone(),
             _ => bail!("missing or invalid 'path' input (expected Path)"),
         };
 
-        if !path.exists() {
-            bail!("input file does not exist: {}", path.display());
-        }
+        ensure_regular_file(&path)?;
 
         debug!(path = %path.display(), "running ffprobe");
-        let probe = run_ffprobe(&path)?;
+        let probe = run_ffprobe_unless_cancelled(&path, JOB_PROBE_TIMEOUT, &ctx.cancellation)?;
         let (_video_info, metadata) = extract_metadata(&probe, &path)?;
 
         debug!(
@@ -2295,5 +2330,77 @@ pub(crate) mod tests {
 
     fn test_mp3_path() -> PathBuf {
         std::env::temp_dir().join("test.mp3")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(dir: &Path) -> PathBuf {
+        let fifo = dir.join("input.mkv");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fifo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_input_rejects_a_fifo_or_directory_without_probing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = make_fifo(temp.path());
+        for path in [fifo, temp.path().to_path_buf()] {
+            let inputs = HashMap::from([("path".to_string(), PortData::Path(path.clone()))]);
+            let err = VideoInputNode::new(&HashMap::new())
+                .unwrap()
+                .execute(&inputs, &ExecutionContext::default())
+                .err()
+                .expect("a special file must be rejected");
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "{}: {err:#}",
+                path.display()
+            );
+        }
+
+        let missing = temp.path().join("missing.mkv");
+        let err = ensure_regular_file(&missing).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err:#}");
+    }
+
+    #[test]
+    fn cancelled_probe_starts_no_ffprobe() {
+        let (_cancel, rx) = tokio::sync::watch::channel(true);
+        let err = run_ffprobe_unless_cancelled(
+            Path::new("unused.mkv"),
+            Duration::from_secs(5),
+            &Some(rx),
+        )
+        .unwrap_err();
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires ffprobe"]
+    fn probe_blocked_on_a_fifo_is_killed_when_the_job_is_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = make_fifo(temp.path());
+        let (cancel, rx) = tokio::sync::watch::channel(false);
+        let (done, result) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        thread::spawn(move || {
+            // FFprobe blocks opening a FIFO that has no writer.
+            let _ = done.send(run_ffprobe_unless_cancelled(
+                &fifo,
+                Duration::from_secs(60),
+                &Some(rx),
+            ));
+        });
+        thread::sleep(Duration::from_millis(300));
+        cancel.send(true).unwrap();
+        let err = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the probe must stop on cancel")
+            .unwrap_err();
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

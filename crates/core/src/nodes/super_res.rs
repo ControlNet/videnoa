@@ -687,7 +687,7 @@ impl Node for SuperResNode {
     fn execute(
         &mut self,
         inputs: &HashMap<String, PortData>,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
         let model_path = match inputs.get("model_path") {
             Some(PortData::Path(p)) => p.clone(),
@@ -746,6 +746,7 @@ impl Node for SuperResNode {
             backend: &self.backend,
             trt_cache_dir: self.trt_cache_dir.as_deref(),
             device_id: self.device_id,
+            cancellation: ctx.cancellation.clone(),
         };
 
         let session = build_session(&config)?;
