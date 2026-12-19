@@ -41,7 +41,7 @@ impl ResizeAlgorithm {
 pub(crate) const MAX_RESIZED_SIDE: u32 = 16384;
 
 /// Reads the positive `key` dimension, at most [`MAX_RESIZED_SIDE`].
-fn read_dimension(inputs: &HashMap<String, PortData>, key: &str) -> Result<u32> {
+pub(crate) fn read_dimension(inputs: &HashMap<String, PortData>, key: &str) -> Result<u32> {
     match inputs.get(key) {
         Some(PortData::Int(value)) => {
             if *value <= 0 {

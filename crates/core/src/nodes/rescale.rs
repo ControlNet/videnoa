@@ -94,14 +94,6 @@ impl FrameProcessor for RescaleNode {
                     bail!("RescaleNode only supports 8-bit RGB frames, got {bit_depth}-bit");
                 }
 
-                let expected_len = in_w as usize * in_h as usize * 3;
-                if data.len() != expected_len {
-                    bail!(
-                        "Frame data length mismatch: expected {expected_len}, got {}",
-                        data.len()
-                    );
-                }
-
                 let (out_width, out_height) = rescaled_dimensions(in_w, in_h, self.scale_factor)?;
 
                 let out_data = super::resize::resize_rgb24(

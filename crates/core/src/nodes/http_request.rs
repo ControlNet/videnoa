@@ -199,21 +199,24 @@ impl Node for HttpRequestNode {
         // hop, so custom headers such as an API key would reach any host the
         // server redirects to. With custom headers, such a redirect is
         // returned to the workflow instead of followed.
-        // A 307 or 308 resends the body, which may hold secrets too, so
-        // such a redirect with a body also stays on its origin. A 303 turns
-        // the request into a body-less GET and is still followed.
+        // A redirect that resends the body, which may hold secrets too, also
+        // stays on its origin. reqwest drops the body only on a 303, and on a
+        // 301 or 302 of a POST; a 307 or 308, and a 301 or 302 of any other
+        // method, send it again.
         let custom_headers = !headers.is_empty();
         let has_body = !body.is_empty();
+        let drops_body_on_301_302 = method == Method::POST;
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             policy_tracker.mark_redirected();
             let leaves_origin = attempt.previous().first().is_some_and(|origin| {
                 !crate::jellyfin::is_same_origin_or_https_upgrade(origin, attempt.url())
             });
             let resends_body = has_body
-                && matches!(
-                    attempt.status(),
-                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-                );
+                && match attempt.status() {
+                    StatusCode::SEE_OTHER => false,
+                    StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => !drops_body_on_301_302,
+                    _ => true,
+                };
             if leaves_origin && (custom_headers || resends_body) {
                 return attempt.stop();
             }
@@ -1328,68 +1331,80 @@ mod tests {
         assert!(!expect_bool(&outputs, "ok"));
     }
 
-    #[test]
-    fn test_http_request_does_not_follow_cross_origin_307_or_308_with_a_body() {
-        for (status_line, code) in [
-            ("307 Temporary Redirect", 307),
-            ("308 Permanent Redirect", 308),
-        ] {
-            let (other_url, other_stop, other_server) =
-                spawn_redirect_origin_server("200 OK", "/".to_string());
-            let (origin_url, stop, origin_server) =
-                spawn_redirect_origin_server(status_line, format!("{other_url}/"));
-
-            let inputs = HashMap::from([
-                ("method".to_string(), PortData::Str("POST".to_string())),
-                ("url".to_string(), PortData::Str(format!("{origin_url}/x"))),
-                (
-                    "body".to_string(),
-                    PortData::Str("token=s3cr3t".to_string()),
-                ),
-                ("max_retries".to_string(), PortData::Int(0)),
-            ]);
-
-            let outputs =
-                run_node_with_inputs(inputs).expect("the redirect is reported, not followed");
-            let origin_requests = stop_recording_server(stop, origin_server);
-            let other_requests = stop_recording_server(other_stop, other_server);
-
-            assert_eq!(origin_requests.len(), 1, "{status_line}");
-            assert!(
-                other_requests.is_empty(),
-                "{status_line}: the body must not reach another origin: {other_requests:?}"
-            );
-            assert_eq!(expect_int(&outputs, "status_code"), code);
-        }
-    }
-
-    #[test]
-    fn test_http_request_cross_origin_redirect_without_a_body_or_headers_is_followed() {
+    /// Sends `method` with `body` to an origin that answers `status_line`
+    /// with a redirect to another origin. Returns the status the node
+    /// reported and the requests the other origin received.
+    fn cross_origin_redirect(
+        method: &str,
+        body: &str,
+        status_line: &'static str,
+    ) -> (i64, Vec<String>) {
         let (other_url, other_stop, other_server) =
             spawn_redirect_origin_server("200 OK", "/".to_string());
         let (origin_url, stop, origin_server) =
-            spawn_redirect_origin_server("307 Temporary Redirect", format!("{other_url}/next"));
+            spawn_redirect_origin_server(status_line, format!("{other_url}/next"));
 
-        let inputs = HashMap::from([
-            ("method".to_string(), PortData::Str("GET".to_string())),
+        let mut inputs = HashMap::from([
+            ("method".to_string(), PortData::Str(method.to_string())),
             (
                 "url".to_string(),
                 PortData::Str(format!("{origin_url}/x?signature=s3cr3t")),
             ),
             ("max_retries".to_string(), PortData::Int(0)),
         ]);
+        if !body.is_empty() {
+            inputs.insert("body".to_string(), PortData::Str(body.to_string()));
+        }
 
-        let outputs = run_node_with_inputs(inputs).expect("the redirect is followed");
+        let outputs = run_node_with_inputs(inputs)
+            .unwrap_or_else(|error| panic!("{method} {status_line}: {error:#}"));
         stop_recording_server(stop, origin_server);
         let other_requests = stop_recording_server(other_stop, other_server);
+        (expect_int(&outputs, "status_code"), other_requests)
+    }
 
-        assert_eq!(expect_int(&outputs, "status_code"), 200);
-        assert_eq!(other_requests.len(), 1);
-        assert!(
-            !other_requests[0].to_ascii_lowercase().contains("referer"),
-            "the signed URL must not leak as Referer: {}",
-            other_requests[0]
-        );
+    #[test]
+    fn test_http_request_does_not_resend_a_body_to_another_origin() {
+        for (method, status_line, code) in [
+            ("PUT", "301 Moved Permanently", 301),
+            ("PUT", "302 Found", 302),
+            ("PATCH", "302 Found", 302),
+            ("POST", "307 Temporary Redirect", 307),
+            ("POST", "308 Permanent Redirect", 308),
+            ("PUT", "308 Permanent Redirect", 308),
+        ] {
+            let (status, other_requests) =
+                cross_origin_redirect(method, "token=s3cr3t", status_line);
+            assert_eq!(status, code, "{method} {status_line}");
+            assert!(
+                other_requests.is_empty(),
+                "{method} {status_line}: the body must not reach another origin: {other_requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_request_follows_cross_origin_redirects_that_drop_the_body() {
+        for (method, body, status_line) in [
+            ("POST", "token=s3cr3t", "302 Found"),
+            ("POST", "token=s3cr3t", "303 See Other"),
+            ("GET", "", "301 Moved Permanently"),
+            ("GET", "", "302 Found"),
+            ("GET", "", "307 Temporary Redirect"),
+        ] {
+            let (status, other_requests) = cross_origin_redirect(method, body, status_line);
+            assert_eq!(status, 200, "{method} {status_line}");
+            assert_eq!(other_requests.len(), 1, "{method} {status_line}");
+            let request = &other_requests[0];
+            assert!(
+                request.starts_with("GET /next HTTP/1.1\r\n"),
+                "{method} {status_line}: {request}"
+            );
+            assert!(
+                !request.contains("s3cr3t"),
+                "{method} {status_line}: neither the body nor the signed URL may follow: {request}"
+            );
+        }
     }
 
     #[test]

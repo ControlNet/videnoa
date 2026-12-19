@@ -164,7 +164,8 @@ impl StreamEncoder {
         let stderr = child.stderr.take().expect("stderr should be piped");
         let stderr = StderrTail::spawn(stderr, |line| {
             debug!(target: "ffmpeg_stream_stderr", "{line}");
-        });
+        })
+        .context("failed to read ffmpeg stderr")?;
 
         info!(
             url = %config.url,

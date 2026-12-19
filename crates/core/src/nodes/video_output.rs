@@ -367,7 +367,10 @@ impl EncoderConfig {
         let stderr = child.stderr.take().expect("stderr should be piped");
         let mut stderr_tail = StderrTail::spawn(stderr, |line| {
             debug!(target: "ffmpeg_nvenc_probe_stderr", "{line}");
-        });
+        })
+        .map_err(|error| {
+            self.nvenc_probe_error(&format!("failed to read FFmpeg probe output: {error}"))
+        })?;
 
         let status = wait_or_kill(&mut child, timeout).map_err(|error| {
             self.nvenc_probe_error(&format!("failed to wait for FFmpeg probe: {error}"))
@@ -903,7 +906,8 @@ impl VideoEncoder {
         let stderr = child.stderr.take().expect("stderr should be piped");
         let stderr = StderrTail::spawn(stderr, |line| {
             debug!(target: "ffmpeg_encode_stderr", "{line}");
-        });
+        })
+        .context("failed to read ffmpeg stderr")?;
 
         let (output_width, output_height) = config.output_dimensions();
         debug!(

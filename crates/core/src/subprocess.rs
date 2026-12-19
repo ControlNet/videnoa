@@ -511,34 +511,41 @@ pub(crate) struct StderrTail {
 }
 
 impl StderrTail {
-    pub(crate) fn spawn(stderr: ChildStderr, log: impl Fn(&str) + Send + 'static) -> Self {
-        let handle = thread::spawn(move || {
-            let mut tail: VecDeque<String> = VecDeque::new();
-            let mut tail_bytes = 0_usize;
-            for line in BufReader::new(stderr).lines() {
-                let line = match line {
-                    Ok(line) => line,
-                    Err(error) => {
-                        log(&format!("read error: {error}"));
-                        break;
+    /// Starts the reader. Fails, instead of panicking, when the thread cannot
+    /// be started.
+    pub(crate) fn spawn(
+        stderr: ChildStderr,
+        log: impl Fn(&str) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let handle = thread::Builder::new()
+            .name("videnoa-stderr-tail".into())
+            .spawn(move || {
+                let mut tail: VecDeque<String> = VecDeque::new();
+                let mut tail_bytes = 0_usize;
+                for line in BufReader::new(stderr).lines() {
+                    let line = match line {
+                        Ok(line) => line,
+                        Err(error) => {
+                            log(&format!("read error: {error}"));
+                            break;
+                        }
+                    };
+                    if line.is_empty() {
+                        continue;
                     }
-                };
-                if line.is_empty() {
-                    continue;
+                    log(&line);
+                    // Count the newline that joins lines back together.
+                    tail_bytes += line.len() + 1;
+                    tail.push_back(line);
+                    while tail_bytes > STDERR_TAIL_BYTES && tail.len() > 1 {
+                        tail_bytes -= tail.pop_front().map_or(0, |dropped| dropped.len() + 1);
+                    }
                 }
-                log(&line);
-                // Count the newline that joins lines back together.
-                tail_bytes += line.len() + 1;
-                tail.push_back(line);
-                while tail_bytes > STDERR_TAIL_BYTES && tail.len() > 1 {
-                    tail_bytes -= tail.pop_front().map_or(0, |dropped| dropped.len() + 1);
-                }
-            }
-            tail.into_iter().collect::<Vec<_>>().join("\n")
-        });
-        Self {
+                tail.into_iter().collect::<Vec<_>>().join("\n")
+            })?;
+        Ok(Self {
             handle: Some(handle),
-        }
+        })
     }
 
     /// A tail with no reader, for tests whose child has no stderr pipe.
@@ -706,21 +713,24 @@ fn collect_with_timeout(
     timeout: Duration,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<TimedOutput> {
+    // When a helper thread cannot start, returning drops the child, which
+    // kills and reaps it; that closes the pipes, so the helpers already
+    // started finish too.
     let writer = match (stdin, child.stdin.take()) {
-        (Some(data), Some(mut pipe)) => Some(thread::spawn(move || {
-            // Dropping the pipe afterwards signals EOF.
-            pipe.write_all(&data)
-        })),
+        (Some(data), Some(mut pipe)) => Some(
+            thread::Builder::new()
+                .name("videnoa-pipe-writer".into())
+                .spawn(move || {
+                    // Dropping the pipe afterwards signals EOF.
+                    pipe.write_all(&data)
+                })?,
+        ),
         _ => None,
     };
-    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
-    let reader = thread::spawn(move || {
-        let mut stdout = Vec::new();
-        stdout_pipe.read_to_end(&mut stdout).map(|_| stdout)
-    });
+    let reader = read_to_end_on_thread(child.stdout.take().expect("stdout is piped"))?;
     let mut stderr = StderrTail::spawn(child.stderr.take().expect("stderr is piped"), |line| {
         tracing::debug!(target: "ffmpeg_subprocess_stderr", "{line}");
-    });
+    })?;
 
     let deadline = Instant::now() + timeout;
     let status = wait_unless(&mut child, &|| stop() || Instant::now() >= deadline)?;
@@ -806,7 +816,8 @@ mod tests {
         let sink = Arc::clone(&logged);
         let mut tail = StderrTail::spawn(child.stderr.take().unwrap(), move |line| {
             sink.lock().unwrap().push(line.to_string());
-        });
+        })
+        .unwrap();
         child.wait().unwrap();
 
         let tail = tail.join();
@@ -1120,6 +1131,55 @@ mod tests {
             stdout.contains("HELPER_DONE"),
             "{name} did not run: {stdout}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_without_threads_left_fails_and_reaps_the_child() {
+        run_helper("helper_collects_output_without_threads");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_collects_output_without_threads() {
+        if !running_as_helper("helper_collects_output_without_threads") {
+            return;
+        }
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root is exempt from RLIMIT_NPROC, so no thread start fails.
+            println!("HELPER_DONE");
+            return;
+        }
+        let mut command = sh("exec sleep 60");
+        pipe_all(&mut command, true);
+        let child = spawn_child(command).unwrap();
+        let pid = child.id();
+
+        // From now on this user may not start another task, so every helper
+        // thread fails to start with EAGAIN.
+        // SAFETY: an all-zero rlimit is a valid value for getrlimit to fill.
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `limit` is a valid, writable rlimit.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) },
+            0
+        );
+        limit.rlim_cur = 1;
+        // SAFETY: lowers only the soft limit, which needs no privilege.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) }, 0);
+
+        let result =
+            collect_with_timeout(child, Some(vec![0; 16]), Duration::from_secs(60), &|| false);
+        let error = result.err().expect("no helper thread can start");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN), "{error}");
+        assert!(!is_running(pid), "the child still runs");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the child was not reaped"
+        );
+        assert!(!active_children().contains(&pid));
+        println!("HELPER_DONE");
     }
 
     #[cfg(unix)]

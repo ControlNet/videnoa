@@ -23,7 +23,7 @@ use crate::nodes::frame_interpolation::{
     read_multiplier, FrameInterpolationNode, FrameInterpolationPostprocess, ModelFormat,
 };
 use crate::nodes::rescale::rescaled_dimensions;
-use crate::nodes::resize::ResizeAlgorithm;
+use crate::nodes::resize::{read_dimension as read_resize_dimension, ResizeAlgorithm};
 use crate::nodes::super_res::{SuperResNode, SuperResOutputMode, SuperResPostprocess};
 use crate::nodes::video_input::{
     ensure_regular_file, extract_metadata, fps_to_rational, run_ffprobe_unless_cancelled,
@@ -447,8 +447,8 @@ impl VideoCompileContext {
 
         let (width, height) = if node_type == "Resize" {
             (
-                read_required_positive_u32(inputs, "width")?,
-                read_required_positive_u32(inputs, "height")?,
+                read_resize_dimension(inputs, "width")?,
+                read_resize_dimension(inputs, "height")?,
             )
         } else {
             let scale_factor = match inputs.get("scale_factor") {
@@ -1310,19 +1310,6 @@ fn read_positive_u32(inputs: &HashMap<String, PortData>, key: &str, default: u32
     }
 }
 
-fn read_required_positive_u32(inputs: &HashMap<String, PortData>, key: &str) -> Result<u32> {
-    match inputs.get(key) {
-        Some(PortData::Int(value)) => {
-            if *value <= 0 {
-                bail!("{key} must be positive, got {value}");
-            }
-            u32::try_from(*value).with_context(|| format!("{key} is too large: {value}"))
-        }
-        Some(_) => bail!("{key} must be Int"),
-        None => bail!("{key} is required"),
-    }
-}
-
 fn should_use_superres_micro_stages(is_fp16_model: bool, tile_size: u32) -> bool {
     is_fp16_model && tile_size == 0
 }
@@ -1701,6 +1688,33 @@ mod tests {
             .err()
             .expect("multiplier 17 must be rejected");
         assert!(err.to_string().contains("<= 16"), "{err:#}");
+    }
+
+    #[test]
+    fn compiled_resize_enforces_the_side_limit_of_the_resize_node() {
+        let context = context_with_output(1920, 1080);
+        for (width, height) in [(16385, 720), (1280, 1 << 20)] {
+            let inputs = HashMap::from([
+                ("width".to_string(), PortData::Int(width)),
+                ("height".to_string(), PortData::Int(height)),
+            ]);
+            let err = context
+                .create_stages(Box::new(ResizeNode::new()), &inputs, false)
+                .err()
+                .expect("an oversized Resize must be rejected");
+            assert!(
+                err.to_string().contains("16384"),
+                "{width}x{height}: {err:#}"
+            );
+        }
+
+        let inputs = HashMap::from([
+            ("width".to_string(), PortData::Int(16384)),
+            ("height".to_string(), PortData::Int(16384)),
+        ]);
+        context
+            .create_stages(Box::new(ResizeNode::new()), &inputs, false)
+            .expect("the side limit itself is allowed");
     }
 
     #[test]

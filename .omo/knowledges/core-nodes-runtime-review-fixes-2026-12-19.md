@@ -11,11 +11,12 @@ Branch `fix/review-core-nodes-runtime`, 14 findings from the wave 1 review of co
 - Model hashing for cache keys opens with `O_NONBLOCK` on Unix, rejects anything that is not a regular file, caps the size at 4 GiB and reads in 64 KiB chunks.
 - Job probes call `ensure_regular_file`, then `run_ffprobe_unless_cancelled` with `JOB_PROBE_TIMEOUT` (300 s). `estimate_total_frames` returns `Result<Option<_>>` so a cancel stops the job before the decoder starts.
 - Dropping a running `TrackedChild` kills its process group under the `ACTIVE_CHILDREN` lock and reaps it. Untracked children rely on `Child` caching a reaped status, so a reaped PID is never signalled.
-- `read_to_end_on_thread` returns `io::Result`. On error the caller drops the child, which kills and reaps it.
+- No helper thread of a child panics when it cannot start. `read_to_end_on_thread` and `StderrTail::spawn` return `io::Result`, and `collect_with_timeout` starts its stdin writer through `thread::Builder`. On error the caller drops the child, which kills and reaps it. The test `output_without_threads_left_fails_and_reaps_the_child` forces EAGAIN in a helper process by lowering the soft `RLIMIT_NPROC`. Root is exempt, so the test skips under root.
 - The Linux spawner keeps its sender in a `Mutex<Option<_>>` and caches only a successful start.
+- Resize's 16384-pixel side limit (`resize::read_dimension`) applies to both `ResizeNode::execute` and the compiled output scale in `push_output_scale`. Rescale relies on `resize_rgb24` to check the frame length.
 - Scalar string nodes go through `string_replace::BoundedString`: a 16 MiB cap, with a cancel check about every 64 KiB. The template brace scan uses a forward-only cache, so it runs in linear time.
 - `FrameInterpolation` accepts multipliers 2 to 16 through `read_multiplier`, checked before the model loads. The expected output is `(N - 1) * m + 1` frames.
-- HTTP clients use `.referer(false)`. `HttpRequest` stops a cross-origin 307 or 308 when the request has a body, and `headers_json` allows at most 256 headers.
+- HTTP clients use `.referer(false)`. `HttpRequest` stops any cross-origin redirect that would resend a non-empty body. reqwest 0.13.5 follows redirects through tower-http 0.6.11 (`follow_redirect/mod.rs`), which clears the body on a 303, and on a 301 or 302 only for POST. So 307 and 308 are stopped for every method, and 301 and 302 for every method except POST. `headers_json` allows at most 256 headers.
 - `WorkflowInputNode::from_params` returns `Result` and rejects the port names `ports`, `interface_inputs` and `interface_outputs`.
 - `main.rs` prints `Error: …` to stderr when no tracing subscriber is installed, which covers `auth reset`.
 
