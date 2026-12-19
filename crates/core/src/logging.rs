@@ -454,7 +454,7 @@ fn rewrite_url_queries(input: &str, rewrite: impl Fn(&str) -> String) -> String 
     while let Some(scheme_offset) = input[cursor..].find("://") {
         let url_start = cursor + scheme_offset + 3;
         let url_end = input[url_start..]
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>'))
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '\x1b'))
             .map_or(input.len(), |offset| url_start + offset);
         let url = &input[url_start..url_end];
         output.push_str(&input[cursor..url_start]);
@@ -1005,6 +1005,11 @@ mod tests {
         assert_eq!(
             redact_url_queries("https://cdn.example/plain"),
             "https://cdn.example/plain"
+        );
+        // An ANSI color reset right after the URL is not part of it.
+        assert_eq!(
+            redact_url_queries("\x1b[2mhttps://cdn.example/a.mkv?sig=x\x1b[0m done"),
+            format!("\x1b[2mhttps://cdn.example/a.mkv?{REDACTION_PLACEHOLDER}\x1b[0m done")
         );
     }
 
