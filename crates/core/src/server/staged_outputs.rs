@@ -237,13 +237,13 @@ fn sweep_direct_staged_file(
 ) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.file_type().is_file() {
-                return true;
-            }
-            // A file with this name in a directory that replaced the
+            // An entry with this name in a directory that replaced the
             // recorded one belongs to someone else; keep it and the record.
             if !dir_identity_matches(parent_dir_or_cwd(path), expected_dir) {
                 return false;
+            }
+            if !metadata.file_type().is_file() {
+                return true;
             }
             match std::fs::remove_file(path) {
                 Ok(()) => {
@@ -784,6 +784,14 @@ mod tests {
         assert_eq!(report.removed, 0);
         assert!(report.completed_records.is_empty());
         assert!(dir.join(staged_name).exists());
+
+        // The same holds when the new entry of that name is not a file.
+        std::fs::remove_file(dir.join(staged_name)).unwrap();
+        std::fs::create_dir(dir.join(staged_name)).unwrap();
+        let report = sweep_interrupted_jobs_with_recorded([&job], &recorded);
+        assert_eq!(report.removed, 0);
+        assert!(report.completed_records.is_empty());
+        assert!(dir.join(staged_name).is_dir());
     }
 
     #[cfg(unix)]
