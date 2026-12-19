@@ -12,7 +12,13 @@ fn main() {
     // the process alive: dropping a runtime waits for blocking work.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     if let Err(error) = result {
-        tracing::error!("{error:#}");
+        // Commands such as `auth reset` fail before logging is set up, when
+        // a tracing event would be dropped.
+        if tracing::dispatcher::has_been_set() {
+            tracing::error!("{error:#}");
+        } else {
+            eprintln!("Error: {error:#}");
+        }
         std::process::exit(1);
     }
 }
