@@ -435,7 +435,72 @@ fn is_ffmpeg_target(target: &str) -> bool {
 
 pub fn redact_sensitive_text(input: &str) -> String {
     let with_redacted_userinfo = redact_url_credentials(input);
-    redact_sensitive_assignments(with_redacted_userinfo.as_str())
+    let with_redacted_queries =
+        rewrite_url_queries(&with_redacted_userinfo, redact_sensitive_query_params);
+    redact_sensitive_assignments(with_redacted_queries.as_str())
+}
+
+/// Replaces the whole query string of every URL in `input`, for values such
+/// as a signed download URL whose parameters say nothing a log reader needs.
+pub fn redact_url_queries(input: &str) -> String {
+    rewrite_url_queries(input, |_| REDACTION_PLACEHOLDER.to_owned())
+}
+
+/// Copies `input` with the query string (between `?` and `#` or the end) of
+/// each `scheme://` URL replaced by `rewrite(query)`.
+fn rewrite_url_queries(input: &str, rewrite: impl Fn(&str) -> String) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(scheme_offset) = input[cursor..].find("://") {
+        let url_start = cursor + scheme_offset + 3;
+        let url_end = input[url_start..]
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>'))
+            .map_or(input.len(), |offset| url_start + offset);
+        let url = &input[url_start..url_end];
+        output.push_str(&input[cursor..url_start]);
+        match url.find('?') {
+            Some(query_start) => {
+                let query_end = url[query_start..]
+                    .find('#')
+                    .map_or(url.len(), |offset| query_start + offset);
+                output.push_str(&url[..=query_start]);
+                output.push_str(&rewrite(&url[query_start + 1..query_end]));
+                output.push_str(&url[query_end..]);
+            }
+            None => output.push_str(url),
+        }
+        cursor = url_end;
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
+/// Masks the values of query parameters that sign or authorize a URL.
+fn redact_sensitive_query_params(query: &str) -> String {
+    query
+        .split('&')
+        .map(|param| match param.split_once('=') {
+            Some((key, value))
+                if !value.is_empty() && is_sensitive_query_key(&key.to_ascii_lowercase()) =>
+            {
+                format!("{key}={REDACTION_PLACEHOLDER}")
+            }
+            _ => param.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Parameter names of signed URLs: AWS SigV4 (`X-Amz-Signature`,
+/// `X-Amz-Credential`, `X-Amz-Security-Token`), Google (`X-Goog-Signature`),
+/// Azure SAS (`sig`, `se`, `sp`, `sv`, `sr`) and common token names. Short
+/// names such as `sr` are masked only inside a URL query, where they cannot be
+/// mistaken for other log fields.
+fn is_sensitive_query_key(key: &str) -> bool {
+    is_sensitive_key(key)
+        || key.contains("signature")
+        || key.contains("credential")
+        || matches!(key, "sig" | "auth" | "se" | "sp" | "sv" | "sr")
 }
 
 fn redact_url_credentials(input: &str) -> String {
@@ -886,6 +951,61 @@ mod tests {
         assert!(redacted.contains(&format!("token={REDACTION_PLACEHOLDER}")));
         assert!(redacted.contains(&format!("api_key={REDACTION_PLACEHOLDER}")));
         assert!(redacted.contains(&format!("Authorization: Bearer {REDACTION_PLACEHOLDER}")));
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_signed_url_query_params() {
+        let source = "final_url = \"https://bucket.example/v.mkv?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+            &X-Amz-Credential=AKIDEXAMPLE%2F20261219&X-Amz-Security-Token=tok1\
+            &X-Amz-Signature=deadbeef&X-Goog-Signature=goog1&response-content-type=video\" \
+            sas https://acct.example/c/b?sv=2024-01-01&se=2026-12-31&sr=b&sp=r&sig=c2lnbmF0dXJl#frag \
+            other https://api.example/q?access_token=at1&key=k1&apikey=k2&api_key=k3&auth=a1&signature=s1";
+        let redacted = redact_sensitive_text(source);
+        for secret in [
+            "AKIDEXAMPLE",
+            "tok1",
+            "deadbeef",
+            "goog1",
+            "2024-01-01",
+            "2026-12-31",
+            "c2lnbmF0dXJl",
+            "at1",
+            "=k1",
+            "=k2",
+            "=k3",
+            "a1",
+            "s1",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} in {redacted}");
+        }
+        // Parameters that sign nothing, and the rest of the line, stay.
+        assert!(
+            redacted.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("response-content-type=video"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("#frag"), "{redacted}");
+        assert!(
+            redacted.contains(&format!("sig={REDACTION_PLACEHOLDER}")),
+            "{redacted}"
+        );
+        // Outside a URL query the short names are left alone.
+        assert_eq!(redact_sensitive_text("sr=48000 sp: 2"), "sr=48000 sp: 2");
+    }
+
+    #[test]
+    fn redact_url_queries_drops_every_query_string() {
+        assert_eq!(
+            redact_url_queries("got https://cdn.example/a.mkv?Expires=1&Signature=x#t, done"),
+            format!("got https://cdn.example/a.mkv?{REDACTION_PLACEHOLDER}#t, done")
+        );
+        assert_eq!(
+            redact_url_queries("https://cdn.example/plain"),
+            "https://cdn.example/plain"
+        );
     }
 
     #[test]
