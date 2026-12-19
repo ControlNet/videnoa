@@ -109,7 +109,7 @@ fn output_paths(job: &Job) -> Vec<PathBuf> {
     output_paths_in(&workflow, job.params.as_ref(), &cwd)
 }
 
-fn output_paths_in(
+pub(super) fn output_paths_in(
     workflow: &serde_json::Value,
     params: Option<&HashMap<String, serde_json::Value>>,
     cwd: &Path,

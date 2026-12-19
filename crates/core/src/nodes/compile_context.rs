@@ -67,6 +67,86 @@ pub fn validate_video_processing_chain(node_types: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The input files and claimed outputs of one batch of jobs, shared by its
+/// jobs. Each job of a batch runs the same workflow on a different input, so
+/// an output path that does not depend on the input (or that a computed path
+/// happens to repeat) would make one job write over a file another job of the
+/// batch reads or writes.
+#[derive(Debug, Default)]
+pub struct BatchOutputClaims {
+    /// Each input as given and as [`path_identity`].
+    inputs: Vec<(PathBuf, PathBuf)>,
+    /// The [`path_identity`] of each claimed output, and the job that claimed it.
+    outputs: std::sync::Mutex<HashMap<PathBuf, String>>,
+}
+
+impl BatchOutputClaims {
+    pub fn new(inputs: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            inputs: inputs
+                .into_iter()
+                .map(|path| {
+                    let identity = path_identity(&path);
+                    (path, identity)
+                })
+                .collect(),
+            outputs: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Records that job `owner` writes `output`. Fails when `output` is an
+    /// input of the batch or the output of another job in it; claiming the
+    /// same output again for the same job succeeds.
+    pub fn claim(&self, owner: &str, output: &Path) -> Result<()> {
+        let identity = path_identity(output);
+        if self.inputs.iter().any(|(input, input_identity)| {
+            *input_identity == identity || same_file::is_same_file(input, output).unwrap_or(false)
+        }) {
+            bail!(
+                "output {} is an input of the same batch; choose a different output path",
+                output.display()
+            );
+        }
+        let mut outputs = self
+            .outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match outputs.get(&identity) {
+            Some(claimed_by) if claimed_by != owner => bail!(
+                "output {} is also the output of another job in the same batch; \
+                 make the output path depend on the input",
+                output.display()
+            ),
+            Some(_) => {}
+            None => {
+                outputs.insert(identity, owner.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What two paths of a batch are compared by: absolute (a relative path is
+/// taken from the working directory, as a job opens it), with the symlinks of
+/// its existing part resolved, and case-folded on Windows and macOS, whose
+/// file systems usually ignore case.
+fn path_identity(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = absolute
+        .canonicalize()
+        .ok()
+        .or_else(|| {
+            let parent = absolute.parent()?.canonicalize().ok()?;
+            Some(parent.join(absolute.file_name()?))
+        })
+        .unwrap_or(absolute);
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    } else {
+        resolved
+    }
+}
+
 /// Node types `create_decoder` accepts as the VideoFrames source.
 const SUPPORTED_VIDEO_SOURCE_NODES: [&str; 1] = ["VideoInput"];
 /// Node types `create_encoder` accepts as the VideoFrames sink.
@@ -194,6 +274,8 @@ pub struct VideoCompileContext {
     staging_owner: Option<String>,
     /// Hook invoked before/as staged output files are created.
     staged_output_hook: RefCell<Option<StagedOutputHook>>,
+    /// The batch this context's job belongs to, whose outputs it claims.
+    batch_outputs: Option<Arc<BatchOutputClaims>>,
     /// Bit depth of the frames reaching the encoder (8 or 16).
     pipe_bit_depth: Cell<u8>,
     trt_cache_dir: PathBuf,
@@ -298,6 +380,12 @@ impl VideoCompileContext {
                 output_path.display()
             );
         }
+        if let Some(claims) = &self.batch_outputs {
+            claims.claim(
+                self.staging_owner.as_deref().unwrap_or_default(),
+                &output_path,
+            )?;
+        }
 
         let codec = match inputs.get("codec") {
             Some(PortData::Str(value)) => value.clone(),
@@ -397,6 +485,7 @@ impl VideoCompileContext {
             output_scales: RefCell::new(Vec::new()),
             staging_owner: None,
             staged_output_hook: RefCell::new(None),
+            batch_outputs: None,
             pipe_bit_depth: Cell::new(8),
             trt_cache_dir,
             frame_pool: FramePool::shared(),
@@ -408,6 +497,13 @@ impl VideoCompileContext {
     /// Names the job whose output files this context's encoders stage.
     pub fn with_staging_owner(mut self, owner: impl Into<String>) -> Self {
         self.staging_owner = Some(owner.into());
+        self
+    }
+
+    /// Makes encoders claim their output in `claims`, the batch of the job
+    /// named by [`Self::with_staging_owner`], before writing anything.
+    pub fn with_batch_outputs(mut self, claims: Arc<BatchOutputClaims>) -> Self {
+        self.batch_outputs = Some(claims);
         self
     }
 
@@ -1604,6 +1700,89 @@ mod tests {
 
         // Then: the NVENC-compatible 10-bit surface format is selected.
         assert_eq!(config.pixel_format, "p010le");
+    }
+
+    #[test]
+    fn batch_outputs_must_not_alias_inputs_or_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.mp4");
+        let b = dir.path().join("B.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let claims = BatchOutputClaims::new([a.clone(), b.clone()]);
+
+        // Another entry's input, also spelled through `.` and a symlink.
+        assert!(claims.claim("job-a", &b).is_err());
+        assert!(claims
+            .claim("job-a", &dir.path().join(".").join("B.mp4"))
+            .is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            assert!(claims.claim("job-a", &link.join("B.mp4")).is_err());
+        }
+
+        // A new output is claimed once; its job may claim it again, another
+        // job of the batch may not.
+        let out = dir.path().join("out.mkv");
+        claims.claim("job-a", &out).unwrap();
+        claims.claim("job-a", &out).unwrap();
+        let error = claims
+            .claim("job-b", &dir.path().join(".").join("out.mkv"))
+            .unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+        claims
+            .claim("job-b", &dir.path().join("out-b.mkv"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_batch_job_cannot_encode_over_another_batch_members_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.mp4");
+        let b = dir.path().join("B.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let claims = Arc::new(BatchOutputClaims::new([a.clone(), b.clone()]));
+        let context_for = |job: &str, source: &Path| {
+            let context = VideoCompileContext::default()
+                .with_staging_owner(job)
+                .with_batch_outputs(claims.clone());
+            context.source_path.replace(Some(source.to_path_buf()));
+            context.output_width.set(1920);
+            context.output_height.set(1080);
+            context
+        };
+        let outputs = |path: &Path| {
+            HashMap::from([(
+                "output_path".to_string(),
+                PortData::Path(path.to_path_buf()),
+            )])
+        };
+
+        // A computed output that names another input of the batch.
+        let Err(error) = context_for("job-a", &a).encoder_config(&HashMap::new(), &outputs(&b))
+        else {
+            panic!("job A must not write B");
+        };
+        assert!(
+            error.to_string().contains("input of the same batch"),
+            "{error}"
+        );
+
+        // Two jobs whose computed outputs coincide.
+        let shared = dir.path().join("shared.mkv");
+        context_for("job-a", &a)
+            .encoder_config(&HashMap::new(), &outputs(&shared))
+            .expect("first claim");
+        let Err(error) =
+            context_for("job-b", &b).encoder_config(&HashMap::new(), &outputs(&shared))
+        else {
+            panic!("job B must not write job A's output");
+        };
+        assert!(error.to_string().contains("another job"), "{error}");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
     }
 
     fn context_with_output(width: u32, height: u32) -> VideoCompileContext {

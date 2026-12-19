@@ -53,7 +53,9 @@ use crate::jellyfin::{ItemQuery, JellyfinClient};
 use crate::model_inspect::{self, ModelInspection};
 use crate::model_registry::{ModelEntry, ModelRegistry};
 use crate::node::WorkflowCancelled;
-use crate::nodes::compile_context::{validate_video_workflow, VideoCompileContext};
+use crate::nodes::compile_context::{
+    validate_video_workflow, BatchOutputClaims, VideoCompileContext,
+};
 use crate::nodes::encoder_availability::validate_workflow_encoders;
 use crate::registry::{register_all_nodes, NodeRegistry};
 use crate::streaming_executor::ProgressCallback;
@@ -91,6 +93,9 @@ struct AppStateInner {
     idempotency_key_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     auth: std::result::Result<auth::AuthService, String>,
     jobs: DashMap<String, Job>,
+    /// The output claims of the batch each unfinished `POST /api/batch` job
+    /// belongs to; see [`BatchOutputClaims`].
+    batch_outputs: DashMap<String, Arc<BatchOutputClaims>>,
     jobs_persistence: std::result::Result<JobsPersistence, String>,
     gpu_semaphore: Arc<Semaphore>,
     node_registry: NodeRegistry,
@@ -431,6 +436,7 @@ impl AppState {
                 job_delete_lock: tokio::sync::Mutex::new(()),
                 idempotency_key_locks: DashMap::new(),
                 jobs,
+                batch_outputs: DashMap::new(),
                 jobs_persistence,
                 gpu_semaphore: Arc::new(Semaphore::new(GPU_SLOTS)),
                 node_registry,
@@ -2813,6 +2819,15 @@ async fn create_batch(
     // Prepare every entry before starting any, so one bad file rejects the
     // whole batch instead of leaving the earlier jobs running behind a 400.
     let mut prepared = Vec::with_capacity(payload.file_paths.len());
+    // Every entry runs the same workflow, so an output path that does not
+    // depend on the input is shared by all of them. Outputs known now are
+    // claimed now; a job claims a computed one before it writes anything.
+    let batch_outputs = Arc::new(BatchOutputClaims::new(
+        payload.file_paths.iter().map(PathBuf::from),
+    ));
+    let cwd = std::env::current_dir().map_err(|error| {
+        AppError::Internal(format!("failed to read working directory: {error}"))
+    })?;
 
     for file_path in &payload.file_paths {
         let mut wf = base_workflow.clone();
@@ -2868,6 +2883,7 @@ async fn create_batch(
             }
         }
 
+        let static_outputs = staged_outputs::output_paths_in(&wf, None, &cwd);
         let workflow: PipelineGraph =
             parse_and_validate_workflow(&state, wf).map_err(|error| match error {
                 AppError::BadRequest(message) => {
@@ -2883,6 +2899,11 @@ async fn create_batch(
             workflow_source: WORKFLOW_SOURCE_API_BATCH.to_string(),
             rerun_of_job_id: None,
         });
+        for output in &static_outputs {
+            batch_outputs.claim(&job.id, output).map_err(|error| {
+                AppError::BadRequest(format!("batch entry '{file_path}': {error:#}"))
+            })?;
+        }
         prepared.push((file_path, job, response));
     }
 
@@ -2915,10 +2936,19 @@ async fn create_batch(
     let mut jobs = Vec::with_capacity(prepared.len());
     let mut batch_meta = Vec::with_capacity(prepared.len());
     for (file_path, job, response) in prepared {
+        state
+            .inner
+            .batch_outputs
+            .insert(job.id.clone(), Arc::clone(&batch_outputs));
         jobs.push(job);
         batch_meta.push((file_path, response.id));
     }
-    state.commit_admitted_jobs(admission, jobs)?;
+    if let Err(error) = state.commit_admitted_jobs(admission, jobs) {
+        for (_, id) in &batch_meta {
+            state.inner.batch_outputs.remove(id);
+        }
+        return Err(error);
+    }
 
     let mut job_ids = Vec::with_capacity(batch_meta.len());
     for (file_path, id) in batch_meta {
@@ -4496,6 +4526,11 @@ async fn run_job(state: AppState, job_id: String) {
         // Clone the broadcast sender before entering the blocking closure
         // to avoid holding the DashMap read lock across the block_in_place boundary.
         let ws_tx = state.inner.progress_senders.get(&job_id).map(|r| r.clone());
+        let batch_outputs = state
+            .inner
+            .batch_outputs
+            .get(&job_id)
+            .map(|claims| Arc::clone(claims.value()));
 
         let job_id_for_closure = job_id.clone();
 
@@ -4521,9 +4556,12 @@ async fn run_job(state: AppState, job_id: String) {
                         Ok(())
                     })
                 };
-                let compile_ctx = VideoCompileContext::new(trt_cache_dir)
+                let mut compile_ctx = VideoCompileContext::new(trt_cache_dir)
                     .with_staging_owner(job_id_for_closure.clone())
                     .with_staged_output_hook(staged_output_hook.clone());
+                if let Some(claims) = batch_outputs {
+                    compile_ctx = compile_ctx.with_batch_outputs(claims);
+                }
                 let fps_baseline = Mutex::new(None::<ProgressFpsBaseline>);
                 let ws_tx_for_progress = ws_tx.clone();
                 let ws_tx_for_debug = ws_tx.clone();
@@ -4637,6 +4675,8 @@ fn apply_pending_terminal(job: &mut Job, transition: &PendingTerminalTransition)
 /// fails, the active status is held in memory while an atomic sidecar is
 /// written to disk and background retries run until `jobs.db` recovers.
 fn finish_job(state: &AppState, job_id: &str, result: Result<()>) {
+    // The batch keeps this job's claims for as long as its other jobs run.
+    state.inner.batch_outputs.remove(job_id);
     let prepared = {
         let Some(job) = state.inner.jobs.get(job_id) else {
             return;
@@ -9446,6 +9486,74 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_fixed_output_would_overwrite_a_file_of_the_batch_is_refused() {
+        let state = all_nodes_state();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.mp4");
+        let b = dir.path().join("B.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let path = |path: &StdPath| path.to_str().unwrap().to_owned();
+        let workflow = |output: &str| {
+            serde_json::json!({
+                "nodes": [
+                    {"id": "input", "node_type": "VideoInput", "params": {"path": "placeholder.mkv"}},
+                    {"id": "output", "node_type": "VideoOutput", "params": {"output_path": output}}
+                ],
+                "connections": [frames_edge("input", "output"), source_path_edge("input", "output")]
+            })
+        };
+
+        // The output is another entry's input: job A would replace B.
+        let (status, body) =
+            post_batch(&state, vec![path(&a), path(&b)], workflow(&path(&b))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("input of the same batch"), "{body}");
+
+        // Every entry writes the same file.
+        let shared = dir.path().join("shared.mkv");
+        let (status, body) =
+            post_batch(&state, vec![path(&a), path(&b)], workflow(&path(&shared))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("another job in the same batch"), "{body}");
+
+        assert!(state.inner.jobs.is_empty(), "no job may be queued");
+        assert!(state.inner.batch_outputs.is_empty());
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+
+        // A fixed output is fine for a batch of one.
+        let (status, body) = post_batch(&state, vec![path(&a)], workflow(&path(&shared))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        // An output computed from each input is claimed when its job encodes.
+        let edge = |from: &str, from_port: &str, to: &str, to_port: &str, port_type: &str| {
+            serde_json::json!({"from_node": from, "from_port": from_port, "to_node": to,
+                               "to_port": to_port, "port_type": port_type})
+        };
+        let per_input = serde_json::json!({
+            "nodes": [
+                {"id": "input", "node_type": "VideoInput", "params": {"path": "placeholder.mkv"}},
+                {"id": "divide", "node_type": "PathDivider", "params": {}},
+                {"id": "name", "node_type": "StringTemplate",
+                 "params": {"num_input": 1, "template": "{str0}.out.mkv"}},
+                {"id": "join", "node_type": "PathJoiner", "params": {}},
+                {"id": "output", "node_type": "VideoOutput", "params": {}}
+            ],
+            "connections": [
+                frames_edge("input", "output"), source_path_edge("input", "output"),
+                edge("input", "source_path", "divide", "path", "Path"),
+                edge("divide", "parent_path", "join", "parent_path", "Path"),
+                edge("divide", "file_stem", "name", "str0", "Str"),
+                edge("name", "value", "join", "file_name", "Str"),
+                edge("join", "path", "output", "output_path", "Path")
+            ]
+        });
+        let (status, body) = post_batch(&state, vec![path(&a), path(&b)], per_input).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.contains("\"total\":2"), "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
