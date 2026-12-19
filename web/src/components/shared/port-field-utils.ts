@@ -1,6 +1,14 @@
-import type { WorkflowPort } from '@/types'
+import type { Workflow, WorkflowPort } from '@/types'
 
 export type ParamValue = string | number | boolean
+
+/**
+ * Read a value keyed by a user-chosen name. A plain object answers names such
+ * as `constructor` from its prototype, so only own properties count.
+ */
+export function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined
+}
 
 export function getDefaultValue(port: WorkflowPort): ParamValue {
   if (port.default_value != null) {
@@ -18,11 +26,7 @@ export function getDefaultValue(port: WorkflowPort): ParamValue {
 export function buildDefaults(
   inputs: WorkflowPort[],
 ): Record<string, ParamValue> {
-  const values: Record<string, ParamValue> = {}
-  for (const port of inputs) {
-    values[port.name] = getDefaultValue(port)
-  }
-  return values
+  return Object.fromEntries(inputs.map((port) => [port.name, getDefaultValue(port)]))
 }
 
 const STRICT_INT_PATTERN = /^[+-]?\d+$/
@@ -85,4 +89,43 @@ export function convertParam(port: WorkflowPort, value: ParamValue): ParamValue 
   }
   if (port.port_type === 'Bool') return Boolean(raw)
   return String(raw)
+}
+
+/** Params a WorkflowInput node keeps for its configuration; a run value never replaces them. */
+const RESERVED_INPUT_PARAMS = new Set(['ports', 'interface_inputs', 'interface_outputs'])
+
+function declaredPortNames(params: Record<string, unknown>): string[] {
+  const ports = params.ports
+  if (!Array.isArray(ports)) return []
+  return ports.flatMap((port: unknown) =>
+    port && typeof port === 'object' && 'name' in port && typeof port.name === 'string'
+      ? [port.name]
+      : [],
+  )
+}
+
+/**
+ * The workflow with the run's input values set on its WorkflowInput nodes.
+ * Each node receives only the values of the ports it declares, so with several
+ * input nodes none is given another's inputs, and a value never replaces the
+ * node's own configuration.
+ */
+export function applyWorkflowInputValues(
+  workflow: Workflow,
+  inputs: WorkflowPort[],
+  values: Record<string, ParamValue>,
+): Workflow {
+  const portsByName = new Map(inputs.map((port) => [port.name, port]))
+  return {
+    ...workflow,
+    nodes: workflow.nodes.map((node) => {
+      if (node.node_type !== 'WorkflowInput') return node
+      const injected = declaredPortNames(node.params).flatMap((name) => {
+        const port = portsByName.get(name)
+        if (!port || RESERVED_INPUT_PARAMS.has(name)) return []
+        return [[name, convertParam(port, ownValue(values, name) ?? getDefaultValue(port))] as const]
+      })
+      return { ...node, params: Object.fromEntries([...Object.entries(node.params), ...injected]) }
+    }),
+  }
 }

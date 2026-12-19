@@ -6,10 +6,11 @@ import { listPresets, listWorkflows, submitJob } from "@/api/client";
 import { PortField } from "@/components/shared/PortField";
 import type { ParamValue } from "@/components/shared/port-field-utils";
 import {
+	applyWorkflowInputValues,
 	buildDefaults,
-	convertParam,
 	getDefaultValue,
 	InvalidParamError,
+	ownValue,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { presetToEntry } from "@/components/shared/workflow-list-utils";
@@ -117,29 +118,11 @@ export function RunWorkflowDialog({
 		setSubmitting(true);
 		try {
 			const inputs = selectedWorkflow.workflow.interface?.inputs ?? [];
-			const modifiedWorkflow = {
-				...selectedWorkflow.workflow,
-				nodes: selectedWorkflow.workflow.nodes.map((node) => {
-					if (node.node_type === "WorkflowInput") {
-						return {
-							...node,
-							params: {
-								...node.params,
-								...Object.fromEntries(
-									inputs.map((port) => [
-										port.name,
-										convertParam(
-											port,
-											paramValues[port.name] ?? getDefaultValue(port),
-										),
-									]),
-								),
-							},
-						};
-					}
-					return node;
-				}),
-			};
+			const modifiedWorkflow = applyWorkflowInputValues(
+				selectedWorkflow.workflow,
+				inputs,
+				paramValues,
+			);
 			await submitJob(modifiedWorkflow, {
 				workflowName: selectedWorkflow.name,
 			});
@@ -242,7 +225,7 @@ export function RunWorkflowDialog({
 										<PortField
 											key={port.name}
 											port={port}
-											value={paramValues[port.name] ?? getDefaultValue(port)}
+											value={ownValue(paramValues, port.name) ?? getDefaultValue(port)}
 											onChange={(v) => {
 												handleParamChange(port.name, v);
 											}}

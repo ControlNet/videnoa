@@ -471,6 +471,87 @@ describe('refreshDerivedParams', () => {
   });
 });
 
+describe('WorkflowInput reserved and repeated port names', () => {
+  it('does not let a new or renamed port take a reserved param name', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([{ name: 'clip', port_type: 'Str' }]),
+      }),
+    ];
+    useWorkflowStore.setState({ nodes, edges: [] });
+
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([
+        { name: 'ports', port_type: 'Str' },
+        { name: 'interface_inputs', port_type: 'Str' },
+      ]),
+    });
+
+    const node = useWorkflowStore.getState().nodes[0];
+    const names = (JSON.parse(String(node.data.params.ports)) as WorkflowPort[]).map((p) => p.name);
+    expect(names).toEqual(['ports_2', 'interface_inputs_2']);
+  });
+
+  it('keeps a reserved name an older file already uses, with its connection', () => {
+    const nodes = [
+      makeNode('wf-input', 'WorkflowInput', {
+        ports: JSON.stringify([
+          { name: 'first', port_type: 'Str' },
+          { name: 'ports', port_type: 'Str' },
+        ]),
+      }),
+      makeNode('tpl', 'StringTemplate', { num_input: 1, template: '{str0}', strict: true }),
+    ];
+    const edges = [makeEdge('e1', 'wf-input', 'tpl', 'ports', 'str0')];
+    useWorkflowStore.setState({ nodes, edges });
+
+    // Removing the first port moves `ports` to index 0.
+    useWorkflowStore.getState().updateNodeParams('wf-input', {
+      ports: JSON.stringify([{ name: 'ports', port_type: 'Str' }]),
+    });
+
+    const state = useWorkflowStore.getState();
+    const names = (JSON.parse(String(state.nodes[0].data.params.ports)) as WorkflowPort[]).map((p) => p.name);
+    expect(names).toEqual(['ports']);
+    expect(state.edges.map((edge) => edge.sourceHandle)).toEqual(['ports']);
+  });
+
+  it('exports the ports of every WorkflowInput and WorkflowOutput node', () => {
+    useWorkflowStore.setState({
+      nodes: [
+        makeNode('in-a', 'WorkflowInput', {
+          ports: JSON.stringify([{ name: 'a', port_type: 'Str' }, { name: 'shared', port_type: 'Int' }]),
+        }),
+        makeNode('in-b', 'WorkflowInput', {
+          ports: JSON.stringify([{ name: 'b', port_type: 'Path' }, { name: 'shared', port_type: 'Int' }]),
+        }),
+        makeNode('out-a', 'WorkflowOutput', { ports: JSON.stringify([{ name: 'x', port_type: 'Path' }]) }),
+        makeNode('out-b', 'WorkflowOutput', { ports: JSON.stringify([{ name: 'y', port_type: 'Path' }]) }),
+      ],
+      edges: [],
+    });
+
+    const { interface: iface } = useWorkflowStore.getState().exportWorkflow();
+
+    expect(iface?.inputs.map((port) => port.name)).toEqual(['a', 'shared', 'b']);
+    expect(iface?.outputs.map((port) => port.name)).toEqual(['x', 'y']);
+  });
+});
+
+describe('documentGeneration', () => {
+  it('changes on every load and clear, and on nothing else', () => {
+    const start = useWorkflowStore.getState().documentGeneration;
+    useWorkflowStore.getState().loadWorkflow({ nodes: [], connections: [] });
+    expect(useWorkflowStore.getState().documentGeneration).toBe(start + 1);
+    useWorkflowStore.getState().addNode(makeNode('n1', 'VideoInput'));
+    useWorkflowStore.getState().setCurrentFile({ filename: 'a.json', name: 'a', description: '' });
+    useWorkflowStore.getState().markSaved();
+    expect(useWorkflowStore.getState().documentGeneration).toBe(start + 1);
+    useWorkflowStore.getState().clear();
+    expect(useWorkflowStore.getState().documentGeneration).toBe(start + 2);
+  });
+});
+
 describe('updateNodeParams StringTemplate and Workflow port pruning', () => {
   it('keeps StringTemplate edges while the num_input field is cleared', () => {
     const nodes = [

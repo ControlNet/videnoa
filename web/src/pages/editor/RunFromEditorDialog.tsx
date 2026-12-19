@@ -5,10 +5,11 @@ import { useNavigate } from "react-router";
 import { PortField } from "@/components/shared/PortField";
 import type { ParamValue } from "@/components/shared/port-field-utils";
 import {
+	applyWorkflowInputValues,
 	buildDefaults,
-	convertParam,
 	getDefaultValue,
 	InvalidParamError,
+	ownValue,
 } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { Button } from "@/components/ui/button";
@@ -57,36 +58,24 @@ export function RunFromEditorDialog({
 		setSubmitting(true);
 		try {
 			const workflowState = useWorkflowStore.getState();
+			const { documentGeneration } = workflowState;
 			const workflow = workflowState.exportWorkflow();
 			const workflowName = workflowState.currentFile?.name ?? "Editor workflow";
-			const modifiedWorkflow = {
-				...workflow,
-				nodes: workflow.nodes.map((node) => {
-					if (node.node_type === "WorkflowInput") {
-						return {
-							...node,
-							params: {
-								...node.params,
-								...Object.fromEntries(
-									inputs.map((port) => [
-										port.name,
-										convertParam(
-											port,
-											paramValues[port.name] ?? getDefaultValue(port),
-										),
-									]),
-								),
-							},
-						};
-					}
-					return node;
-				}),
-			};
+			const modifiedWorkflow = applyWorkflowInputValues(
+				workflow,
+				inputs,
+				paramValues,
+			);
 			const jobId = await useJobStore.getState().submitJob(modifiedWorkflow, {
 				workflowName,
 			});
-			useWorkflowStore.getState().setSubmittedJobId(jobId);
 			toast.success(t("runDialog.success.submitted"));
+			// Another workflow loaded (or the canvas cleared) meanwhile: the job
+			// is not this canvas's, and the user has moved on from this dialog.
+			if (useWorkflowStore.getState().documentGeneration !== documentGeneration) {
+				return;
+			}
+			useWorkflowStore.getState().setSubmittedJobId(jobId);
 			onOpenChange(false);
 			void navigate("/jobs");
 		} catch (err: unknown) {
@@ -122,7 +111,7 @@ export function RunFromEditorDialog({
 							<PortField
 								key={port.name}
 								port={port}
-								value={paramValues[port.name] ?? getDefaultValue(port)}
+								value={ownValue(paramValues, port.name) ?? getDefaultValue(port)}
 								onChange={(v) => {
 									handleParamChange(port.name, v);
 								}}

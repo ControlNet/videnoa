@@ -38,7 +38,7 @@ function makeEntry(overrides: Partial<WorkflowEntry> = {}): WorkflowEntry {
 		description: "Says hello",
 		workflow: {
 			nodes: [
-				{ id: "wi", node_type: "WorkflowInput", params: {} },
+				{ id: "wi", node_type: "WorkflowInput", params: { ports: [{ name: "greeting", port_type: "Str" }] } },
 				{ id: "wo", node_type: "WorkflowOutput", params: {} },
 			],
 			connections: [
@@ -66,7 +66,7 @@ const multiParamEntry: WorkflowEntry = makeEntry({
 	description: "Multiple param types",
 	workflow: {
 		nodes: [
-			{ id: "wi", node_type: "WorkflowInput", params: {} },
+			{ id: "wi", node_type: "WorkflowInput", params: { ports: [{ name: "label", port_type: "Str" }, { name: "count", port_type: "Int", default_value: 5 }, { name: "verbose", port_type: "Bool", default_value: false }] } },
 			{ id: "wo", node_type: "WorkflowOutput", params: {} },
 		],
 		connections: [],
@@ -223,6 +223,60 @@ describe("RunWorkflowDialog", () => {
 		expect(onSubmitted).toHaveBeenCalled();
 	});
 
+	it("gives each WorkflowInput node only its own inputs and keeps its port list", async () => {
+		const portsA = [
+			{ name: "a", port_type: "Int" },
+			// A port an older file named `ports`, like the node's port list.
+			{ name: "ports", port_type: "Int" },
+		];
+		const portsB = [
+			{ name: "b", port_type: "Int" },
+			{ name: "constructor", port_type: "Int" },
+		];
+		vi.mocked(listWorkflows).mockResolvedValue([
+			makeEntry({
+				name: "Two Inputs",
+				workflow: {
+					nodes: [
+						{ id: "wi-a", node_type: "WorkflowInput", params: { ports: portsA } },
+						{ id: "wi-b", node_type: "WorkflowInput", params: { ports: portsB } },
+					],
+					connections: [],
+					interface: {
+						inputs: [
+							{ name: "a", port_type: "Int", default_value: 1 },
+							{ name: "ports", port_type: "Int", default_value: 2 },
+							{ name: "b", port_type: "Int", default_value: 3 },
+							{ name: "constructor", port_type: "Int", default_value: 4 },
+						],
+						outputs: [],
+					},
+				},
+			}),
+		]);
+		vi.mocked(submitJob).mockResolvedValue({
+			id: "job-1",
+			status: "queued",
+			created_at: new Date().toISOString(),
+		});
+		render(<RunWorkflowDialog open={true} onOpenChange={vi.fn()} onSubmitted={vi.fn()} />);
+
+		fireEvent.click(await screen.findByText("Two Inputs"));
+		const fields = await screen.findAllByRole("spinbutton");
+		expect(fields.map((field) => (field as HTMLInputElement).value)).toEqual(["1", "2", "3", "4"]);
+		fireEvent.change(fields[0], { target: { value: "10" } });
+		fireEvent.change(fields[2], { target: { value: "30" } });
+		fireEvent.change(fields[3], { target: { value: "40" } });
+		fireEvent.click(screen.getByRole("button", { name: /Run/i }));
+
+		await waitFor(() => {
+			expect(submitJob).toHaveBeenCalledTimes(1);
+		});
+		const [nodeA, nodeB] = vi.mocked(submitJob).mock.calls[0][0].nodes;
+		expect(nodeA.params).toEqual({ ports: portsA, a: 10 });
+		expect(nodeB.params).toEqual({ ports: portsB, b: 30, constructor: 40 });
+	});
+
 	it("submits the port default when a numeric field is left blank", async () => {
 		vi.mocked(listWorkflows).mockResolvedValue([multiParamEntry]);
 		vi.mocked(submitJob).mockResolvedValue({
@@ -254,7 +308,7 @@ describe("RunWorkflowDialog", () => {
 			makeEntry({
 				name: "Frames",
 				workflow: {
-					nodes: [{ id: "wi", node_type: "WorkflowInput", params: {} }],
+					nodes: [{ id: "wi", node_type: "WorkflowInput", params: { ports: [{ name: "frames", port_type: "Int" }] } }],
 					connections: [],
 					interface: { inputs: [{ name: "frames", port_type: "Int" }], outputs: [] },
 				},
@@ -323,7 +377,7 @@ describe("RunWorkflowDialog", () => {
 			description: "Stale graph",
 			workflow: {
 				nodes: [
-					{ id: "wi", node_type: "WorkflowInput", params: {} },
+					{ id: "wi", node_type: "WorkflowInput", params: { ports: [{ name: "greeting", port_type: "Str" }] } },
 					{ id: "legacy-node", node_type: "LegacyStep", params: { rev: 1 } },
 					{ id: "wo", node_type: "WorkflowOutput", params: {} },
 				],
@@ -345,7 +399,7 @@ describe("RunWorkflowDialog", () => {
 			description: "Fresh graph",
 			workflow: {
 				nodes: [
-					{ id: "wi", node_type: "WorkflowInput", params: {} },
+					{ id: "wi", node_type: "WorkflowInput", params: { ports: [{ name: "greeting", port_type: "Str" }] } },
 					{ id: "fresh-node", node_type: "FreshStep", params: { rev: 2 } },
 					{ id: "wo", node_type: "WorkflowOutput", params: {} },
 				],

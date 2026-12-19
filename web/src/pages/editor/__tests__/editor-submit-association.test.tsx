@@ -74,6 +74,46 @@ describe("editor submit paths record the canvas job", () => {
 		expect(useWorkflowStore.getState().submittedJobId).toBe("job-from-canvas");
 	});
 
+	it.each(["toolbar", "dialog"])(
+		"does not give a workflow loaded during a %s submission the job",
+		async (path) => {
+			let resolveSubmit!: (jobId: string) => void;
+			useJobStore.setState({
+				submitJob: vi.fn().mockReturnValue(
+					new Promise<string>((resolve) => {
+						resolveSubmit = resolve;
+					}),
+				),
+			});
+			const onOpenChange = vi.fn();
+			if (path === "toolbar") {
+				render(
+					<TooltipProvider>
+						<EditorToolbar onAutoLayout={vi.fn()} onFitView={vi.fn()} />
+					</TooltipProvider>,
+				);
+				fireEvent.click(screen.getByRole("button", { name: "Run Workflow" }));
+			} else {
+				render(<RunFromEditorDialog open onOpenChange={onOpenChange} inputs={[]} />);
+				fireEvent.click(screen.getByRole("button", { name: "Run" }));
+			}
+			await waitFor(() => expect(useJobStore.getState().submitJob).toHaveBeenCalled());
+
+			useWorkflowStore.getState().loadWorkflow({
+				nodes: [{ id: "n1", node_type: "VideoInput", params: {} }],
+				connections: [],
+			});
+			await act(async () => {
+				resolveSubmit("job-from-a");
+				await Promise.resolve();
+			});
+
+			expect(useWorkflowStore.getState().submittedJobId).toBeNull();
+			expect(navigate).not.toHaveBeenCalled();
+			expect(onOpenChange).not.toHaveBeenCalled();
+		},
+	);
+
 	it("guards toolbar Run against double clicks while submission is in flight", async () => {
 		let resolveSubmit!: (jobId: string) => void;
 		const submitJob = vi.fn().mockReturnValue(

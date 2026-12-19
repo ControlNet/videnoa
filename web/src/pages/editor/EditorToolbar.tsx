@@ -1,3 +1,4 @@
+import type { Edge, Node } from "@xyflow/react";
 import {
 	Download,
 	Eye,
@@ -39,9 +40,22 @@ import {
 import { useJobStore } from "@/stores/job-store";
 import { useUIStore } from "@/stores/ui-store";
 import { selectIsDirty, useWorkflowStore } from "@/stores/workflow-store";
-import type { WorkflowPort } from "@/types";
+import type { PipelineNodeData, Workflow, WorkflowPort } from "@/types";
 import { DiscardChangesDialog } from "./DiscardChangesDialog";
 import { RunFromEditorDialog } from "./RunFromEditorDialog";
+
+/**
+ * A Save as request as the user submitted it. Replacing an existing workflow
+ * sends this same request again, whatever the name field or canvas hold by then.
+ */
+interface SaveAsRequest {
+	name: string;
+	description: string;
+	workflow: Workflow;
+	nodes: Node<PipelineNodeData>[];
+	edges: Edge[];
+	documentGeneration: number;
+}
 
 interface EditorToolbarProps {
 	onAutoLayout: () => void;
@@ -95,8 +109,10 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 	const [savePopoverOpen, setSavePopoverOpen] = useState(false);
 	const [saveName, setSaveName] = useState("");
 	const [saveDesc, setSaveDesc] = useState("");
-	/** "Save as" name that already exists, waiting for the user to confirm replacing it. */
-	const [replaceTarget, setReplaceTarget] = useState<string | null>(null);
+	/** "Save as" request whose name already exists, waiting for the user to confirm replacing it. */
+	const [replaceRequest, setReplaceRequest] = useState<SaveAsRequest | null>(null);
+	const [saving, setSaving] = useState(false);
+	const saveInFlightRef = useRef(false);
 	const [confirmClear, setConfirmClear] = useState(false);
 	const [runDialogOpen, setRunDialogOpen] = useState(false);
 	const [runInputs, setRunInputs] = useState<WorkflowPort[]>([]);
@@ -105,7 +121,8 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 
 	const handleRun = async () => {
 		if (runInFlightRef.current) return;
-		const workflow = useWorkflowStore.getState().exportWorkflow();
+		const { documentGeneration, exportWorkflow } = useWorkflowStore.getState();
+		const workflow = exportWorkflow();
 		const inputs = workflow.interface?.inputs ?? [];
 		const workflowName = currentFile?.name ?? "Editor workflow";
 
@@ -119,9 +136,12 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				const jobId = await useJobStore
 					.getState()
 					.submitJob(workflow, { workflowName });
-				useWorkflowStore.getState().setSubmittedJobId(jobId);
 				toast.success(t("toolbar.toast.jobSubmitted"));
-				void navigate("/jobs");
+				// A workflow loaded or cleared meanwhile: the job is not this canvas's.
+				if (useWorkflowStore.getState().documentGeneration === documentGeneration) {
+					useWorkflowStore.getState().setSubmittedJobId(jobId);
+					void navigate("/jobs");
+				}
 			} catch (err) {
 				toast.error(
 					err instanceof Error ? err.message : t("toolbar.toast.submitFailed"),
@@ -141,10 +161,28 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 		}
 	};
 
+	/** Run one save at a time: a second one could race the first to the same file. */
+	const runSave = async (save: () => Promise<void>) => {
+		if (saveInFlightRef.current) return;
+		saveInFlightRef.current = true;
+		setSaving(true);
+		try {
+			await save();
+		} finally {
+			saveInFlightRef.current = false;
+			setSaving(false);
+		}
+	};
+
 	const handleSave = async () => {
-		if (currentFile) {
+		if (!currentFile) {
+			setSavePopoverOpen(true);
+			return;
+		}
+		await runSave(async () => {
 			try {
-				const { nodes, edges, exportWorkflow } = useWorkflowStore.getState();
+				const { nodes, edges, exportWorkflow, documentGeneration } =
+					useWorkflowStore.getState();
 				// Write the file this workflow was loaded from: its JSON name may
 				// be shared with another file (e.g. a copy made on disk).
 				await saveWorkflow(currentFile.name, currentFile.description, exportWorkflow(), {
@@ -152,52 +190,66 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 					overwrite: true,
 				});
 				// A load or clear while the save ran replaces the current file.
-				if (useWorkflowStore.getState().currentFile === currentFile) {
+				if (useWorkflowStore.getState().documentGeneration === documentGeneration) {
 					useWorkflowStore.getState().markSaved({ nodes, edges });
 				}
 				toast.success(t("toolbar.toast.workflowSaved"));
 			} catch (err) {
 				reportSaveError(err, currentFile.filename.replace(/\.json$/, ""));
 			}
-		} else {
-			setSavePopoverOpen(true);
-		}
+		});
 	};
 
-	const handleSaveConfirm = async (overwrite = false) => {
+	const submitSaveAs = (request: SaveAsRequest, overwrite: boolean) =>
+		runSave(async () => {
+			try {
+				const entry = await saveWorkflow(
+					request.name,
+					request.description,
+					request.workflow,
+					overwrite ? { overwrite: true } : undefined,
+				);
+				// A workflow loaded or cleared while the save ran is not this file.
+				const store = useWorkflowStore.getState();
+				if (store.documentGeneration === request.documentGeneration) {
+					store.setCurrentFile({
+						filename: entry.filename,
+						name: entry.name,
+						description: entry.description,
+					});
+					store.markSaved({ nodes: request.nodes, edges: request.edges });
+				}
+				toast.success(t("toolbar.toast.workflowSaved"));
+				setReplaceRequest(null);
+				setSavePopoverOpen(false);
+				setSaveName("");
+				setSaveDesc("");
+			} catch (err) {
+				if (!overwrite && apiErrorCode(err) === "workflow_exists") {
+					setReplaceRequest(request);
+					return;
+				}
+				setReplaceRequest(null);
+				reportSaveError(err, request.name.replace(/\.json$/, ""));
+			}
+		});
+
+	const handleSaveConfirm = async () => {
 		const name = saveName.trim();
-		if (!name) return;
-		try {
-			const { nodes, edges, exportWorkflow, savedFingerprint } =
-				useWorkflowStore.getState();
-			const entry = await saveWorkflow(
+		if (!name || saveInFlightRef.current) return;
+		const { nodes, edges, exportWorkflow, documentGeneration } =
+			useWorkflowStore.getState();
+		await submitSaveAs(
+			{
 				name,
-				saveDesc.trim(),
-				exportWorkflow(),
-				overwrite ? { overwrite: true } : undefined,
-			);
-			// A workflow loaded or cleared while the save ran is not this file.
-			if (useWorkflowStore.getState().savedFingerprint === savedFingerprint) {
-				useWorkflowStore.getState().setCurrentFile({
-					filename: entry.filename,
-					name: entry.name,
-					description: entry.description,
-				});
-				useWorkflowStore.getState().markSaved({ nodes, edges });
-			}
-			toast.success(t("toolbar.toast.workflowSaved"));
-			setReplaceTarget(null);
-			setSavePopoverOpen(false);
-			setSaveName("");
-			setSaveDesc("");
-		} catch (err) {
-			if (!overwrite && apiErrorCode(err) === "workflow_exists") {
-				setReplaceTarget(name);
-				return;
-			}
-			setReplaceTarget(null);
-			reportSaveError(err, name.replace(/\.json$/, ""));
-		}
+				description: saveDesc.trim(),
+				workflow: exportWorkflow(),
+				nodes,
+				edges,
+				documentGeneration,
+			},
+			false,
+		);
 	};
 
 	const handleDownload = () => {
@@ -266,7 +318,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 								onClick={() => {
 									void handleSave();
 								}}
-								disabled={nodeCount === 0}
+								disabled={nodeCount === 0 || saving}
 							/>
 						</div>
 					</PopoverAnchor>
@@ -281,6 +333,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 								onChange={(e) => {
 									setSaveName(e.target.value);
 								}}
+								disabled={saving}
 								className="text-sm"
 							/>
 							<Input
@@ -289,6 +342,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 								onChange={(e) => {
 									setSaveDesc(e.target.value);
 								}}
+								disabled={saving}
 								className="text-sm"
 							/>
 							<div className="flex gap-2 justify-end">
@@ -306,7 +360,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 									onClick={() => {
 										void handleSaveConfirm();
 									}}
-									disabled={!saveName.trim()}
+									disabled={saving || !saveName.trim()}
 								>
 									{t("toolbar.saveDialog.confirm")}
 								</Button>
@@ -361,9 +415,9 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				inputs={runInputs}
 			/>
 			<Dialog
-				open={replaceTarget !== null}
+				open={replaceRequest !== null}
 				onOpenChange={(open) => {
-					if (!open) setReplaceTarget(null);
+					if (!open) setReplaceRequest(null);
 				}}
 			>
 				<DialogContent>
@@ -371,7 +425,7 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 						<DialogTitle>{t("toolbar.replaceDialog.title")}</DialogTitle>
 						<DialogDescription>
 							{t("toolbar.replaceDialog.description", {
-								name: replaceTarget ?? "",
+								name: replaceRequest?.name ?? "",
 							})}
 						</DialogDescription>
 					</DialogHeader>
@@ -379,14 +433,17 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 						<Button
 							variant="outline"
 							onClick={() => {
-								setReplaceTarget(null);
+								setReplaceRequest(null);
 							}}
 						>
 							{t("toolbar.replaceDialog.cancel")}
 						</Button>
 						<Button
 							variant="destructive"
-							onClick={() => void handleSaveConfirm(true)}
+							disabled={saving}
+							onClick={() => {
+								if (replaceRequest) void submitSaveAs(replaceRequest, true);
+							}}
 						>
 							{t("toolbar.replaceDialog.confirm")}
 						</Button>

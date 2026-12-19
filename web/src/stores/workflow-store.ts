@@ -81,6 +81,13 @@ interface WorkflowState {
   submittedJobId: string | null;
   setSubmittedJobId: (jobId: string | null) => void;
 
+  /**
+   * Bumped by every load and clear. A save or run captures it when it starts
+   * and applies its result to the canvas only while it is unchanged: a late
+   * answer belongs to the document it was started from, not the one shown now.
+   */
+  documentGeneration: number;
+
   /** Fingerprint of the graph as last loaded, cleared or saved; see `selectIsDirty`. */
   savedFingerprint: string;
   /**
@@ -131,6 +138,13 @@ const STRUCTURED_EXPORT_PARAM_KEYS = new Set<string>([
   'interface_inputs',
   'interface_outputs',
 ]);
+
+/**
+ * Param names a node keeps for its own configuration. A WorkflowInput port
+ * value is stored under the port's name, so a port named like one of these
+ * would overwrite the node's port list when the workflow is run.
+ */
+export const RESERVED_DYNAMIC_PORT_NAMES: ReadonlySet<string> = STRUCTURED_EXPORT_PARAM_KEYS;
 
 function parseStructuredExportParam(key: string, value: string): unknown {
   if (!STRUCTURED_EXPORT_PARAM_KEYS.has(key)) return value;
@@ -328,6 +342,11 @@ function normalizeDynamicPorts(
 
   const reservedNames = new Set<string>();
   const lockedIndexes = new Set<number>();
+  // A port that already had a reserved name (from an older file) keeps it, so
+  // its connections survive; a new or renamed port cannot take one.
+  const previousNames = new Set(previousPorts.map((port) => port.name));
+  const isTaken = (name: string) =>
+    reservedNames.has(name) || (RESERVED_DYNAMIC_PORT_NAMES.has(name) && !previousNames.has(name));
 
   normalized.forEach((port, index) => {
     const previousName = previousPorts[index]?.name;
@@ -347,7 +366,7 @@ function normalizeDynamicPorts(
     let candidate = base;
     let suffix = nextSuffix.get(base) ?? 2;
 
-    while (reservedNames.has(candidate)) {
+    while (isTaken(candidate)) {
       candidate = `${base}_${String(suffix)}`;
       suffix += 1;
     }
@@ -477,10 +496,10 @@ function pruneDynamicPortEdges(
 function extractWorkflowInterface(
   nodes: Node<PipelineNodeData>[],
 ): WorkflowInterface | null {
-  const inputNode = nodes.find((n) => n.data.nodeType === 'WorkflowInput');
-  const outputNode = nodes.find((n) => n.data.nodeType === 'WorkflowOutput');
+  const inputNodes = nodes.filter((n) => n.data.nodeType === 'WorkflowInput');
+  const outputNodes = nodes.filter((n) => n.data.nodeType === 'WorkflowOutput');
 
-  if (!inputNode && !outputNode) return null;
+  if (inputNodes.length === 0 && outputNodes.length === 0) return null;
 
   const parsePortConfig = (params: Record<string, NodeParamValue>): WorkflowPort[] => {
     const portsRaw = params.ports;
@@ -497,9 +516,20 @@ function extractWorkflowInterface(
     }
   };
 
+  // Every WorkflowInput (or WorkflowOutput) node adds its ports. A name two
+  // nodes share is one interface port: a run gives both nodes the same value.
+  const collectPorts = (ioNodes: Node<PipelineNodeData>[]): WorkflowPort[] => {
+    const seen = new Set<string>();
+    return ioNodes.flatMap((n) => parsePortConfig(n.data.params)).filter((port) => {
+      if (seen.has(port.name)) return false;
+      seen.add(port.name);
+      return true;
+    });
+  };
+
   return {
-    inputs: inputNode ? parsePortConfig(inputNode.data.params) : [],
-    outputs: outputNode ? parsePortConfig(outputNode.data.params) : [],
+    inputs: collectPorts(inputNodes),
+    outputs: collectPorts(outputNodes),
   };
 }
 
@@ -510,6 +540,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   future: [],
   currentFile: null,
   submittedJobId: null,
+  documentGeneration: 0,
   savedFingerprint: graphFingerprint([], []),
 
   markSaved: (saved) => {
@@ -704,7 +735,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     // History holds only the graph, not the file it belongs to: undoing past
     // a load would show the previous graph under this file's name, and Save
     // would write it there. A load or clear therefore starts a new history.
-    set({
+    set((state) => ({
       past: [],
       future: [],
       nodes,
@@ -712,12 +743,13 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       savedFingerprint: graphFingerprint(nodes, edges),
       currentFile: null,
       submittedJobId: null,
-    });
+      documentGeneration: state.documentGeneration + 1,
+    }));
     useJobStore.getState().unsubscribeFromJob();
   },
 
   clear: () => {
-    set({
+    set((state) => ({
       past: [],
       future: [],
       nodes: [],
@@ -725,7 +757,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       savedFingerprint: graphFingerprint([], []),
       currentFile: null,
       submittedJobId: null,
-    });
+      documentGeneration: state.documentGeneration + 1,
+    }));
     useJobStore.getState().unsubscribeFromJob();
   },
 

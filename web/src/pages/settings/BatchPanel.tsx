@@ -3,7 +3,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { submitJob, submitJobWithParams } from "@/api/client";
-import { convertParam } from "@/components/shared/port-field-utils";
+import { convertParam, ownValue } from "@/components/shared/port-field-utils";
 import { toast } from "@/components/shared/Toaster";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -116,7 +116,8 @@ function buildRepeatSubmissionPlanMetadata(
 	};
 }
 
-function normalizeRows(value: string): string[] {
+function normalizeRows(value: unknown): string[] {
+	if (typeof value !== "string") return [];
 	const normalized = value.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 	const rows = normalized.split("\n");
 	if (rows.at(-1) === "") {
@@ -171,7 +172,7 @@ function validateWorkflowRows(
 ): WorkflowRowValidationResult {
 	const normalizedByPort = inputs.map((port) => ({
 		port,
-		rows: normalizeRows(workflowInputs[port.name] ?? ""),
+		rows: normalizeRows(ownValue(workflowInputs, port.name) ?? ""),
 	}));
 	const referenceRowCount = normalizedByPort[0]?.rows.length ?? 0;
 
@@ -214,7 +215,7 @@ function validateWorkflowRows(
 		for (let rowIndex = 0; rowIndex < rowMatrix.length; rowIndex += 1) {
 			const row = rowMatrix[rowIndex];
 			for (const port of inputs) {
-				const value = row[port.name] ?? "";
+				const value = ownValue(row, port.name) ?? "";
 				if (port.default_value == null && value.trim().length === 0) {
 					requiredCount += 1;
 					issues.push({
@@ -258,7 +259,7 @@ function buildParamsForRow(
 ): Record<string, string | number | boolean> {
 	return Object.fromEntries(
 		inputs.map((port) => {
-			const rawRowValue = row[port.name] ?? "";
+			const rawRowValue = ownValue(row, port.name) ?? "";
 			const trimmedRowValue = rawRowValue.trim();
 
 			const resolvedValue =
@@ -296,7 +297,7 @@ function buildWorkflowInputTextMap(
 	previous: Record<string, string> = {},
 ): Record<string, string> {
 	return Object.fromEntries(
-		inputs.map((port) => [port.name, previous[port.name] ?? ""]),
+		inputs.map((port) => [port.name, ownValue(previous, port.name) ?? ""]),
 	);
 }
 
@@ -554,7 +555,7 @@ export function BatchPanel() {
 									</label>
 									<textarea
 										id={`batch-input-${port.name}`}
-										value={batchDraft.workflowInputs[port.name] ?? ""}
+										value={ownValue(batchDraft.workflowInputs, port.name) ?? ""}
 										onChange={(event) => {
 											handleWorkflowInputChange(port.name, event.target.value);
 										}}

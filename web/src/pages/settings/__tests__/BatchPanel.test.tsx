@@ -141,6 +141,25 @@ describe("BatchPanel", () => {
 		expect(screen.getByLabelText("Repeat count")).toBeInTheDocument();
 	});
 
+	it("handles a workflow input named like an object property", async () => {
+		renderBatchPanel([{ name: "constructor", port_type: "Str" }]);
+		vi.mocked(submitJobWithParams)
+			.mockResolvedValueOnce(makeJobResponse("job-1"))
+			.mockResolvedValueOnce(makeJobResponse("job-2"));
+
+		const field = screen.getByLabelText("constructor values (one per line)");
+		expect(field).toHaveValue("");
+		fireEvent.change(field, { target: { value: "first\nsecond" } });
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+
+		await waitFor(() => {
+			expect(submitJobWithParams).toHaveBeenCalledTimes(2);
+		});
+		const workflow = useWorkflowStore.getState().exportWorkflow();
+		expect(submitJobWithParams).toHaveBeenNthCalledWith(1, workflow, { constructor: "first" });
+		expect(submitJobWithParams).toHaveBeenNthCalledWith(2, workflow, { constructor: "second" });
+	});
+
 	it("blocks submit on line mismatch and makes zero API calls", async () => {
 		renderBatchPanel([
 			{ name: "alpha", port_type: "Str" },

@@ -15,11 +15,14 @@ function ports(): WorkflowPort[] {
 	return [{ name: "scale", port_type: "Int", default_value: 2 }];
 }
 
+// The ports the canvas's WorkflowInput node declares.
+const NODE_PORTS: WorkflowPort[] = [...ports(), { name: "alpha", port_type: "Float" }];
+
 beforeEach(() => {
 	vi.clearAllMocks();
 	useWorkflowStore.setState({
 		exportWorkflow: () => ({
-			nodes: [{ id: "wi", node_type: "WorkflowInput", params: {} }],
+			nodes: [{ id: "wi", node_type: "WorkflowInput", params: { ports: NODE_PORTS } }],
 			connections: [],
 		}),
 	});
@@ -54,7 +57,7 @@ describe("RunFromEditorDialog", () => {
 		await waitFor(() => {
 			expect(submitJob).toHaveBeenCalledTimes(1);
 		});
-		expect(submitJob.mock.calls[0][0].nodes[0].params).toEqual({ scale: 2 });
+		expect(submitJob.mock.calls[0][0].nodes[0].params).toEqual({ ports: NODE_PORTS, scale: 2 });
 		expect(toast.error).not.toHaveBeenCalled();
 	});
 
