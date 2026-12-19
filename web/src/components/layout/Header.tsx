@@ -199,23 +199,31 @@ export function Header() {
 
 	useEffect(() => {
 		let disposed = false;
+		// A poll can outlast the interval. An answer older than the one shown
+		// would put a stale status back (idle over busy), so it is dropped.
+		let lastStarted = 0;
+		let lastApplied = 0;
+		const apply = (poll: number, status: ServerStatus) => {
+			if (disposed || poll < lastApplied) return;
+			lastApplied = poll;
+			setServerStatus(status);
+		};
 
 		const refreshServerStatus = async () => {
+			const poll = ++lastStarted;
 			try {
 				await healthCheck();
 			} catch {
-				if (!disposed) setServerStatus("offline");
+				apply(poll, "offline");
 				return;
 			}
 
 			try {
 				const jobs = await listJobs();
 				const hasRunningWorkflow = jobs.some((job) => job.status === "running");
-				if (!disposed) {
-					setServerStatus(hasRunningWorkflow ? "busy" : "idle");
-				}
+				apply(poll, hasRunningWorkflow ? "busy" : "idle");
 			} catch {
-				if (!disposed) setServerStatus("idle");
+				apply(poll, "idle");
 			}
 		};
 

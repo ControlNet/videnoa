@@ -33,6 +33,13 @@ export function PathAutocomplete({
 
 	const fetchSuggestions = useCallback((input: string) => {
 		if (debounceRef.current) clearTimeout(debounceRef.current);
+		// Entries listed for the previous input belong to another directory:
+		// drop them and any lookup in flight now, not when the debounce ends,
+		// so none can be picked meanwhile.
+		fetchIdRef.current += 1;
+		setSuggestions([]);
+		setFailed(false);
+		setLoading(true);
 		debounceRef.current = setTimeout(() => {
 			const id = ++fetchIdRef.current;
 

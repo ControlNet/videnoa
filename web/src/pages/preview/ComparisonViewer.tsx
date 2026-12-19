@@ -315,6 +315,8 @@ function OverlayMode({
 	afterLabel: string;
 }) {
 	const imgTransform = `scale(${String(zoom)}) translate(${String(panX)}px, ${String(panY)}px)`;
+	// Without a processed image there is nothing to blend: show the original.
+	const effectiveOpacity = afterUrl ? overlayOpacity : 0;
 
 	return (
 		<div className="flex h-full flex-col gap-2">
@@ -327,7 +329,7 @@ function OverlayMode({
 					style={{
 						transform: imgTransform,
 						transformOrigin: "center center",
-						opacity: 1 - overlayOpacity,
+						opacity: 1 - effectiveOpacity,
 					}}
 					draggable={false}
 				/>
@@ -353,7 +355,7 @@ function OverlayMode({
 						variant="secondary"
 						className="bg-background/80 backdrop-blur-sm"
 					>
-						{overlayOpacity < 0.5 ? beforeLabel : afterLabel}
+						{effectiveOpacity < 0.5 ? beforeLabel : afterLabel}
 					</Badge>
 				</div>
 			</div>
@@ -369,10 +371,12 @@ function OverlayMode({
 					max="1"
 					step="0.01"
 					value={overlayOpacity}
+					disabled={!afterUrl}
+					aria-label={`${beforeLabel} / ${afterLabel}`}
 					onChange={(e) => {
 						onOpacityChange(parseFloat(e.target.value));
 					}}
-					className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-secondary [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-primary [&::-webkit-slider-thumb]:shadow-md [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-primary [&::-moz-range-thumb]:shadow-md [&::-moz-range-thumb]:border-0 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-secondary"
+					className="h-1.5 flex-1 cursor-pointer appearance-none disabled:cursor-not-allowed disabled:opacity-50 rounded-full bg-secondary [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-primary [&::-webkit-slider-thumb]:shadow-md [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-primary [&::-moz-range-thumb]:shadow-md [&::-moz-range-thumb]:border-0 [&::-moz-range-track]:rounded-full [&::-moz-range-track]:bg-secondary"
 				/>
 				<span className="text-muted-foreground w-12 text-right text-xs">
 					{afterLabel}

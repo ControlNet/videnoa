@@ -121,3 +121,33 @@ describe('Header desktop runtime gating', () => {
     })
   })
 })
+
+describe('Header server status polling', () => {
+  it('does not let an older, slower poll overwrite a newer status', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let finishFirst!: (jobs: Awaited<ReturnType<typeof listJobs>>) => void
+      vi.mocked(listJobs)
+        .mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve }))
+        .mockResolvedValue([
+          { id: 'j1', status: 'running', created_at: '2025-01-01T00:00:00Z' } as Awaited<ReturnType<typeof listJobs>>[number],
+        ])
+      render(
+        <MemoryRouter>
+          <Header />
+        </MemoryRouter>,
+      )
+
+      // The second poll starts while the first is still waiting, and answers busy.
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(await screen.findByTitle('Server connected: workflow running')).toBeInTheDocument()
+
+      finishFirst([])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(screen.getByTitle('Server connected: workflow running')).toBeInTheDocument()
+      expect(screen.queryByTitle('Server connected: idle')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

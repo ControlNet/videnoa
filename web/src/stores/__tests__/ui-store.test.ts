@@ -102,3 +102,24 @@ describe('setTheme', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(false);
   });
 });
+
+describe('blocked browser storage', () => {
+  it('starts and switches theme and language in memory when storage access throws', async () => {
+    const blocked = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    });
+    try {
+      vi.resetModules();
+      const { useUIStore: freshStore } = await import('../ui-store');
+      expect(freshStore.getState().theme).toBe('system');
+      expect(() => freshStore.getState().setTheme('dark')).not.toThrow();
+      expect(freshStore.getState().theme).toBe('dark');
+
+      const { initializeI18n } = await import('@/i18n');
+      expect(() => initializeI18n()).not.toThrow();
+    } finally {
+      blocked.mockRestore();
+      vi.resetModules();
+    }
+  });
+});

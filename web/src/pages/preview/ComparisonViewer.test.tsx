@@ -151,3 +151,21 @@ it("sends the selected frame's server index rather than its array position", asy
 		expect.any(Object),
 	);
 });
+
+it("shows the original in overlay mode when the frame has no processed image", async () => {
+	vi.mocked(processFrame).mockResolvedValueOnce({ processed_url: "/test/processed.png" });
+	await openFrames();
+	fireEvent.click(screen.getByRole("button", { name: "Process Frame" }));
+	await screen.findByAltText("After");
+	fireEvent.mouseDown(screen.getByRole("tab", { name: "Overlay" }), { button: 0 });
+	fireEvent.change(await screen.findByRole("slider", { name: "Before / After" }), {
+		target: { value: "1" },
+	});
+
+	// The next frame has not been processed.
+	fireEvent.click(screen.getByAltText("Frame 1"));
+
+	expect(screen.queryByAltText("After")).not.toBeInTheDocument();
+	expect(screen.getByAltText("Before")).toHaveStyle({ opacity: "1" });
+	expect(screen.getByRole("slider", { name: "Before / After" })).toBeDisabled();
+});

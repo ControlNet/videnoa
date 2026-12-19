@@ -3,6 +3,7 @@ import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { enResources } from "@/i18n/locales/en";
 import { isDesktopRuntime } from "@/lib/runtime-desktop";
+import { readStorage, writeStorage } from "@/lib/utils";
 import {
 	FALLBACK_LOCALE,
 	I18N_NAMESPACES,
@@ -25,10 +26,12 @@ const resources = {
 
 let isLanguageChangeListenerBound = false;
 let desktopConfigLocale: SupportedLocale | null = null;
+/** The locale the user chose last, waiting to be written to the desktop config. */
+let desiredDesktopLocale: SupportedLocale | null = null;
+let writingDesktopLocale = false;
 
 function persistLocale(locale: SupportedLocale) {
-	if (typeof window === "undefined") return;
-	window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+	writeStorage(LOCALE_STORAGE_KEY, locale);
 }
 
 function syncDocumentLanguage(locale: SupportedLocale) {
@@ -49,7 +52,7 @@ function resolveBrowserLocale(): SupportedLocale {
 function resolveInitialLocale(): SupportedLocale {
 	if (typeof window === "undefined") return FALLBACK_LOCALE;
 
-	const savedLocale = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+	const savedLocale = readStorage(LOCALE_STORAGE_KEY);
 	if (!savedLocale) {
 		const browserLocale = resolveBrowserLocale();
 		persistLocale(browserLocale);
@@ -82,13 +85,10 @@ async function fetchDesktopConfig(): Promise<{ config: ConfigPayload; etag: stri
  * the version just read, so it cannot revert a Settings save that landed in
  * between; on 412 the document is read again and the locale reapplied once.
  */
-async function persistDesktopLocale(locale: SupportedLocale): Promise<void> {
-	if (typeof window === "undefined" || !isDesktopRuntime()) return;
-	if (desktopConfigLocale === locale) return;
-
+async function writeDesktopLocale(locale: SupportedLocale): Promise<boolean> {
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		const current = await fetchDesktopConfig();
-		if (!current) return;
+		if (!current) return false;
 
 		try {
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -101,12 +101,38 @@ async function persistDesktopLocale(locale: SupportedLocale): Promise<void> {
 
 			if (response.ok) {
 				desktopConfigLocale = locale;
-				return;
+				return true;
 			}
-			if (response.status !== 412) return;
+			if (response.status !== 412) return false;
 		} catch {
-			return;
+			return false;
 		}
+	}
+	return false;
+}
+
+/**
+ * Write the last chosen locale, one write at a time. A choice made while a
+ * write runs is written after it, so switching en -> zh-CN -> en quickly
+ * still leaves en saved rather than the slower zh-CN write.
+ */
+function persistDesktopLocale(locale: SupportedLocale): void {
+	if (typeof window === "undefined" || !isDesktopRuntime()) return;
+	desiredDesktopLocale = locale;
+	if (!writingDesktopLocale) void writeDesiredDesktopLocale();
+}
+
+async function writeDesiredDesktopLocale(): Promise<void> {
+	writingDesktopLocale = true;
+	try {
+		while (desiredDesktopLocale !== null && desiredDesktopLocale !== desktopConfigLocale) {
+			const target = desiredDesktopLocale;
+			const written = await writeDesktopLocale(target);
+			// A failed write is not retried unless the user chooses again.
+			if (!written && desiredDesktopLocale === target) break;
+		}
+	} finally {
+		writingDesktopLocale = false;
 	}
 }
 
@@ -137,7 +163,7 @@ function bindLanguageChangeListener() {
 		const locale = normalizeLocale(nextLocale);
 		persistLocale(locale);
 		syncDocumentLanguage(locale);
-		void persistDesktopLocale(locale);
+		persistDesktopLocale(locale);
 
 		if (locale !== nextLocale) {
 			void i18n.changeLanguage(locale);

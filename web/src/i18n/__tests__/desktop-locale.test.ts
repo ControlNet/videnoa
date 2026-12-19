@@ -55,3 +55,39 @@ describe('desktop language switch', () => {
     expect(requests[3].body).toEqual({ locale: 'zh-CN', paths: { models_dir: 'saved-by-settings' } });
   });
 });
+
+describe('desktop language switches in quick succession', () => {
+  it('saves the last choice when it is made while an earlier write runs', async () => {
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = { window: { appWindow: {} } };
+    let saved: Record<string, unknown> = { locale: 'zh-CN' };
+    const puts: string[] = [];
+    let holdNextPut = false;
+    let releasePut: () => void = () => {};
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET') return Response.json(saved, { headers: { ETag: `"${puts.length}"` } });
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      puts.push(String(body.locale));
+      if (holdNextPut) {
+        holdNextPut = false;
+        await new Promise<void>((resolve) => { releasePut = resolve; });
+      }
+      saved = body;
+      return Response.json(body, { headers: { ETag: `"${puts.length}"` } });
+    }));
+
+    // Start from a config this module knows holds en.
+    await i18n.changeLanguage('zh-CN');
+    await i18n.changeLanguage('en');
+    await vi.waitFor(() => expect(saved.locale).toBe('en'));
+    puts.length = 0;
+
+    holdNextPut = true;
+    await i18n.changeLanguage('zh-CN');
+    await vi.waitFor(() => expect(puts).toEqual(['zh-CN']));
+    await i18n.changeLanguage('en');
+    releasePut();
+
+    await vi.waitFor(() => expect(puts).toEqual(['zh-CN', 'en']));
+    expect(saved.locale).toBe('en');
+  });
+});

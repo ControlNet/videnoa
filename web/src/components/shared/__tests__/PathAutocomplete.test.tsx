@@ -62,6 +62,30 @@ describe("PathAutocomplete", () => {
 		});
 	});
 
+	it("drops the previous directory's entries as soon as the input changes", async () => {
+		vi.mocked(browseDirectory)
+			.mockResolvedValueOnce(MOCK_ENTRIES)
+			.mockReturnValueOnce(new Promise<FsEntry[]>(() => {}));
+		const onChange = vi.fn();
+		render(<PathAutocomplete value="/home/" onChange={onChange} />);
+		const input = screen.getByPlaceholderText("path/to/file");
+
+		await act(async () => {
+			fireEvent.focus(input);
+			await vi.advanceTimersByTimeAsync(300);
+		});
+		expect(await screen.findByText("photo.jpg")).toBeInTheDocument();
+
+		// Within the debounce, and then while the new lookup is in flight.
+		fireEvent.change(input, { target: { value: "/srv/" } });
+		expect(screen.queryByText("photo.jpg")).not.toBeInTheDocument();
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(300);
+		});
+		expect(screen.queryByText("photo.jpg")).not.toBeInTheDocument();
+		expect(onChange).toHaveBeenLastCalledWith("/srv/");
+	});
+
 	it("shows folder and file icons", async () => {
 		vi.mocked(browseDirectory).mockResolvedValue(MOCK_ENTRIES);
 
@@ -259,7 +283,7 @@ describe("PathAutocomplete", () => {
 		expect(screen.queryByText("Documents")).not.toBeInTheDocument();
 	});
 
-	it("stays closed after picking a file while a lookup is in flight", async () => {
+	it("offers only the current lookup's entries and stays closed after a pick", async () => {
 		let finishLookup: (entries: FsEntry[]) => void = () => {};
 		vi.mocked(browseDirectory)
 			.mockResolvedValueOnce(MOCK_ENTRIES)
@@ -279,16 +303,18 @@ describe("PathAutocomplete", () => {
 			expect(screen.getByText("photo.jpg")).toBeInTheDocument();
 		});
 
-		// A second lookup starts, then the user picks a file before it answers.
+		// A second lookup starts: the earlier entries cannot be picked while
+		// it runs, only the ones it answers with.
 		fireEvent.change(input, { target: { value: "/home/p" } });
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(300);
 		});
-		fireEvent.click(screen.getByText("photo.jpg"));
+		expect(screen.queryByText("photo.jpg")).not.toBeInTheDocument();
 		await act(async () => {
 			finishLookup(MOCK_ENTRIES);
 			await Promise.resolve();
 		});
+		fireEvent.click(await screen.findByText("photo.jpg"));
 
 		expect(onChange).toHaveBeenLastCalledWith("/home/photo.jpg");
 		expect(screen.queryByText("photo.jpg")).not.toBeInTheDocument();

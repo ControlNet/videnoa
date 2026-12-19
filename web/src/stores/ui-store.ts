@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { readStorage, writeStorage } from '@/lib/utils';
 
 type ModalName = 'presets' | 'batch' | 'preview' | 'save' | 'run-params';
 export type ThemeMode = 'system' | 'light' | 'dark';
@@ -9,8 +10,7 @@ function getSystemTheme(): 'light' | 'dark' {
 }
 
 function getInitialTheme(): ThemeMode {
-  if (typeof window === 'undefined') return 'system';
-  const stored = localStorage.getItem('theme');
+  const stored = readStorage('theme');
   if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
   return 'system';
 }
@@ -40,7 +40,7 @@ export const useUIStore = create<UIState>((set) => ({
   openModal: (modal) => set({ activeModal: modal }),
   closeModal: () => set({ activeModal: null }),
   setTheme: (mode) => {
-    localStorage.setItem('theme', mode);
+    writeStorage('theme', mode);
     applyThemeClass(mode);
     set({ theme: mode });
   },
