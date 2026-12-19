@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use anyhow::{bail, Result};
 
 use crate::node::{ExecutionContext, Node, PortDefinition};
+use crate::nodes::string_replace::BoundedString;
 use crate::types::{PortData, PortType};
 
 pub struct StringTemplateNode {
@@ -105,7 +106,7 @@ impl Node for StringTemplateNode {
     fn execute(
         &mut self,
         inputs: &HashMap<String, PortData>,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
         let num_input = match inputs.get("num_input") {
             Some(PortData::Int(v)) => Self::parse_num_input(*v)?,
@@ -126,7 +127,8 @@ impl Node for StringTemplateNode {
             None => true,
         };
 
-        let rendered = render_template_v1(template, inputs, num_input, strict)?;
+        ctx.check_cancelled()?;
+        let rendered = render_template_v1(template, inputs, num_input, strict, ctx)?;
 
         Ok(HashMap::from([(
             "value".to_string(),
@@ -140,79 +142,111 @@ fn render_template_v1(
     inputs: &HashMap<String, PortData>,
     num_input: usize,
     strict: bool,
+    ctx: &ExecutionContext,
 ) -> Result<String> {
-    let mut result = String::with_capacity(template.len());
+    let mut result = BoundedString::new("StringTemplate", ctx);
     let bytes = template.as_bytes();
+    let mut next_open = NextByte::new(b'{');
+    let mut next_close = NextByte::new(b'}');
     let mut cursor = 0;
 
     while cursor < bytes.len() {
-        if bytes[cursor] == b'{' {
-            if let Some(end_rel) = template[cursor + 1..].find('}') {
-                let end = cursor + 1 + end_rel;
-                let token = &template[cursor + 1..end];
+        let Some(open) = next_open.at_or_after(bytes, cursor) else {
+            result.push_str(&template[cursor..])?;
+            break;
+        };
+        result.push_str(&template[cursor..open])?;
+        cursor = open;
 
-                // Another `{` opens before this one closes, as in a JSON body
-                // like `{"file": "{str0}"}`: this `{` is literal text.
-                if token.contains('{') {
-                    result.push('{');
-                    cursor += 1;
-                    continue;
-                }
+        // Without a `}` after it, this `{` and the rest are literal text.
+        let Some(end) = next_close.at_or_after(bytes, cursor + 1) else {
+            result.push_str(&template[cursor..])?;
+            break;
+        };
 
-                if let Some(index) = parse_placeholder_index(token) {
-                    let port_name = format!("str{index}");
+        // Another `{` opens before this one closes, as in a JSON body
+        // like `{"file": "{str0}"}`: this `{` is literal text.
+        if next_open
+            .at_or_after(bytes, cursor + 1)
+            .is_some_and(|inner| inner < end)
+        {
+            result.push_str("{")?;
+            cursor += 1;
+            continue;
+        }
 
-                    if index >= num_input {
-                        if strict {
-                            bail!(
-                                "StringTemplate: unknown placeholder '{{{}}}' for num_input={}",
-                                port_name,
-                                num_input
-                            );
-                        }
-                        result.push_str(&template[cursor..=end]);
-                        cursor = end + 1;
-                        continue;
-                    }
+        let token = &template[cursor + 1..end];
+        if let Some(index) = parse_placeholder_index(token) {
+            let port_name = format!("str{index}");
 
-                    match inputs.get(&port_name) {
-                        Some(PortData::Str(value)) => result.push_str(value),
-                        Some(_) => bail!(
-                            "StringTemplate: placeholder '{{{}}}' expects Str input",
-                            port_name
-                        ),
-                        None if strict => {
-                            bail!(
-                                "StringTemplate: missing value for placeholder '{{{}}}'",
-                                port_name
-                            )
-                        }
-                        None => result.push_str(&template[cursor..=end]),
-                    }
-
-                    cursor = end + 1;
-                    continue;
-                }
-
+            if index >= num_input {
                 if strict {
-                    bail!("StringTemplate: unknown placeholder '{{{token}}}'");
+                    bail!(
+                        "StringTemplate: unknown placeholder '{{{}}}' for num_input={}",
+                        port_name,
+                        num_input
+                    );
                 }
-
-                result.push_str(&template[cursor..=end]);
+                result.push_str(&template[cursor..=end])?;
                 cursor = end + 1;
                 continue;
             }
+
+            match inputs.get(&port_name) {
+                Some(PortData::Str(value)) => result.push_str(value)?,
+                Some(_) => bail!(
+                    "StringTemplate: placeholder '{{{}}}' expects Str input",
+                    port_name
+                ),
+                None if strict => {
+                    bail!(
+                        "StringTemplate: missing value for placeholder '{{{}}}'",
+                        port_name
+                    )
+                }
+                None => result.push_str(&template[cursor..=end])?,
+            }
+
+            cursor = end + 1;
+            continue;
         }
 
-        let ch = template[cursor..]
-            .chars()
-            .next()
-            .expect("cursor must be within string bounds");
-        result.push(ch);
-        cursor += ch.len_utf8();
+        if strict {
+            bail!("StringTemplate: unknown placeholder '{{{token}}}'");
+        }
+        result.push_str(&template[cursor..=end])?;
+        cursor = end + 1;
     }
 
-    Ok(result)
+    Ok(result.into_string())
+}
+
+/// Finds the next occurrence of an ASCII byte for positions that never move
+/// backwards, scanning each byte of the template at most once.
+struct NextByte {
+    byte: u8,
+    /// The last answer: `Some(None)` once no occurrence is left.
+    found: Option<Option<usize>>,
+}
+
+impl NextByte {
+    fn new(byte: u8) -> Self {
+        Self { byte, found: None }
+    }
+
+    fn at_or_after(&mut self, bytes: &[u8], from: usize) -> Option<usize> {
+        match self.found {
+            Some(None) => return None,
+            Some(Some(position)) if position >= from => return Some(position),
+            _ => {}
+        }
+        let found = bytes
+            .get(from..)
+            .and_then(|rest| rest.iter().position(|&byte| byte == self.byte))
+            .map(|offset| from + offset);
+        self.found = Some(found);
+        found
+    }
 }
 
 fn parse_placeholder_index(token: &str) -> Option<usize> {
@@ -412,5 +446,56 @@ mod tests {
             err.to_string(),
             "StringTemplate: input 'num_input' must be Int"
         );
+    }
+
+    fn render(template: &str, value: &str, ctx: &ExecutionContext) -> Result<String> {
+        let mut node = StringTemplateNode::new();
+        let inputs = HashMap::from([
+            ("num_input".to_string(), PortData::Int(1)),
+            ("template".to_string(), PortData::Str(template.to_string())),
+            ("strict".to_string(), PortData::Bool(false)),
+            ("str0".to_string(), PortData::Str(value.to_string())),
+        ]);
+        match node.execute(&inputs, ctx)?.remove("value") {
+            Some(PortData::Str(value)) => Ok(value),
+            _ => panic!("expected Str output on 'value'"),
+        }
+    }
+
+    #[test]
+    fn test_expansion_above_the_output_limit_is_rejected() {
+        // 4096 placeholders of a 4 KiB value expand to 16 MiB plus the rest.
+        let template = format!("x{}", "{str0}".repeat(4096));
+        let value = "v".repeat(4096);
+        let err = render(&template, &value, &ExecutionContext::default())
+            .expect_err("output above 16 MiB");
+        assert!(err.to_string().contains("exceed 16777216 bytes"), "{err}");
+    }
+
+    #[test]
+    fn test_unclosed_and_nested_braces_render_in_linear_time() {
+        let ctx = ExecutionContext::default();
+        // Each `{` used to rescan the rest of the template for its `}`.
+        let opens = "{".repeat(1 << 20);
+        assert_eq!(render(&opens, "v", &ctx).unwrap(), opens);
+        let nested = format!("{opens}{{str0}}");
+        assert_eq!(render(&nested, "v", &ctx).unwrap(), format!("{opens}v"));
+        assert_eq!(
+            render("a{b}{str0}{{str0}}c{", "v", &ctx).unwrap(),
+            "a{b}v{v}c{"
+        );
+    }
+
+    #[test]
+    fn test_large_expansion_stops_when_cancelled() {
+        let (cancel, rx) = tokio::sync::watch::channel(false);
+        let ctx = ExecutionContext {
+            cancellation: Some(rx),
+            ..ExecutionContext::default()
+        };
+        assert_eq!(render("{str0}", "v", &ctx).unwrap(), "v");
+        cancel.send(true).unwrap();
+        let err = render(&"{str0}".repeat(1024), &"v".repeat(1024), &ctx).expect_err("cancelled");
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
     }
 }

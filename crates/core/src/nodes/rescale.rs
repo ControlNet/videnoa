@@ -111,7 +111,7 @@ impl FrameProcessor for RescaleNode {
                     in_h as usize,
                     out_width as usize,
                     out_height as usize,
-                );
+                )?;
 
                 Ok(Frame::CpuRgb {
                     data: out_data,

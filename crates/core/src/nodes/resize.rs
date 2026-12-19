@@ -34,6 +34,29 @@ impl ResizeAlgorithm {
     }
 }
 
+/// The largest width or height a Resize may produce, matching
+/// `MAX_RESCALED_SIDE` in `nodes/rescale.rs`. The preview resizes in-process,
+/// so a frame of tens of gigabytes would abort the worker on a failed
+/// allocation.
+pub(crate) const MAX_RESIZED_SIDE: u32 = 16384;
+
+/// Reads the positive `key` dimension, at most [`MAX_RESIZED_SIDE`].
+fn read_dimension(inputs: &HashMap<String, PortData>, key: &str) -> Result<u32> {
+    match inputs.get(key) {
+        Some(PortData::Int(value)) => {
+            if *value <= 0 {
+                bail!("{key} must be positive, got {value}");
+            }
+            match u32::try_from(*value) {
+                Ok(value) if value <= MAX_RESIZED_SIDE => Ok(value),
+                _ => bail!("{key} {value} exceeds {MAX_RESIZED_SIDE} pixels"),
+            }
+        }
+        Some(_) => bail!("{key} must be an Int"),
+        None => bail!("{key} is required"),
+    }
+}
+
 pub struct ResizeNode {
     out_width: u32,
     out_height: u32,
@@ -93,29 +116,8 @@ impl Node for ResizeNode {
         inputs: &HashMap<String, PortData>,
         _ctx: &ExecutionContext,
     ) -> Result<HashMap<String, PortData>> {
-        match inputs.get("width") {
-            Some(PortData::Int(w)) => {
-                if *w <= 0 {
-                    bail!("width must be positive, got {w}");
-                }
-                self.out_width =
-                    u32::try_from(*w).with_context(|| format!("width is too large: {w}"))?;
-            }
-            Some(_) => bail!("width must be an Int"),
-            None => bail!("width is required"),
-        }
-
-        match inputs.get("height") {
-            Some(PortData::Int(h)) => {
-                if *h <= 0 {
-                    bail!("height must be positive, got {h}");
-                }
-                self.out_height =
-                    u32::try_from(*h).with_context(|| format!("height is too large: {h}"))?;
-            }
-            Some(_) => bail!("height must be an Int"),
-            None => bail!("height is required"),
-        }
+        self.out_width = read_dimension(inputs, "width")?;
+        self.out_height = read_dimension(inputs, "height")?;
 
         if let Some(PortData::Str(algo)) = inputs.get("algorithm") {
             self.algorithm = ResizeAlgorithm::from_str_lossy(algo);
@@ -142,14 +144,6 @@ impl FrameProcessor for ResizeNode {
                     bail!("ResizeNode only supports 8-bit RGB frames, got {bit_depth}-bit");
                 }
 
-                let expected_len = in_w as usize * in_h as usize * 3;
-                if data.len() != expected_len {
-                    bail!(
-                        "Frame data length mismatch: expected {expected_len}, got {}",
-                        data.len()
-                    );
-                }
-
                 let out_data = resize_rgb24(
                     self.algorithm,
                     data,
@@ -157,7 +151,7 @@ impl FrameProcessor for ResizeNode {
                     in_h as usize,
                     self.out_width as usize,
                     self.out_height as usize,
-                );
+                )?;
 
                 Ok(Frame::CpuRgb {
                     data: out_data,
@@ -171,6 +165,26 @@ impl FrameProcessor for ResizeNode {
     }
 }
 
+/// Number of `channels`-sample pixels in a `width`x`height` image, or an
+/// error when it does not fit in `usize`.
+fn sample_count(width: usize, height: usize, channels: usize) -> Result<usize> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .with_context(|| format!("{width}x{height} image is too large"))
+}
+
+/// A zeroed buffer of `len` values, or an error instead of an abort when the
+/// allocation fails.
+fn try_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .with_context(|| format!("failed to allocate a resize buffer of {len} samples"))?;
+    buffer.resize(len, T::default());
+    Ok(buffer)
+}
+
 /// Resize 8-bit RGB24 data with the given algorithm.
 pub(crate) fn resize_rgb24(
     algorithm: ResizeAlgorithm,
@@ -179,24 +193,45 @@ pub(crate) fn resize_rgb24(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Vec<u8> {
-    match algorithm {
-        ResizeAlgorithm::Lanczos => resize_lanczos(src, src_w, src_h, dst_w, dst_h),
-        ResizeAlgorithm::Bilinear => resize_bilinear(src, src_w, src_h, dst_w, dst_h),
-        ResizeAlgorithm::Nearest => resize_nearest(src, src_w, src_h, dst_w, dst_h),
+) -> Result<Vec<u8>> {
+    let max_side = MAX_RESIZED_SIDE as usize;
+    if dst_w == 0 || dst_h == 0 || dst_w > max_side || dst_h > max_side {
+        bail!(
+            "resized dimensions {dst_w}x{dst_h} must be between 1 and {max_side} pixels per side"
+        );
     }
+    if src_w == 0 || src_h == 0 {
+        bail!("source dimensions {src_w}x{src_h} must be positive");
+    }
+    let expected_len = sample_count(src_w, src_h, 3)?;
+    if src.len() != expected_len {
+        bail!(
+            "Frame data length mismatch: expected {expected_len}, got {}",
+            src.len()
+        );
+    }
+    let mut dst = try_zeroed(sample_count(dst_w, dst_h, 3)?)?;
+    match algorithm {
+        ResizeAlgorithm::Lanczos => {
+            // The horizontal pass keeps src_h rows of dst_w pixels in f64.
+            let mut horizontal = try_zeroed(sample_count(dst_w, src_h, 3)?)?;
+            resize_lanczos(src, src_w, src_h, dst_w, dst_h, &mut horizontal, &mut dst);
+        }
+        ResizeAlgorithm::Bilinear => resize_bilinear(src, src_w, src_h, dst_w, dst_h, &mut dst),
+        ResizeAlgorithm::Nearest => resize_nearest(src, src_w, src_h, dst_w, dst_h, &mut dst),
+    }
+    Ok(dst)
 }
 
-/// Nearest-neighbor resize for 8-bit RGB24 data.
-pub(crate) fn resize_nearest(
+/// Nearest-neighbor resize for 8-bit RGB24 data into `dst`.
+fn resize_nearest(
     src: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Vec<u8> {
-    let mut dst = vec![0u8; dst_w * dst_h * 3];
-
+    dst: &mut [u8],
+) {
     for dst_y in 0..dst_h {
         let src_y = ((dst_y as f64 + 0.5) * src_h as f64 / dst_h as f64) as usize;
         let src_y = src_y.min(src_h - 1);
@@ -212,20 +247,17 @@ pub(crate) fn resize_nearest(
             dst[di + 2] = src[si + 2];
         }
     }
-
-    dst
 }
 
-/// Bilinear interpolation resize for 8-bit RGB24 data.
-pub(crate) fn resize_bilinear(
+/// Bilinear interpolation resize for 8-bit RGB24 data into `dst`.
+fn resize_bilinear(
     src: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Vec<u8> {
-    let mut dst = vec![0u8; dst_w * dst_h * 3];
-
+    dst: &mut [u8],
+) {
     for dst_y in 0..dst_h {
         // Map destination pixel center to source coordinates
         let src_yf = (dst_y as f64 + 0.5) * src_h as f64 / dst_h as f64 - 0.5;
@@ -255,8 +287,6 @@ pub(crate) fn resize_bilinear(
             }
         }
     }
-
-    dst
 }
 
 const LANCZOS_LOBES: f64 = 3.0;
@@ -306,19 +336,21 @@ fn lanczos_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-/// Separable Lanczos-3 resize for 8-bit RGB24 data.
-pub(crate) fn resize_lanczos(
+/// Separable Lanczos-3 resize for 8-bit RGB24 data into `dst`. `horizontal`
+/// holds the `src_h` x `dst_w` intermediate pass.
+fn resize_lanczos(
     src: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Vec<u8> {
+    horizontal: &mut [f64],
+    dst: &mut [u8],
+) {
     let x_taps = lanczos_taps(src_w, dst_w);
     let y_taps = lanczos_taps(src_h, dst_h);
 
     // Horizontal pass: src_h rows of dst_w pixels, kept in f64 to avoid double rounding.
-    let mut horizontal = vec![0.0f64; src_h * dst_w * 3];
     for y in 0..src_h {
         let src_row = &src[y * src_w * 3..(y + 1) * src_w * 3];
         let dst_row = &mut horizontal[y * dst_w * 3..(y + 1) * dst_w * 3];
@@ -332,7 +364,6 @@ pub(crate) fn resize_lanczos(
         }
     }
 
-    let mut dst = vec![0u8; dst_w * dst_h * 3];
     for (y, taps) in y_taps.iter().enumerate() {
         for x in 0..dst_w {
             for c in 0..3 {
@@ -344,8 +375,6 @@ pub(crate) fn resize_lanczos(
             }
         }
     }
-
-    dst
 }
 
 #[cfg(test)]
@@ -420,7 +449,10 @@ mod tests {
             .execute(&inputs, &ExecutionContext::default())
             .err()
             .unwrap();
-        assert!(err.to_string().contains("width is too large"), "{err}");
+        assert!(
+            err.to_string().contains("width 4294967297 exceeds"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -621,7 +653,7 @@ mod tests {
     fn test_resize_2x2_checkerboard_nearest() {
         let src = vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0];
 
-        let result = resize_nearest(&src, 2, 2, 4, 4);
+        let result = resize_rgb24(ResizeAlgorithm::Nearest, &src, 2, 2, 4, 4).unwrap();
         assert_eq!(result.len(), 4 * 4 * 3);
 
         assert_eq!(&result[0..3], &[0, 0, 0]);
@@ -681,7 +713,7 @@ mod tests {
     #[test]
     fn test_resize_lanczos_identity_preserves_pixels() {
         let src: Vec<u8> = (0..5 * 4 * 3).map(|i| (i * 37 % 256) as u8).collect();
-        let result = resize_lanczos(&src, 5, 4, 5, 4);
+        let result = resize_rgb24(ResizeAlgorithm::Lanczos, &src, 5, 4, 5, 4).unwrap();
         assert_eq!(result, src);
     }
 
@@ -695,9 +727,55 @@ mod tests {
                 src[i..i + 3].copy_from_slice(&[255, 255, 255]);
             }
         }
-        let result = resize_lanczos(&src, 16, 2, 12, 2);
+        let result = resize_rgb24(ResizeAlgorithm::Lanczos, &src, 16, 2, 12, 2).unwrap();
         assert_eq!(result.len(), 12 * 2 * 3);
         assert_eq!(&result[0..3], &[0, 0, 0]);
         assert_eq!(&result[result.len() - 3..], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn execute_rejects_dimensions_above_the_side_limit() {
+        for (width, height) in [(16385, 16), (16, 16385), (1 << 20, 1 << 20)] {
+            let mut node = ResizeNode::new();
+            let inputs = HashMap::from([
+                ("width".to_string(), PortData::Int(width)),
+                ("height".to_string(), PortData::Int(height)),
+            ]);
+            let err = node
+                .execute(&inputs, &ExecutionContext::default())
+                .err()
+                .expect("an oversized resize must be rejected");
+            assert!(err.to_string().contains("16384"), "{width}x{height}: {err}");
+        }
+
+        let mut node = ResizeNode::new();
+        let inputs = HashMap::from([
+            ("width".to_string(), PortData::Int(16384)),
+            ("height".to_string(), PortData::Int(1)),
+        ]);
+        node.execute(&inputs, &ExecutionContext::default())
+            .expect("the side limit itself is allowed");
+    }
+
+    #[test]
+    fn resize_rgb24_rejects_oversized_or_inconsistent_buffers_before_allocating() {
+        let src = vec![0u8; 2 * 2 * 3];
+        for algorithm in [
+            ResizeAlgorithm::Lanczos,
+            ResizeAlgorithm::Bilinear,
+            ResizeAlgorithm::Nearest,
+        ] {
+            let err = resize_rgb24(algorithm, &src, 2, 2, usize::MAX, usize::MAX)
+                .expect_err("an output beyond the side limit must be rejected");
+            assert!(err.to_string().contains("16384"), "{err}");
+
+            let err = resize_rgb24(algorithm, &src, usize::MAX, 2, 4, 4)
+                .expect_err("an overflowing source size must be rejected");
+            assert!(err.to_string().contains("too large"), "{err}");
+
+            let err = resize_rgb24(algorithm, &src, 3, 2, 4, 4)
+                .expect_err("a short source buffer must be rejected");
+            assert!(err.to_string().contains("length mismatch"), "{err}");
+        }
     }
 }
