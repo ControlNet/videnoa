@@ -467,10 +467,25 @@ impl Client {
     ) {
         let tasks = TaskTracker::new();
         let slots = Arc::new(Semaphore::new(64));
+        let mut accept_failures = 0u32;
         loop {
             let accepted = tokio::select! { _ = stop.cancelled() => break, value = listener.accept() => value };
-            let Ok((mut tcp, _)) = accepted else {
-                break;
+            let mut tcp = match accepted {
+                Ok((tcp, _)) => {
+                    accept_failures = 0;
+                    tcp
+                }
+                Err(error) => {
+                    let delay = accept_retry_delay(&error, accept_failures);
+                    if !delay.is_zero() {
+                        accept_failures = accept_failures.saturating_add(1);
+                        tracing::warn!(%error, ?delay, "iroh forwarder accept failed; retrying");
+                    }
+                    if !wait_unless_stopped(&stop, delay).await {
+                        break;
+                    }
+                    continue;
+                }
             };
             let Ok(permit) = slots.clone().try_acquire_owned() else {
                 continue;
@@ -504,10 +519,94 @@ impl Client {
     }
 }
 
+/// First pause after an `accept()` error that is not about one connection.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+/// Longest pause between `accept()` retries, matching axum's accept loop.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// How long `forward` waits before calling `accept()` again after `error`,
+/// which follows `failures` earlier errors without an accepted connection.
+///
+/// An error about one pending connection (aborted, reset, refused, or an
+/// interrupted or spurious wakeup) leaves the listener usable, so the loop
+/// retries at once. Anything else, such as `EMFILE` or `ENFILE`, may clear
+/// once other sockets close, so the loop backs off exponentially up to
+/// `ACCEPT_BACKOFF_MAX` instead of stopping the forwarder for good.
+fn accept_retry_delay(error: &std::io::Error, failures: u32) -> Duration {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    ) {
+        return Duration::ZERO;
+    }
+    ACCEPT_BACKOFF_MIN
+        .saturating_mul(2u32.saturating_pow(failures.min(16)))
+        .min(ACCEPT_BACKOFF_MAX)
+}
+
+/// Sleeps for `delay` and returns `false` if `stop` is cancelled first.
+async fn wait_unless_stopped(stop: &CancellationToken, delay: Duration) -> bool {
+    tokio::select! {
+        _ = stop.cancelled() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn accept_errors_about_one_connection_retry_at_once() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+        ] {
+            assert_eq!(accept_retry_delay(&Error::from(kind), 5), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn resource_exhaustion_on_accept_backs_off_up_to_a_cap() {
+        // Errors that are not about one connection, such as EMFILE, back off.
+        let emfile = std::io::Error::other("too many open files");
+        assert_eq!(accept_retry_delay(&emfile, 0), ACCEPT_BACKOFF_MIN);
+        assert_eq!(accept_retry_delay(&emfile, 1), ACCEPT_BACKOFF_MIN * 2);
+        assert_eq!(accept_retry_delay(&emfile, 3), ACCEPT_BACKOFF_MIN * 8);
+        assert_eq!(accept_retry_delay(&emfile, 7), ACCEPT_BACKOFF_MAX);
+        assert_eq!(accept_retry_delay(&emfile, u32::MAX), ACCEPT_BACKOFF_MAX);
+        #[cfg(unix)]
+        {
+            let raw = std::io::Error::from_raw_os_error(libc::EMFILE);
+            assert_eq!(accept_retry_delay(&raw, 0), ACCEPT_BACKOFF_MIN);
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_backoff_wakes_up_on_stop() {
+        let stop = CancellationToken::new();
+        let waiter = tokio::spawn({
+            let stop = stop.clone();
+            async move { wait_unless_stopped(&stop, Duration::from_secs(3600)).await }
+        });
+        stop.cancel();
+        let resumed = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("backoff must end when the forwarder stops")
+            .expect("waiter task");
+        assert!(!resumed);
+        assert!(wait_unless_stopped(&CancellationToken::new(), Duration::ZERO).await);
+    }
 
     #[tokio::test]
     async fn authentication_rotation_and_shutdown_preserve_tcp_semantics() -> Result<()> {
