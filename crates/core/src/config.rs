@@ -287,21 +287,58 @@ pub fn migrate_legacy_workflows_dir(
     if !legacy.is_dir() || target.exists() {
         return Ok(0);
     }
-    fs::create_dir_all(&target)
-        .with_context(|| format!("failed to create workflows directory: {}", target.display()))?;
+    // The copies go to a staging folder next to the target, which is renamed
+    // into place only once every file is there. A copy cut short leaves no
+    // partial `workflows_dir` that would stop the next start from retrying.
+    let (parent, name) = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => (parent, name.to_string_lossy()),
+        _ => anyhow::bail!("workflows directory has no parent: {}", target.display()),
+    };
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create data directory: {}", parent.display()))?;
+    let staging_prefix = format!(".{name}.migrating.");
+    remove_stale_staging_dirs(parent, &staging_prefix);
+    let staging = tempfile::Builder::new()
+        .prefix(&staging_prefix)
+        .tempdir_in(parent)
+        .with_context(|| format!("failed to create staging directory in {}", parent.display()))?;
     let mut copied = 0;
     for entry in fs::read_dir(&legacy)
         .with_context(|| format!("failed to read legacy workflows: {}", legacy.display()))?
     {
         let entry = entry?;
         if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), target.join(entry.file_name())).with_context(|| {
+            fs::copy(entry.path(), staging.path().join(entry.file_name())).with_context(|| {
                 format!("failed to copy legacy workflow {}", entry.path().display())
             })?;
             copied += 1;
         }
     }
+    fs::rename(staging.path(), &target)
+        .with_context(|| format!("failed to create workflows directory: {}", target.display()))?;
+    // The staging path is gone now; nothing is left for its guard to remove.
+    let _ = staging.keep();
     Ok(copied)
+}
+
+/// Removes staging folders that a migration left behind when the process
+/// stopped before it could rename or remove them.
+fn remove_stale_staging_dirs(parent: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir && entry.file_name().to_string_lossy().starts_with(prefix) {
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                tracing::warn!(
+                    %error,
+                    path = %entry.path().display(),
+                    "Failed to remove an unfinished workflow migration"
+                );
+            }
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -694,6 +731,78 @@ mod tests {
         assert_eq!(config.paths.workflows_dir, PathBuf::from("my-workflows"));
 
         fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn an_unfinished_workflow_migration_is_retried_in_full() {
+        // Given: a migration that stopped after copying one file, leaving its
+        // staging folder behind and no workflows folder.
+        let root = unique_temp_dir();
+        let cwd = root.join("cwd");
+        let data_dir = root.join("state");
+        fs::create_dir_all(cwd.join("data/workflows")).expect("create legacy dir");
+        fs::write(cwd.join("data/workflows/a.json"), "{}").expect("write workflow");
+        fs::write(cwd.join("data/workflows/b.json"), "{}").expect("write workflow");
+        let leftover = data_dir.join(".workflows.migrating.interrupted");
+        fs::create_dir_all(&leftover).expect("create leftover staging dir");
+        fs::write(leftover.join("a.json"), "{}").expect("write partial copy");
+        let paths = PathsConfig::default();
+
+        // When: the next start migrates again.
+        let copied = migrate_legacy_workflows_dir(&paths, &data_dir, &cwd).expect("migrate");
+
+        // Then: every file arrives and the leftover is gone.
+        assert_eq!(copied, 2);
+        assert!(data_dir.join("workflows/a.json").is_file());
+        assert!(data_dir.join("workflows/b.json").is_file());
+        let names: Vec<String> = fs::read_dir(&data_dir)
+            .expect("list data dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["workflows"]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_workflow_copy_leaves_no_workflows_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        // Given: a legacy file that cannot be read.
+        let root = unique_temp_dir();
+        let cwd = root.join("cwd");
+        let data_dir = root.join("state");
+        fs::create_dir_all(cwd.join("data/workflows")).expect("create legacy dir");
+        let unreadable = cwd.join("data/workflows/locked.json");
+        fs::write(&unreadable, "{}").expect("write workflow");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::read(&unreadable).is_ok() {
+            // Root reads it anyway; nothing to test.
+            fs::remove_dir_all(&root).ok();
+            return;
+        }
+
+        // When: the migration fails partway.
+        let result = migrate_legacy_workflows_dir(&PathsConfig::default(), &data_dir, &cwd);
+
+        // Then: no partial workflows folder or staging folder is left, so the
+        // next start tries again.
+        assert!(result.is_err());
+        assert!(!data_dir.join("workflows").exists());
+        assert_eq!(fs::read_dir(&data_dir).expect("list data dir").count(), 0);
+
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(
+            migrate_legacy_workflows_dir(&PathsConfig::default(), &data_dir, &cwd).expect("retry"),
+            1
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
