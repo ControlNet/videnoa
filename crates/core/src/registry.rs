@@ -135,7 +135,7 @@ pub fn register_all_nodes(registry: &mut NodeRegistry) {
         Ok(Box::new(ConstantNode::from_params(&params)?))
     });
     registry.register("WorkflowInput", |params| {
-        Ok(Box::new(WorkflowInputNode::from_params(&params)))
+        Ok(Box::new(WorkflowInputNode::from_params(&params)?))
     });
     registry.register("WorkflowOutput", |params| {
         Ok(Box::new(WorkflowOutputNode::from_params(&params)))

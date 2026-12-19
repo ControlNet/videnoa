@@ -39,18 +39,33 @@ impl WorkflowInputNode {
         }
     }
 
-    pub fn from_params(params: &HashMap<String, serde_json::Value>) -> Self {
+    /// Port names that are also the names of node params, so a value
+    /// injected for such a port would replace the port definitions, or be
+    /// skipped by `PipelineGraph::inject_workflow_input_params`.
+    pub(crate) const RESERVED_PORT_NAMES: [&str; 3] =
+        ["ports", "interface_inputs", "interface_outputs"];
+
+    pub fn from_params(params: &HashMap<String, serde_json::Value>) -> Result<Self> {
         let ports = params
             .get("ports")
             .and_then(|v| v.as_array())
             .map(|arr| parse_port_definitions(arr, true))
             .unwrap_or_default();
+        if let Some(port) = ports
+            .iter()
+            .find(|port| Self::RESERVED_PORT_NAMES.contains(&port.name.as_str()))
+        {
+            bail!(
+                "WorkflowInput: port name '{}' is reserved; rename the port",
+                port.name
+            );
+        }
         let injected: HashMap<String, serde_json::Value> = params
             .iter()
             .filter(|(k, _)| *k != "ports")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        Self { ports, injected }
+        Ok(Self { ports, injected })
     }
 }
 
@@ -926,6 +941,25 @@ mod tests {
     }
 
     #[test]
+    fn workflow_input_ports_named_like_its_params_fail_validation() {
+        let registry = crate::registry::build_default_registry();
+        for name in WorkflowInputNode::RESERVED_PORT_NAMES {
+            let graph: crate::graph::PipelineGraph = serde_json::from_value(serde_json::json!({
+                "nodes": [{"id": "wi", "node_type": "WorkflowInput", "params": {
+                    "ports": [{"name": name, "port_type": "Str", "default_value": "x"}]
+                }}],
+                "connections": []
+            }))
+            .unwrap();
+            let error = graph.validate(&registry).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("port name '{name}' is reserved")),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn test_workflow_input_from_params() {
         let mut params = HashMap::new();
         params.insert(
@@ -936,7 +970,7 @@ mod tests {
                 {"name": "path", "port_type": "Path"}
             ]),
         );
-        let node = WorkflowInputNode::from_params(&params);
+        let node = WorkflowInputNode::from_params(&params).unwrap();
         assert_eq!(node.output_ports().len(), 3);
         assert_eq!(node.output_ports()[0].port_type, PortType::Int);
         assert_eq!(node.output_ports()[1].port_type, PortType::Float);
