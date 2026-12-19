@@ -11,6 +11,9 @@ use crate::persistence::CasOutcome;
 struct State {
     config: ControllerConfig,
     generation: u64,
+    /// The last version this run may hand out, when the next run starts
+    /// right above it.
+    max_generation: Option<u64>,
     updated_at: chrono::DateTime<Utc>,
     config_file: Option<PathBuf>,
 }
@@ -60,6 +63,7 @@ impl Default for ConfigManager {
             state: Arc::new(RwLock::new(State {
                 config: ControllerConfig::default(),
                 generation: 0,
+                max_generation: None,
                 updated_at: Utc::now(),
                 config_file: None,
             })),
@@ -72,22 +76,35 @@ impl ConfigManager {
     /// Installs a startup snapshot before runtime components start.
     /// `None` supplies ephemeral configuration for embedded callers and tests.
     pub fn initialize(&self, config: ControllerConfig, workspace: Option<PathBuf>) {
-        self.initialize_at(config, workspace, 0);
+        self.install(config, workspace, 0, None);
     }
 
-    /// Installs a startup snapshot whose settings version starts at
-    /// `first_version`.
+    /// Installs a startup snapshot whose settings versions are the range of
+    /// `VERSIONS_PER_START` versions from `first_version`, which
+    /// [`first_settings_version`] reserved for this run.
     pub(crate) fn initialize_at(
         &self,
         config: ControllerConfig,
         workspace: Option<PathBuf>,
         first_version: u64,
     ) {
+        let max_generation = first_version + (VERSIONS_PER_START - 1);
+        self.install(config, workspace, first_version, Some(max_generation));
+    }
+
+    fn install(
+        &self,
+        config: ControllerConfig,
+        workspace: Option<PathBuf>,
+        generation: u64,
+        max_generation: Option<u64>,
+    ) {
         let config_file = workspace.map(|_| config.paths.data_root.join("controller.toml"));
         *self.write() = State {
             config,
             config_file,
-            generation: first_version,
+            generation,
+            max_generation,
             updated_at: Utc::now(),
         };
     }
@@ -185,6 +202,15 @@ impl ConfigManager {
         if state.generation != expected {
             return Ok(CasOutcome::Conflict);
         }
+        if let Some(maximum) = state.max_generation {
+            if state.generation >= maximum {
+                return Err(ConfigError::NumericOverflow {
+                    field: "settings_version",
+                    value: state.generation,
+                    maximum,
+                });
+            }
+        }
         let document = config.to_toml()?;
         ControllerConfig::from_toml_in(&document, std::path::Path::new("."))?;
         if let Some(config_file) = &state.config_file {
@@ -201,7 +227,12 @@ impl ConfigManager {
     pub(crate) fn pause_for_shutdown(&self) {
         let mut state = self.write();
         state.config.scheduler.paused = true;
-        state.generation += 1;
+        if state
+            .max_generation
+            .is_none_or(|maximum| state.generation < maximum)
+        {
+            state.generation += 1;
+        }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
@@ -213,5 +244,40 @@ impl ConfigManager {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConfigError, ConfigManager, ControllerConfig, VERSIONS_PER_START};
+
+    #[test]
+    fn a_run_stops_at_the_last_version_of_its_range() -> Result<(), Box<dyn std::error::Error>> {
+        // Given: a durable run whose settings reached the last version of its range.
+        let workspace = tempfile::TempDir::new()?;
+        let mut config = ControllerConfig::default();
+        config.paths.data_root = workspace.path().to_path_buf();
+        let config_file = workspace.path().join("controller.toml");
+        std::fs::write(&config_file, "unchanged")?;
+        let manager = ConfigManager::default();
+        manager.initialize_at(
+            config.clone(),
+            Some(workspace.path().to_path_buf()),
+            VERSIONS_PER_START,
+        );
+        let last = 2 * VERSIONS_PER_START - 1;
+        manager.write().generation = last;
+
+        // When: a save and the shutdown pause try to advance it.
+        let saved = manager.commit(config, last);
+        manager.pause_for_shutdown();
+
+        // Then: the save is refused before controller.toml is written, and the
+        // version never enters the next run's range.
+        assert!(matches!(saved, Err(ConfigError::NumericOverflow { .. })));
+        assert_eq!(std::fs::read_to_string(&config_file)?, "unchanged");
+        assert_eq!(manager.read().generation, last);
+        assert!(manager.read().config.scheduler.paused);
+        Ok(())
     }
 }
