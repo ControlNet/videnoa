@@ -1,5 +1,5 @@
 import { Loader2, Play } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { PortField } from "@/components/shared/PortField";
@@ -50,11 +50,20 @@ export function RunFromEditorDialog({
 		if (open) setParamValues(buildDefaults(inputs));
 	}
 
+	// Changes whenever the dialog opens or closes. A submission made before
+	// that answers into a dialog the user has already left: it must not close
+	// the one open now or navigate away from it.
+	const openCycleRef = useRef(0);
+	useEffect(() => {
+		openCycleRef.current += 1;
+	}, [open]);
+
 	const handleParamChange = useCallback((name: string, value: ParamValue) => {
 		setParamValues((prev) => ({ ...prev, [name]: value }));
 	}, []);
 
 	const handleSubmit = useCallback(async () => {
+		const openCycle = openCycleRef.current;
 		setSubmitting(true);
 		try {
 			const workflowState = useWorkflowStore.getState();
@@ -76,6 +85,7 @@ export function RunFromEditorDialog({
 				return;
 			}
 			useWorkflowStore.getState().setSubmittedJobId(jobId);
+			if (openCycle !== openCycleRef.current) return;
 			onOpenChange(false);
 			void navigate("/jobs");
 		} catch (err: unknown) {

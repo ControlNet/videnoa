@@ -226,7 +226,13 @@ export function EditorToolbar({ onAutoLayout, onFitView }: EditorToolbarProps) {
 				setSaveDesc("");
 			} catch (err) {
 				if (!overwrite && apiErrorCode(err) === "workflow_exists") {
-					setReplaceRequest(request);
+					// Asking to replace makes sense only over the canvas it was saved from.
+					if (
+						useWorkflowStore.getState().documentGeneration ===
+						request.documentGeneration
+					) {
+						setReplaceRequest(request);
+					}
 					return;
 				}
 				setReplaceRequest(null);

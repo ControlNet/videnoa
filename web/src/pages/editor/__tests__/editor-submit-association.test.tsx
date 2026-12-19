@@ -114,6 +114,34 @@ describe("editor submit paths record the canvas job", () => {
 		},
 	);
 
+	it("does not close or leave the reopened run dialog when an earlier submission answers", async () => {
+		let resolveSubmit!: (jobId: string) => void;
+		useJobStore.setState({
+			submitJob: vi.fn().mockReturnValue(
+				new Promise<string>((resolve) => {
+					resolveSubmit = resolve;
+				}),
+			),
+		});
+		const onOpenChange = vi.fn();
+		const view = render(<RunFromEditorDialog open onOpenChange={onOpenChange} inputs={[]} />);
+		fireEvent.click(screen.getByRole("button", { name: "Run" }));
+		await waitFor(() => expect(useJobStore.getState().submitJob).toHaveBeenCalled());
+
+		// Escape, then Run again on the same workflow before the answer.
+		view.rerender(<RunFromEditorDialog open={false} onOpenChange={onOpenChange} inputs={[]} />);
+		view.rerender(<RunFromEditorDialog open onOpenChange={onOpenChange} inputs={[]} />);
+		await act(async () => {
+			resolveSubmit("job-earlier");
+			await Promise.resolve();
+		});
+
+		// The job is still this canvas's; the reopened dialog stays.
+		expect(useWorkflowStore.getState().submittedJobId).toBe("job-earlier");
+		expect(onOpenChange).not.toHaveBeenCalled();
+		expect(navigate).not.toHaveBeenCalled();
+	});
+
 	it("guards toolbar Run against double clicks while submission is in flight", async () => {
 		let resolveSubmit!: (jobId: string) => void;
 		const submitJob = vi.fn().mockReturnValue(

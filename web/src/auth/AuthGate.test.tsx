@@ -236,3 +236,27 @@ it('neither retries an old session write nor lets its token refresh replace the 
   await authenticatedFetch('/api/config', { method: 'PUT', body: '{}' });
   expect(calls.at(-1)).toEqual({ url: '/api/config', token: fresh });
 });
+
+// Another tab changed the password: this tab re-reads its session and gets a
+// rotated one, while a request sent before the rotation is still in flight.
+it('does not sign out a session refreshed after rotation for a 401 sent before it', async () => {
+  const late = deferredResponse();
+  const rotated = crypto.randomUUID();
+  vi.stubGlobal('fetch', vi.fn((url: string) => (url === '/api/auth/session'
+    ? Promise.resolve(Response.json({ password_enabled: true, authenticated: true, csrf_token: rotated }))
+    : late.promise)));
+  const expired = vi.fn();
+  window.addEventListener('videnoa-auth-expired', expired);
+  try {
+    useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: testCsrf });
+    const request = authenticatedFetch('/api/jobs');
+    await useAuthStore.getState().refresh();
+    expect(useAuthStore.getState().session?.csrf_token).toBe(rotated);
+
+    late.resolve(new Response('', { status: 401 }));
+    expect((await request).status).toBe(401);
+    expect(expired).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener('videnoa-auth-expired', expired);
+  }
+});

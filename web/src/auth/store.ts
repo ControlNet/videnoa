@@ -17,7 +17,7 @@ interface AuthState {
 // Bumped by every accept and refresh, so a session check that resolves after a
 // newer one (or after a sign-in) is ignored instead of overwriting it.
 let authEpoch = 0;
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   session: null,
   error: null,
   // Every accepted session (sign-in, sign-out, expiry, password change) ends
@@ -29,6 +29,17 @@ export const useAuthStore = create<AuthState>((set) => ({
     try {
       const session = await authRequest('/api/auth/session');
       if (epoch !== authEpoch) return;
+      // A different session (another tab changed the password, or signed in
+      // or out) ends the requests of the one before it, as accept does.
+      const prev = get().session;
+      if (
+        prev !== null
+        && (prev.authenticated !== session.authenticated
+          || prev.password_enabled !== session.password_enabled
+          || prev.csrf_token !== session.csrf_token)
+      ) {
+        startAuthGeneration();
+      }
       setCsrfToken(session.csrf_token ?? null);
       set({ session, error: null });
     } catch (error) {

@@ -16,7 +16,7 @@ vi.hoisted(() => {
 	});
 });
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ApiError, saveWorkflow } from "@/api/client";
 import { toast } from "@/components/shared/Toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -264,6 +264,29 @@ describe("EditorToolbar save", () => {
 		await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
 		expect(useWorkflowStore.getState().currentFile).toBeNull();
 		expect(selectIsDirty(useWorkflowStore.getState())).toBe(true);
+	});
+
+	it("does not ask to replace over a canvas loaded while Save as ran", async () => {
+		let rejectSave: (err: unknown) => void = () => {};
+		vi.mocked(saveWorkflow).mockReturnValueOnce(
+			new Promise((_, reject) => {
+				rejectSave = reject;
+			}),
+		);
+		renderToolbar();
+
+		await saveAs("A");
+		await waitFor(() => expect(saveWorkflow).toHaveBeenCalledTimes(1));
+		useWorkflowStore.getState().loadWorkflow({
+			nodes: [{ id: "p2", node_type: "Print", params: { value: "y" } }],
+			connections: [],
+		});
+		await act(async () => {
+			rejectSave(new ApiError(409, "exists", { error: "exists", code: "workflow_exists" }));
+		});
+
+		expect(screen.queryByRole("dialog", { name: "Replace workflow?" })).toBeNull();
+		expect(saveWorkflow).toHaveBeenCalledTimes(1);
 	});
 
 	it("explains that a preset's name cannot be used", async () => {
