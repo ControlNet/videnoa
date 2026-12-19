@@ -569,3 +569,44 @@ fn cancelling_a_key_again_restarts_its_fence() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn deleting_history_fences_the_key_but_rolling_back_an_admission_does_not() -> Result<()> {
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let connection = Connection::open(dir.path().join("jobs.db"))?;
+    for (id, key) in [
+        ("history", "history-key"),
+        ("unloadable", "unloadable-key"),
+        ("rolled-back", "rolled-back-key"),
+    ] {
+        connection.execute(
+            "INSERT INTO jobs (id, status, workflow_json, created_at, workflow_name,
+                               workflow_source, updated_at, idempotency_key, request_fingerprint)
+             VALUES (?1, 'completed', '{}', '2026-10-01T00:00:00+00:00', 'x', 'api_run',
+                     '2026-10-01T00:00:00+00:00', ?2, 'fingerprint')",
+            rusqlite::params![id, key],
+        )?;
+    }
+    let fenced = || -> Result<Vec<String>> {
+        let mut statement = connection.prepare(
+            "SELECT idempotency_key FROM cancelled_idempotency_keys ORDER BY idempotency_key",
+        )?;
+        let keys = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(keys)
+    };
+
+    assert_eq!(persistence.delete_job("rolled-back")?, 1);
+    assert!(fenced()?.is_empty());
+
+    assert_eq!(persistence.delete_job_history("history")?, 1);
+    assert_eq!(persistence.delete_unloaded_job("unloadable")?, 1);
+    assert_eq!(fenced()?, ["history-key", "unloadable-key"]);
+
+    // Deleting a row that is already gone fences nothing new.
+    assert_eq!(persistence.delete_job_history("rolled-back")?, 0);
+    assert_eq!(fenced()?.len(), 2);
+    Ok(())
+}

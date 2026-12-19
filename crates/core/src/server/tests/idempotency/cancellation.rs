@@ -63,6 +63,56 @@ fn hold_claims(
     (entered_rx, release_tx)
 }
 
+fn delete_job(id: &str) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/jobs/{id}"))
+        .body(Body::empty())
+        .expect("build request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_keyed_jobs_history_refuses_a_late_duplicate_run() -> Result<()> {
+    // Given: a keyed run that was accepted and then cancelled.
+    let fixture = RunFixture::new(200)?;
+    let key = "deleted-history-key";
+    let params = serde_json::json!({"input": "deleted.mkv"});
+    let (status, created) =
+        response_json(fixture.router(), request(Some(key), params.clone())).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let job_id = created["id"].as_str().expect("job id").to_owned();
+    let (status, _) = send(fixture.router(), delete_job(&job_id)).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !fixture
+            .state
+            .inner
+            .jobs
+            .get(&job_id)
+            .is_some_and(|job| job.status.is_terminal())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cancelled job finishes");
+    assert_eq!(cancelled_key_count(&fixture.data_dir)?, 0);
+
+    // When: its history is deleted.
+    let (status, _) = send(fixture.router(), delete_job(&job_id)).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(persisted_job_count(&fixture.data_dir)?, 0);
+
+    // Then: a delayed duplicate of the original run creates no new job.
+    let (status, body) = response_json(fixture.router(), request(Some(key), params)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "submission_cancelled", "{body}");
+    assert_eq!(persisted_job_count(&fixture.data_dir)?, 0);
+    assert!(fixture.state.inner.jobs.is_empty());
+    assert_eq!(cancelled_key_count(&fixture.data_dir)?, 1);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_key_refuses_a_late_run_even_after_a_restart() -> Result<()> {
     // Given: a worker that never saw a run with the key.

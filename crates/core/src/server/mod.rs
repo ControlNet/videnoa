@@ -3144,7 +3144,7 @@ async fn delete_job_history(
             Ok(StatusCode::NO_CONTENT)
         }
         Some(true) => {
-            let rows = persistence.delete_job(&id).map_err(|e| {
+            let rows = persistence.delete_job_history(&id).map_err(|e| {
                 AppError::Internal(format!("failed to delete job history row: {e:#}"))
             })?;
             if rows != 1 {

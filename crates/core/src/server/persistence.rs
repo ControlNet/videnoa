@@ -806,11 +806,39 @@ impl JobsPersistence {
         Ok(deleted_rows)
     }
 
+    /// Deletes a finished job's history row, as `DELETE /api/jobs/{id}` does.
+    /// Unlike [`Self::delete_job`], which also rolls back an admission that
+    /// never happened, it fences the job's idempotency key in the same
+    /// transaction: once the row is gone nothing maps the key to the job, and
+    /// a late duplicate of the run that created it would create a new one.
+    pub(crate) fn delete_job_history(&self, job_id: &str) -> Result<usize> {
+        let deleted_rows = self.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let key = Self::idempotency_key_of(&tx, job_id)?;
+            let deleted_rows = tx
+                .execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
+                .with_context(|| format!("failed to delete persisted job {job_id}"))?;
+            tx.execute(
+                "DELETE FROM job_staged_files WHERE job_id = ?1",
+                params![job_id],
+            )?;
+            if let (Some(key), true) = (key, deleted_rows > 0) {
+                Self::fence_idempotency_key(&tx, &key, Utc::now())?;
+            }
+            tx.commit()?;
+            Ok(deleted_rows)
+        })?;
+        self.remove_pending_terminal_sidecar(job_id);
+        Ok(deleted_rows)
+    }
+
     /// Removes a persisted row that is not present in runtime `jobs`, refusing
     /// to touch pre-acceptance `admitting` rows that are currently in flight.
+    /// Like [`Self::delete_job_history`], it fences the row's idempotency key.
     pub(crate) fn delete_unloaded_job(&self, job_id: &str) -> Result<usize> {
         let deleted_rows = self.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let key = Self::idempotency_key_of(&tx, job_id)?;
             let deleted_rows = tx
                 .execute(
                     "DELETE FROM jobs WHERE id = ?1 AND status != ?2",
@@ -822,6 +850,9 @@ impl JobsPersistence {
                     "DELETE FROM job_staged_files WHERE job_id = ?1",
                     params![job_id],
                 )?;
+                if let Some(key) = key {
+                    Self::fence_idempotency_key(&tx, &key, Utc::now())?;
+                }
             }
             tx.commit()?;
             Ok(deleted_rows)

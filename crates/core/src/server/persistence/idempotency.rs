@@ -210,6 +210,21 @@ impl JobsPersistence {
         )
     }
 
+    /// The idempotency key of job `job_id`'s row, if it has one.
+    pub(super) fn idempotency_key_of(
+        connection: &rusqlite::Connection,
+        job_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        Ok(connection
+            .query_row(
+                "SELECT idempotency_key FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     fn key_cancelled(connection: &rusqlite::Connection, key: &str) -> rusqlite::Result<bool> {
         connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM cancelled_idempotency_keys WHERE idempotency_key = ?1)",
