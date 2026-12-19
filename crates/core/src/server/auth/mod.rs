@@ -356,7 +356,9 @@ fn load_or_create_cookie_name(conn: &Connection) -> anyhow::Result<String> {
 impl AuthService {
     pub fn open(dir: &Path, policy: AuthConfig) -> anyhow::Result<Self> {
         policy.validate()?;
-        let (lock, connection) = open_database(dir)?;
+        let (lock, mut connection) = open_database(dir)?;
+        // The policy may have changed while the service was stopped.
+        reconcile_sessions(&mut connection, &policy, Utc::now().timestamp())?;
         let cookie_name = load_or_create_cookie_name(&connection)?;
         let known_iroh_peers = load_known_iroh_peers(&connection)?;
         let stored = stored_hash(&connection)?;
@@ -440,6 +442,14 @@ impl AuthService {
 
     pub(super) fn reconfigure(&self, policy: AuthConfig) -> anyhow::Result<()> {
         policy.validate()?;
+        // Under the database lock, as `execute` reads the policy, so no
+        // operation sees the new policy before the sessions match it.
+        let mut database = self
+            .0
+            .database
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Authentication storage unavailable"))?;
+        reconcile_sessions(&mut database.connection, &policy, Utc::now().timestamp())?;
         *self
             .0
             .policy
@@ -469,6 +479,36 @@ impl AuthService {
         .await
         .map_err(|_| AuthError::Unavailable)?
     }
+}
+/// Makes the stored sessions match `policy` for good: deletes those issued
+/// for the other `secure_cookie` setting, clamps every deadline to the
+/// policy's limits and deletes the sessions that have expired. Checking the
+/// limits only when a session is used would let a session left unused while
+/// the policy was stricter come back once the policy is relaxed again.
+fn reconcile_sessions(
+    connection: &mut Connection,
+    policy: &AuthConfig,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM sessions WHERE secure != ?",
+        [policy.secure_cookie],
+    )?;
+    transaction.execute(
+        "UPDATE sessions SET
+            expires = MIN(expires, created + ?1),
+            idle_expires = MIN(idle_expires, last_seen + ?2, created + ?1)",
+        params![
+            policy.session_absolute_seconds as i64,
+            policy.session_idle_seconds as i64
+        ],
+    )?;
+    transaction.execute(
+        "DELETE FROM sessions WHERE expires <= ?1 OR idle_expires <= ?1",
+        [now],
+    )?;
+    transaction.commit()
 }
 fn stored_hash(conn: &Connection) -> Result<Option<String>, AuthError> {
     Ok(conn

@@ -302,6 +302,139 @@ async fn shortening_expiry_is_immediate_and_extending_does_not_revive_sessions()
     .is_err());
 }
 
+fn session_count(service: &AuthService) -> i64 {
+    service
+        .0
+        .database
+        .lock()
+        .unwrap()
+        .connection
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn toggling_secure_cookie_back_does_not_revive_unused_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let reply = service.execute(context(None), setup("a")).await.unwrap();
+    let secure = AuthConfig {
+        secure_cookie: true,
+        ..AuthConfig::default()
+    };
+
+    // The session is not used while the policy differs.
+    service.reconfigure(secure.clone()).unwrap();
+    service.reconfigure(AuthConfig::default()).unwrap();
+    assert_eq!(session_count(&service), 0);
+    assert!(matches!(
+        service
+            .execute(context(Some(&reply)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Also when the policy changed while the service was stopped.
+    let reply = service
+        .execute(
+            context(None),
+            Action::Login {
+                password: "a".into(),
+            },
+        )
+        .await
+        .unwrap();
+    drop(service);
+    drop(AuthService::open(dir.path(), secure).unwrap());
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    assert_eq!(session_count(&service), 0);
+    assert!(matches!(
+        service
+            .execute(context(Some(&reply)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn a_session_unused_while_expiry_was_shorter_stays_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let short = AuthConfig {
+        session_absolute_seconds: 30,
+        session_idle_seconds: 20,
+        secure_cookie: false,
+    };
+    let age_sessions = |service: &AuthService| {
+        let now = Utc::now().timestamp();
+        service
+            .0
+            .database
+            .lock()
+            .unwrap()
+            .connection
+            .execute(
+                "UPDATE sessions SET created=?, last_seen=?",
+                params![now - 60, now - 10],
+            )
+            .unwrap();
+    };
+    let reply = service.execute(context(None), setup("a")).await.unwrap();
+    age_sessions(&service);
+
+    // Shortening and lengthening again without using the session.
+    service.reconfigure(short.clone()).unwrap();
+    service.reconfigure(AuthConfig::default()).unwrap();
+    assert!(matches!(
+        service
+            .execute(context(Some(&reply)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // A session within the shorter limits keeps its clamped deadlines.
+    let fresh = service
+        .execute(
+            context(None),
+            Action::Login {
+                password: "a".into(),
+            },
+        )
+        .await
+        .unwrap();
+    service.reconfigure(short.clone()).unwrap();
+    service.reconfigure(AuthConfig::default()).unwrap();
+    let (expires, idle_expires): (i64, i64) = service
+        .0
+        .database
+        .lock()
+        .unwrap()
+        .connection
+        .query_row("SELECT expires, idle_expires FROM sessions", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert!(expires <= Utc::now().timestamp() + 30);
+    assert!(idle_expires <= Utc::now().timestamp() + 20);
+    assert!(service
+        .execute(context(Some(&fresh)), Action::Check { mutation: false })
+        .await
+        .is_ok());
+
+    // Across restarts: stopped once with the shorter policy.
+    age_sessions(&service);
+    drop(service);
+    drop(AuthService::open(dir.path(), short).unwrap());
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    assert_eq!(session_count(&service), 0);
+    assert!(matches!(
+        service
+            .execute(context(Some(&fresh)), Action::Check { mutation: false })
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+}
+
 #[tokio::test]
 async fn http_routes_protect_business_apis_but_keep_health_and_websocket_public() {
     use axum::body::{to_bytes, Body};
