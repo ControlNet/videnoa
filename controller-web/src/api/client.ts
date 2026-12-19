@@ -102,7 +102,13 @@ export function createApiClient(options: ClientOptions): ApiClient {
     timeout: 15_000,
   })
 
-  async function send(path: string, method: RequestMethod, requestOptions: TransportOptions, generation: number): Promise<Response> {
+  async function send(
+    path: string,
+    method: RequestMethod,
+    requestOptions: TransportOptions,
+    generation: number,
+    installProof = true,
+  ): Promise<Response> {
     const headers = new Headers()
     for (const [name, value] of Object.entries(requestOptions.headers ?? {})) headers.set(name, value)
     if (method !== "GET" && csrfProof !== null) {
@@ -125,7 +131,7 @@ export function createApiClient(options: ClientOptions): ApiClient {
     }
 
     const rotatedProof = response.headers.get("x-csrf-token")
-    if (rotatedProof !== null && generation === authGeneration) csrfProof = rotatedProof
+    if (installProof && rotatedProof !== null && generation === authGeneration) csrfProof = rotatedProof
     return response
   }
 
@@ -157,15 +163,20 @@ export function createApiClient(options: ClientOptions): ApiClient {
     if (proofRefresh?.generation === authGeneration) return proofRefresh.promise
     const generation = authGeneration
     const promise = (async () => {
-      const response = await send("api/auth/session", "GET", {}, generation)
+      // The proof is installed only once the body says whose session it is:
+      // a mutation rejected meanwhile must wait for this answer, not retry
+      // with a proof that may belong to another session.
+      const response = await send("api/auth/session", "GET", {}, generation, false)
       if (response.status === 401) throw await failure(response, generation)
       if (!response.ok || generation !== authGeneration) return null
       const session = sessionSchema.safeParse(await readJson(response))
-      if (session.success && sessionId !== null && session.data.id !== sessionId) {
-        setSession(session.data.id)
-        return null
-      }
-      return response.headers.get("x-csrf-token")
+      // A sign-out or sign-in while the body was read makes this answer stale.
+      if (generation !== authGeneration) return null
+      const rotatedProof = response.headers.get("x-csrf-token")
+      const rotated = session.success && sessionId !== null && session.data.id !== sessionId
+      if (rotated) setSession(session.data.id)
+      if (rotatedProof !== null) csrfProof = rotatedProof
+      return rotated ? null : rotatedProof
     })().finally(() => {
       if (proofRefresh?.promise === promise) proofRefresh = null
     })

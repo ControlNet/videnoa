@@ -430,6 +430,80 @@ describe("same-origin API client", () => {
       expect(sent).toEqual([{ method: "PUT", path: "/api/settings", proof: "stale" }])
     })
 
+    /** A session read whose headers arrive at once and whose body waits for `finish`. */
+    function heldSessionRead(proof: string) {
+      let finish: (body: unknown) => void = () => {}
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          finish = (value) => {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify(value)))
+            controller.close()
+          }
+        },
+      })
+      const response = new Response(body, { headers: { "content-type": "application/json", "x-csrf-token": proof } })
+      return { response, finish: (value: unknown) => finish(value) }
+    }
+
+    it("does not replay a concurrent mutation under a session the proof refresh is still reading", async () => {
+      // Given: two mutations of session A rejected for a stale proof, the second one later,
+      // while the proof refresh has received session B's headers but not yet its body.
+      const rotated = { ...session, id: "550e8400-e29b-41d4-a716-446655440001" }
+      const held = heldSessionRead("fresh")
+      let rejectSecond: (response: Response) => void = () => {}
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") return held.response
+        if (entry.method === "DELETE" && entry.proof === "stale") return new Promise<Response>((resolve) => { rejectSecond = resolve })
+        return entry.proof === "fresh" ? ok() : proofRejected()
+      })
+      client.setSession(session.id)
+      const first = client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })
+      const second = client.request("api/workers/1", { method: "DELETE", schema: sessionSchema })
+      await vi.waitFor(() => expect(sent.filter((entry) => entry.path === "/api/auth/session")).toHaveLength(1))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      // When: the second rejection arrives, then the refresh reads that the session is B.
+      rejectSecond(proofRejected())
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      held.finish(rotated)
+
+      // Then: neither mutation of session A is replayed with session B's proof.
+      await expect(first).rejects.toMatchObject({ code: "forbidden" })
+      await expect(second).rejects.toMatchObject({ code: "forbidden" })
+      expect(sent.filter((entry) => entry.proof === "fresh")).toEqual([])
+    })
+
+    it("keeps the new session when a refresh from the old one finishes reading after a sign-in", async () => {
+      // Given: a stale-proof rejection in session A whose proof refresh is still reading its body.
+      const onUnauthorized = vi.fn()
+      const sessionB = "550e8400-e29b-41d4-a716-446655440001"
+      const held = heldSessionRead("old-session")
+      let expireLater: (response: Response) => void = () => {}
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") return held.response
+        if (entry.path === "/api/workers") return new Promise<Response>((resolve) => { expireLater = resolve })
+        return proofRejected()
+      }, onUnauthorized)
+      client.setSession(session.id)
+      const mutation = client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })
+      await vi.waitFor(() => expect(sent.filter((entry) => entry.path === "/api/auth/session")).toHaveLength(1))
+
+      // When: the operator signs out and into session B, then the old read shows session A.
+      client.setSession(null)
+      client.setSession(sessionB)
+      held.finish(session)
+      await expect(mutation).rejects.toMatchObject({ code: "forbidden" })
+
+      // Then: the client still names session B, so session B's own 401 signs it out.
+      const request = client.request("api/workers", { schema: sessionSchema })
+      await vi.waitFor(() => expect(sent.filter((entry) => entry.path === "/api/workers")).toHaveLength(1))
+      client.setSession(sessionB)
+      expireLater(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } }))
+      await expect(request).rejects.toMatchObject({ code: "unauthorized" })
+      expect(onUnauthorized).toHaveBeenCalledOnce()
+      expect(client.csrfProof()).toBeNull()
+    })
+
     it("ignores a 401 from a request sent before the session changed", async () => {
       // Given: a request of session A still in flight.
       const onUnauthorized = vi.fn()
