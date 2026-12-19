@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::domain::TaskId;
-use crate::lifecycle::{RequeueRetryWrite, RetryWrite};
+use crate::lifecycle::{AttemptCas, RequeueRetryWrite, RetryWrite};
 
 use super::codec::{encode_json, sqlite_u64, task_status, timestamp};
 use super::models::empty_progress;
@@ -107,6 +107,44 @@ impl Store {
         tracing::info!(task_id = %write.task_id, failed_attempt_id = %write.attempt.id, requested_worker_id = %write.requested_worker_id, "Task requeued for retry");
         Ok(CasOutcome::Applied {
             new_version: write.task_version + 1,
+        })
+    }
+
+    /// Forgets where a failed attempt's input and output are on its Worker,
+    /// before the folder holding them is deleted. The task stays failed; a
+    /// retry of the attempt then uploads its input again. Returns the
+    /// attempt's new version.
+    pub(crate) async fn forget_failed_attempt_remote_paths(
+        &self,
+        task_id: TaskId,
+        task_version: u64,
+        attempt: &AttemptCas,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<CasOutcome, PersistenceError> {
+        let result = sqlx::query(
+            "UPDATE task_attempts SET remote_input_path = NULL, remote_output_path = NULL,
+                version = version + 1, updated_at_ms = ?
+             WHERE id = ? AND task_id = ? AND status = 'failed' AND version = ?
+               AND remote_job_id IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM tasks
+                   WHERE id = ? AND status = 'failed' AND version = ?
+                     AND discarded_at_ms IS NULL
+               )",
+        )
+        .bind(timestamp(occurred_at))
+        .bind(attempt.id.to_string())
+        .bind(task_id.to_string())
+        .bind(sqlite_u64("attempt_version", attempt.version)?)
+        .bind(task_id.to_string())
+        .bind(sqlite_u64("task_version", task_version)?)
+        .execute(self.database.pool())
+        .await?;
+        if result.rows_affected() != 1 {
+            return Ok(CasOutcome::Conflict);
+        }
+        Ok(CasOutcome::Applied {
+            new_version: attempt.version + 1,
         })
     }
 

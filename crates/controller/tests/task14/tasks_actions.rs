@@ -939,3 +939,36 @@ async fn a_retryable_failure_whose_worker_was_deleted_is_purged_by_retention() -
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn discard_keeps_the_folder_pending_while_an_upload_of_the_task_is_running() -> TestResult {
+    // Given: a failed task whose upload is still running, which may create
+    // its Worker folder again after Discard deletes it.
+    let fixture = Fixture::new().await?;
+    let (address, deletes, _, server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+    )
+    .await?;
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    let task_id =
+        create_submitting_failure_without_job_id(&fixture, worker_id, "discard-uploading").await?;
+    let upload = fixture
+        .scheduler
+        .transfers()
+        .try_upload(worker_id, task_id)
+        .ok_or("upload permit taken")?;
+
+    // When: the task is discarded.
+    discard_task(&fixture, task_id).await?;
+
+    // Then: the folder is deleted, but retention still checks it later.
+    assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert!(task.discarded_worker_folder_pending);
+    drop(upload);
+    server.abort();
+    Ok(())
+}

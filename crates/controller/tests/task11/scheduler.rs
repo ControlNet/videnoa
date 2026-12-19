@@ -1,6 +1,6 @@
 use chrono::Duration;
 use videnoa_controller::domain::{
-    ComputeSlots, ConcurrencyLimit, RetrySettingsDto, SchedulerStatus, TimeoutSettingsDto,
+    ComputeSlots, ConcurrencyLimit, RetrySettingsDto, SchedulerStatus, TaskId, TimeoutSettingsDto,
 };
 use videnoa_controller::lifecycle::DurableAction;
 use videnoa_controller::persistence::SettingsUpdate;
@@ -145,13 +145,13 @@ async fn upload_and_download_limits_are_independent_with_one_upload_per_worker()
 
     // When: both upload slots and the independent download slot are occupied.
     let first_upload = limits
-        .try_upload(first_worker)
+        .try_upload(first_worker, TaskId::random())
         .ok_or_else(|| std::io::Error::other("first upload permit missing"))?;
-    assert!(limits.try_upload(first_worker).is_none());
+    assert!(limits.try_upload(first_worker, TaskId::random()).is_none());
     let second_upload = limits
-        .try_upload(second_worker)
+        .try_upload(second_worker, TaskId::random())
         .ok_or_else(|| std::io::Error::other("second upload permit missing"))?;
-    assert!(limits.try_upload(third_worker).is_none());
+    assert!(limits.try_upload(third_worker, TaskId::random()).is_none());
     let download = limits
         .try_download()
         .ok_or_else(|| std::io::Error::other("download permit missing"))?;
@@ -160,7 +160,7 @@ async fn upload_and_download_limits_are_independent_with_one_upload_per_worker()
     // Then: releasing one upload never releases or consumes the download pool.
     drop(first_upload);
     let third_upload = limits
-        .try_upload(third_worker)
+        .try_upload(third_worker, TaskId::random())
         .ok_or_else(|| std::io::Error::other("third upload permit missing"))?;
     assert!(limits.try_download().is_none());
     drop((second_upload, third_upload, download));
@@ -208,13 +208,16 @@ async fn scheduler_settings_update_has_typed_stale_conflict_and_reconfigures_lim
     assert_eq!(stale.code(), SchedulerErrorCode::Conflict);
     let first = scheduler
         .transfers()
-        .try_upload(worker_id(61))
+        .try_upload(worker_id(61), TaskId::random())
         .ok_or_else(|| std::io::Error::other("first upload missing"))?;
     let second = scheduler
         .transfers()
-        .try_upload(worker_id(62))
+        .try_upload(worker_id(62), TaskId::random())
         .ok_or_else(|| std::io::Error::other("second upload missing"))?;
-    assert!(scheduler.transfers().try_upload(worker_id(63)).is_none());
+    assert!(scheduler
+        .transfers()
+        .try_upload(worker_id(63), TaskId::random())
+        .is_none());
     let downloads = [
         scheduler.transfers().try_download(),
         scheduler.transfers().try_download(),

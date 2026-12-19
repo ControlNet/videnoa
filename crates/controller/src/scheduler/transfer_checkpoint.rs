@@ -4,6 +4,7 @@ use futures_util::future::{ready, BoxFuture, FutureExt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferCheckpointPoint {
+    BeforeUploadRequest,
     UploadCompleted,
     BeforeRemoteSubmit,
     RemoteCompletionPersisted,

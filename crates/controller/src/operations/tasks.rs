@@ -121,8 +121,9 @@ pub(super) async fn discard(
         None => (true, true),
     };
     // A folder that may still exist keeps the task from history retention,
-    // which tries to delete it again later.
-    if settled {
+    // which tries to delete it again later. An upload still running may
+    // create the folder again after the delete above.
+    if settled && !state.scheduler.transfers().is_uploading(id) {
         if let Err(error) = state.store.clear_discarded_worker_folder_pending(id).await {
             tracing::warn!(task_id = %id, %error, "Discarded task stays until retention checks its Worker folder");
         }
@@ -272,6 +273,21 @@ async fn requeue(
         }
         (None, _) => None,
     };
+    // Durably first: should the requeue below not commit, the attempt must
+    // not stay resumable at submission against an input deleted here.
+    let mut attempt = attempt.clone();
+    if matches!(mode, RetryMode::Resume(_))
+        && (attempt.attempt.remote_input_path.is_some()
+            || attempt.attempt.remote_output_path.is_some())
+    {
+        attempt.version = state
+            .lifecycle
+            .forget_remote_input(task, &attempt, Utc::now())
+            .await
+            .map_err(|error| OperationsError::from_lifecycle(&error))?;
+        attempt.attempt.remote_input_path = None;
+        attempt.attempt.remote_output_path = None;
+    }
     let workspace =
         FileApiPath::parse(&task.id.to_string()).map_err(|_| OperationsError::Internal)?;
     match client.delete_file(&workspace).await {
@@ -282,7 +298,7 @@ async fn requeue(
         .lifecycle
         .retry_requeue(
             task,
-            attempt,
+            &attempt,
             &RequeueRetryCommand {
                 requested_worker_id: requested,
                 terminal,

@@ -32,7 +32,7 @@ impl TransferExecutor {
         let _permit = self
             .resources
             .coordinator
-            .try_upload(worker_id)
+            .try_upload(worker_id, task_id)
             .ok_or(TransferError::Busy)?;
         match task.status {
             TaskStatus::Reserved => {

@@ -17,10 +17,37 @@ pub(super) struct UploadContext<'a> {
 }
 
 impl TransferExecutor {
+    /// Checks, with the upload permit held, that the task is still uploading
+    /// as read: a task cancelled, abandoned or failed and discarded since
+    /// must not get its Worker folder back from this PUT.
+    async fn ensure_still_uploading(
+        &self,
+        task: &TaskRecord,
+        attempt: &AttemptRecord,
+    ) -> Result<(), TransferError> {
+        let current = self.resources.store.task(task.id).await?;
+        if current.is_some_and(|current| {
+            current.version == task.version
+                && current.status == crate::domain::TaskStatus::Uploading
+                && current.cancel_requested_at.is_none()
+        }) {
+            let current = self.resources.store.attempt(attempt.attempt.id).await?;
+            if current.is_some_and(|current| current.version == attempt.version) {
+                return Ok(());
+            }
+        }
+        Err(TransferError::Conflict)
+    }
+
     pub(super) async fn upload_fresh(
         &self,
         context: UploadContext<'_>,
     ) -> Result<UploadOutcome, TransferError> {
+        // A paused scheduler starts no transfer, including one a manual
+        // upload retry asked for; the task waits in uploading until resume.
+        if self.resources.store.config_manager().scheduler().paused {
+            return Err(TransferError::Busy);
+        }
         let (file, size) =
             match super::upload_input::open_current(&self.resources.paths, context.task) {
                 Ok((file, size)) => (tokio::fs::File::from_std(file.into_std()), size),
@@ -56,6 +83,10 @@ impl TransferExecutor {
             task: &task,
             ..context
         };
+        self.checkpoint(super::TransferCheckpointPoint::BeforeUploadRequest)
+            .await;
+        self.ensure_still_uploading(context.task, context.attempt)
+            .await?;
         let uploaded = match context
             .client
             .upload(context.api_path, context.task.input_size, file)

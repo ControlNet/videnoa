@@ -45,9 +45,14 @@ impl LifecycleService {
             .failure
             .as_ref()
             .ok_or(LifecycleError::IllegalCommand)?;
-        let RetryMode::Resume(stage) = Lifecycle::retry_mode(failure) else {
+        let RetryMode::Resume(mut stage) = Lifecycle::retry_mode(failure) else {
             return Err(retry_error(failure.failure_code));
         };
+        // The input is gone from the Worker: a retry that moved the task
+        // deleted its folder but did not commit.
+        if stage == ResumeStage::Staged && attempt.attempt.remote_input_path.is_none() {
+            stage = ResumeStage::Uploading;
+        }
         let write = RetryWrite {
             task_id: task.id,
             task_version: task.version,
@@ -57,6 +62,42 @@ impl LifecycleService {
         };
         let version = applied(self.store().retry_lifecycle_stage(&write).await?)?;
         Ok(self.committed(task.id, stage.status(), version, stage_action(stage)))
+    }
+
+    /// Forgets where the failed attempt's uploaded input is on its Worker,
+    /// before a retry that moves the task deletes the Worker folder. Should
+    /// the requeue not commit, a later retry on the same Worker uploads the
+    /// input again instead of submitting one that is gone. Returns the
+    /// attempt's new version.
+    ///
+    /// # Errors
+    /// Returns an error unless the task failed before submitting a job and
+    /// was not discarded, or on CAS conflict.
+    pub(crate) async fn forget_remote_input(
+        &self,
+        task: &TaskRecord,
+        attempt: &AttemptRecord,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<u64, LifecycleError> {
+        let failure = task
+            .failure
+            .as_ref()
+            .ok_or(LifecycleError::IllegalCommand)?;
+        if task.discarded_at.is_some()
+            || attempt.attempt.remote_job_id.is_some()
+            || !matches!(
+                Lifecycle::retry_mode(failure),
+                RetryMode::Resume(ResumeStage::Uploading | ResumeStage::Staged)
+            )
+        {
+            return Err(LifecycleError::IllegalCommand);
+        }
+        let attempt = attempt_cas(task, attempt)?;
+        applied(
+            self.store()
+                .forget_failed_attempt_remote_paths(task.id, task.version, &attempt, occurred_at)
+                .await?,
+        )
     }
 
     /// Returns a failed task to the queue for one Worker after its workspace on

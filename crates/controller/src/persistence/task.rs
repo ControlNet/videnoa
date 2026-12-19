@@ -38,6 +38,7 @@ impl Store {
         .execute(self.database.pool())
         .await?;
         Ok(if result.rows_affected() == 1 {
+            self.notify_change(super::DurableChange::Task(task.id));
             super::CasOutcome::Applied {
                 new_version: task.version + 1,
             }
@@ -190,4 +191,73 @@ pub(crate) async fn insert_task_on(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::domain::{
+        InputExtension, InputPath, OutputExtension, OutputPath, TaskCreateRequest, TaskId,
+        TaskSource, WorkflowName,
+    };
+    use crate::persistence::{
+        CasOutcome, ChangeObserver, Database, DatabaseOptions, DurableChange, InputContentIdentity,
+        InputIdentity, NewTask, Store,
+    };
+
+    #[tokio::test]
+    async fn refreshing_the_upload_size_announces_the_task_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(DatabaseOptions::new(directory.path().join("test.sqlite3")))
+            .await
+            .unwrap();
+        let store = Store::new(database);
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&changes);
+        store.observe_changes(ChangeObserver::new(move |change| {
+            if let DurableChange::Task(task_id) = change {
+                seen.lock().unwrap().push(task_id);
+            }
+        }));
+        let now = chrono::Utc::now();
+        let task_id = TaskId::random();
+        store
+            .insert_task(&NewTask {
+                id: task_id,
+                request: TaskCreateRequest {
+                    input_path: InputPath::new("/input/video.mkv"),
+                    output_path: OutputPath::new("/output/video.mp4"),
+                    workflow: WorkflowName::new("test-workflow"),
+                    priority: 0,
+                    source: TaskSource::Api,
+                    source_reference: None,
+                },
+                input_extension: InputExtension::new("mkv"),
+                output_extension: OutputExtension::new("mp4"),
+                input_size: 4096,
+                input_mtime: now,
+                input_identity: InputIdentity::new([1; 16]),
+                input_content_identity: InputContentIdentity::new([2; 16]),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET status = 'uploading' WHERE id = ?")
+            .bind(task_id.to_string())
+            .execute(store.database().pool())
+            .await
+            .unwrap();
+        let task = store.task(task_id).await.unwrap().unwrap();
+
+        let outcome = store.refresh_upload_size(&task, 8192, now).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            CasOutcome::Applied {
+                new_version: task.version + 1
+            }
+        );
+        assert_eq!(*changes.lock().unwrap(), [task_id]);
+    }
 }

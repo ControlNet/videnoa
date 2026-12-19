@@ -150,7 +150,8 @@ fn checkpoint_status(point: TransferCheckpointPoint) -> TestResult<TaskStatus> {
         | TransferCheckpointPoint::LocalCleanupCompleted
         | TransferCheckpointPoint::BeforeRemoteDelete
         | TransferCheckpointPoint::RemoteDeleteSucceeded => TaskStatus::RemoteCleanup,
-        TransferCheckpointPoint::UploadCompleted
+        TransferCheckpointPoint::BeforeUploadRequest
+        | TransferCheckpointPoint::UploadCompleted
         | TransferCheckpointPoint::BeforeRemoteSubmit
         | TransferCheckpointPoint::RemoteCompletionPersisted
         | TransferCheckpointPoint::DestinationStaged

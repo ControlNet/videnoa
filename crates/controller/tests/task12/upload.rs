@@ -385,3 +385,119 @@ async fn missing_input_still_fails_before_upload() -> TestResult {
     assert_eq!(server.counters().await.get(Route::Upload), 0);
     Ok(())
 }
+
+async fn set_paused(fixture: &Fixture, paused: bool) -> TestResult {
+    let settings = fixture.store.config_manager().settings()?;
+    let mut scheduler = settings.scheduler;
+    scheduler.paused = paused;
+    fixture
+        .store
+        .config_manager()
+        .update_settings(&SettingsUpdate {
+            expected_version: settings.version,
+            scheduler,
+            timeouts: settings.timeouts,
+            retry: settings.retry,
+            updated_at: fixture.now,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_scheduler_holds_an_uploading_task_until_it_resumes() -> TestResult {
+    // Given: a task returned to uploading, as a manual upload retry does, while
+    // the scheduler is paused.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.reserved_task(vec![19_u8; 12_000]).await?;
+    fixture.mark_uploading(&prepared).await?;
+    set_paused(&fixture, true).await?;
+
+    // When: the upload stage runs.
+    let held = fixture
+        .executor()?
+        .upload(prepared.task_id, fixture.now, zero_jitter()?)
+        .await;
+
+    // Then: it starts no transfer, and the task waits.
+    assert!(
+        matches!(
+            held,
+            Err(videnoa_controller::scheduler::TransferError::Busy)
+        ),
+        "unexpected outcome: {held:?}"
+    );
+    assert_eq!(server.counters().await.get(Route::Upload), 0);
+    assert_eq!(
+        fixture.task(prepared.task_id).await?.status,
+        TaskStatus::Uploading
+    );
+
+    // When: the scheduler resumes and the stage runs again.
+    set_paused(&fixture, false).await?;
+    let outcome = fixture
+        .executor()?
+        .upload(prepared.task_id, fixture.now, zero_jitter()?)
+        .await?;
+
+    // Then: the upload goes ahead.
+    assert!(matches!(outcome, UploadOutcome::Staged(_)));
+    assert_eq!(server.counters().await.get(Route::Upload), 1);
+    Ok(())
+}
+
+/// Fails the task at a transfer checkpoint, as a concurrent writer would.
+struct FailAt {
+    point: videnoa_controller::scheduler::TransferCheckpointPoint,
+    store: videnoa_controller::persistence::Store,
+    task_id: videnoa_controller::domain::TaskId,
+}
+
+impl videnoa_controller::scheduler::TransferCheckpointObserver for FailAt {
+    fn checkpoint(
+        &self,
+        point: videnoa_controller::scheduler::TransferCheckpointPoint,
+    ) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if point == self.point {
+                sqlx::query(
+                    "UPDATE tasks SET status = 'failed', version = version + 1 WHERE id = ?",
+                )
+                .bind(self.task_id.to_string())
+                .execute(self.store.database().pool())
+                .await
+                .expect("task fails at the checkpoint");
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn upload_sends_nothing_once_its_task_has_left_uploading() -> TestResult {
+    // Given: an upload whose task fails just before the PUT is sent.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 1, 1).await?;
+    let prepared = fixture.reserved_task(vec![23_u8; 12_000]).await?;
+    let executor = fixture
+        .executor()?
+        .with_checkpoint_observer(std::sync::Arc::new(FailAt {
+            point: videnoa_controller::scheduler::TransferCheckpointPoint::BeforeUploadRequest,
+            store: fixture.store.clone(),
+            task_id: prepared.task_id,
+        }));
+
+    // When: the upload stage runs.
+    let result = executor
+        .upload(prepared.task_id, fixture.now, zero_jitter()?)
+        .await;
+
+    // Then: it stops without creating anything on the Worker.
+    assert!(result.is_err(), "unexpected outcome: {result:?}");
+    assert_eq!(server.counters().await.get(Route::Upload), 0);
+    assert_eq!(
+        fixture.task(prepared.task_id).await?.status,
+        TaskStatus::Failed
+    );
+    Ok(())
+}

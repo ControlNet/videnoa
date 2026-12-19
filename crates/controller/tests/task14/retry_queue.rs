@@ -176,6 +176,70 @@ async fn rejected_submission_moves_to_another_worker_after_cleanup() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_does_not_commit_leaves_the_task_to_upload_again() -> TestResult {
+    // Given: a Worker rejected the submission of an uploaded input, and a
+    // retry on another Worker is parked inside the delete of that input.
+    let fixture = Fixture::new().await?;
+    let original = gated_retry_remote(retry_job(RemoteJobId::random())).await?;
+    let original_id = create_online_retry_worker(&fixture, original.address).await?;
+    let task_id = create_submission_rejection(&fixture, original_id).await?;
+    let other = retry_remote(Ok(retry_job(RemoteJobId::random()))).await?;
+    let other_id =
+        create_online_worker(&fixture, other.address, "other-worker", &["anime-upscale"]).await?;
+    let version = fixture
+        .store
+        .task(task_id)
+        .await?
+        .ok_or("task missing")?
+        .version;
+    let moving = tokio::spawn({
+        let router = fixture.router.clone();
+        async move {
+            let response = router
+                .oneshot(Fixture::request(
+                    "POST",
+                    &format!("/api/tasks/{task_id}/retry"),
+                    Some(&json!({"version": version, "worker_id": other_id})),
+                )?)
+                .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(response.status())
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while original.workspace_deletes.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // When: the task changes before the move commits, so the move fails
+    // after the input was deleted.
+    sqlx::query("UPDATE tasks SET version = version + 1 WHERE id = ?")
+        .bind(task_id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    original.release.add_permits(1);
+    assert_eq!(moving.await??, StatusCode::CONFLICT);
+
+    // Then: the task is still failed, and a retry on the original Worker
+    // uploads the input again instead of submitting the deleted one.
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert_eq!(task.status, TaskStatus::Failed);
+    let attempt = fixture
+        .store
+        .current_attempt(task_id)
+        .await?
+        .ok_or("attempt missing")?;
+    assert_eq!(attempt.attempt.remote_input_path, None);
+    let (status, body) = retry(&fixture, task_id, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "uploading");
+    original.server.abort();
+    other.server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_retry_is_rejected_before_it_touches_the_worker() -> TestResult {
     // Given: a processing failure whose first retry is parked inside the
     // remote workspace delete.
