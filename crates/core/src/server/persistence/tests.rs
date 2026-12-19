@@ -537,3 +537,35 @@ fn startup_forgets_cancelled_keys_older_than_seven_days() -> Result<()> {
     assert_eq!(kept, ["fresh-key", "recent-key"]);
     Ok(())
 }
+
+#[test]
+fn cancelling_a_key_again_restarts_its_fence() -> Result<()> {
+    // Given: a key fenced longer ago than the pruning age.
+    let dir = TempDir::new()?;
+    let persistence = JobsPersistence::new(dir.path())?;
+    let old = Utc::now() - chrono::TimeDelta::days(30);
+    JobsPersistence::fence_idempotency_key(&persistence.lock_connection(), "again", old)?;
+
+    // When: a client cancels the key again.
+    assert!(matches!(
+        persistence.cancel_idempotency_key("again", |_| false)?,
+        super::idempotency::IdempotencyKeyCancellation::Fenced
+    ));
+
+    // Then: the fence carries the new time and survives startup pruning.
+    let connection = persistence.lock_connection();
+    let cancelled_at: String = connection.query_row(
+        "SELECT cancelled_at FROM cancelled_idempotency_keys WHERE idempotency_key = 'again'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&cancelled_at)?
+            > Utc::now() - chrono::TimeDelta::hours(1)
+    );
+    assert_eq!(
+        JobsPersistence::prune_cancelled_idempotency_keys(&connection, Utc::now())?,
+        0
+    );
+    Ok(())
+}

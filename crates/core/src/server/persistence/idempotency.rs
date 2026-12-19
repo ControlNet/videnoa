@@ -173,15 +173,28 @@ impl JobsPersistence {
                     created_at: parse_timestamp(&existing.created_at)?,
                 }));
             }
-            transaction.execute(
-                "INSERT OR IGNORE INTO cancelled_idempotency_keys (idempotency_key, cancelled_at)
-                 VALUES (?1, ?2)",
-                params![key, cancelled_key_time(Utc::now())],
-            )?;
+            Self::fence_idempotency_key(&transaction, key, Utc::now())?;
             transaction.commit()?;
             Ok(IdempotencyKeyCancellation::Fenced)
         })
         .with_context(|| "failed to cancel idempotency key")
+    }
+
+    /// Records that no run with `key` may create a job, as of `now`. Fencing
+    /// a fenced key again restarts its [`CANCELLED_KEY_DAYS`], so a fresh
+    /// cancel is not pruned at the next start for an old one's age.
+    pub(super) fn fence_idempotency_key(
+        connection: &rusqlite::Connection,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<()> {
+        connection.execute(
+            "INSERT INTO cancelled_idempotency_keys (idempotency_key, cancelled_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(idempotency_key) DO UPDATE SET cancelled_at = excluded.cancelled_at",
+            params![key, cancelled_key_time(now)],
+        )?;
+        Ok(())
     }
 
     /// Forgets keys cancelled more than [`CANCELLED_KEY_DAYS`] before `now`.
