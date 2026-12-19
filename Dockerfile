@@ -169,6 +169,9 @@ RUN mkdir -p /app/models /app/trt_cache /app/data /app/presets /data
 COPY presets/ /app/presets/
 
 ENV RUST_LOG=info
+# The CUDA base image grants compute,utility only; NVENC (h264_nvenc,
+# hevc_nvenc) also needs the driver's video libraries mounted.
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
 EXPOSE 3000
 

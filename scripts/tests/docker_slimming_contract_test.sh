@@ -93,6 +93,13 @@ require_exact_line \
   "$WORKER_DOCKERFILE" \
   'FROM nvidia/cuda:12.8.0-base-ubuntu22.04 AS runtime' \
   'Worker runtime must use the release-aligned minimal CUDA base image'
+# NVENC needs the driver's video capability in the final runtime stage.
+awk '
+  /^FROM / { runtime = ($0 == "FROM nvidia/cuda:12.8.0-base-ubuntu22.04 AS runtime") }
+  runtime && $0 == "ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video" { found = 1 }
+  END { exit !found }
+' "$WORKER_DOCKERFILE" \
+  || fail 'Worker runtime stage must set NVIDIA_DRIVER_CAPABILITIES=compute,utility,video for NVENC'
 require_exact_line \
   "$WORKER_DOCKERFILE" \
   'ARG ORT_VERSION=1.23.2' \
@@ -164,6 +171,7 @@ if [[ -n "$WORKER_IMAGE" ]]; then
     mkvpropedit --version | grep -q "v101\.0"
     test -f /usr/local/lib/libonnxruntime.so.1.23.2
     test -f /usr/local/lib/libnvinfer_builder_resource.so.10.9.0
+    test "$NVIDIA_DRIVER_CAPABILITIES" = compute,utility,video
 
     require_package_version() {
       package="$1"
