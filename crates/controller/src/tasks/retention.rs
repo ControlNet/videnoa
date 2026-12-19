@@ -172,8 +172,12 @@ impl HistoryRetention {
                 .unwrap_or_else(PoisonError::into_inner);
             // A sweep that reached every task tried each Worker's later
             // folders, so the earlier ones are due again; one that ran out
-            // keeps the cursors of Workers it may not have reached.
-            if !sweep.folders.exhausted {
+            // keeps only the cursors it did not pass with deletions to spare.
+            if sweep.folders.exhausted {
+                for worker_id in &sweep.folders.passed {
+                    cursors.remove(worker_id);
+                }
+            } else {
                 cursors.clear();
             }
             cursors.extend(sweep.folders.failed_at.drain());
@@ -272,13 +276,16 @@ impl HistoryRetention {
             return Ok(false);
         }
         // Folders up to the one that failed last time wait for a sweep that
-        // tried the Worker's later folders.
-        if folders
-            .skip_through
-            .get(&worker_id)
-            .is_some_and(|last_failed| task.id <= *last_failed)
-        {
-            return Ok(false);
+        // tried the Worker's later folders. A sweep that reaches that folder
+        // with deletions to spare goes on to them, or the sweep after it
+        // resumes past it, so the next sweep may try the folder again.
+        if let Some(last_failed) = folders.skip_through.get(&worker_id) {
+            if task.id >= *last_failed && folders.tried < FOLDER_CLEANUPS_PER_SWEEP {
+                folders.passed.insert(worker_id);
+            }
+            if task.id <= *last_failed {
+                return Ok(false);
+            }
         }
         if folders.tried >= FOLDER_CLEANUPS_PER_SWEEP {
             folders.exhausted = true;
@@ -345,5 +352,8 @@ struct FolderCleanups {
     skip_through: HashMap<WorkerId, TaskId>,
     /// Per Worker, the folder whose deletion failed in this sweep.
     failed_at: HashMap<WorkerId, TaskId>,
+    /// Workers whose `skip_through` folder this sweep reached, or went past,
+    /// with deletions to spare.
+    passed: HashSet<WorkerId>,
     clients: HashMap<WorkerId, VidenoaClient>,
 }

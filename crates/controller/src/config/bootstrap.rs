@@ -60,6 +60,18 @@ impl ConfigBootstrap {
                     reason: "data root configuration contains a cycle",
                 });
             }
+            // Checked before the root is prepared: the mount point of a volume
+            // that is not mounted may not be ours to change.
+            if std::mem::take(&mut located_elsewhere)
+                && fs::symlink_metadata(active_data_root.join("controller.toml"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(ConfigError::InvalidRoot {
+                    field: "data_root_locator",
+                    path: active_data_root,
+                    reason: "configured data root has no controller.toml; is its volume mounted?",
+                });
+            }
             let prepared_active_root = private::prepare_root(&active_data_root, "data_root")?;
             let config_file = prepared_active_root.join("controller.toml");
             private::prepare_config_file(&config_file)?;
@@ -73,13 +85,6 @@ impl ConfigBootstrap {
                     });
                 }
             };
-            if existing.is_none() && std::mem::take(&mut located_elsewhere) {
-                return Err(ConfigError::InvalidRoot {
-                    field: "data_root_locator",
-                    path: prepared_active_root,
-                    reason: "configured data root has no controller.toml; is its volume mounted?",
-                });
-            }
             let source = match existing {
                 Some(source) if !source.trim().is_empty() => source,
                 Some(_) | None => {

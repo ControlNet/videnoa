@@ -100,6 +100,10 @@ pub(super) async fn discard(
         .discard(&task, Utc::now())
         .await
         .map_err(|error| OperationsError::from_lifecycle(&error))?;
+    // No upload starts after the discard commits, but one running now may
+    // create the folder again during or after the delete below, and end
+    // before it is checked again.
+    let upload_in_flight = state.scheduler.transfers().is_uploading(id);
     if let Err(error) = crate::scheduler::remove_task_workspace(&state.paths, id).await {
         tracing::warn!(task_id = %id, %error, "Discarded task kept its temporary files");
     }
@@ -121,9 +125,8 @@ pub(super) async fn discard(
         None => (true, true),
     };
     // A folder that may still exist keeps the task from history retention,
-    // which tries to delete it again later. An upload still running may
-    // create the folder again after the delete above.
-    if settled && !state.scheduler.transfers().is_uploading(id) {
+    // which tries to delete it again later.
+    if settled && !upload_in_flight && !state.scheduler.transfers().is_uploading(id) {
         if let Err(error) = state.store.clear_discarded_worker_folder_pending(id).await {
             tracing::warn!(task_id = %id, %error, "Discarded task stays until retention checks its Worker folder");
         }

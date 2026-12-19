@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 
 use chrono::Utc;
 use tempfile::TempDir;
@@ -364,6 +365,51 @@ fn restart_refuses_a_moved_data_root_whose_volume_is_not_mounted() -> TestResult
         })
     ));
     assert_eq!(fs::read_dir(&moved_root)?.count(), 0);
+    Ok(())
+}
+
+/// Moves the DATA ROOT of a fresh workspace to `moved_root`.
+fn move_data_root(workspace: &Path, moved_root: &Path) -> TestResult {
+    let bootstrap = ConfigBootstrap::open(workspace)?;
+    let mut changed = bootstrap.config().clone();
+    changed.paths.data_root = moved_root.to_path_buf();
+    bootstrap.persist(&changed.to_toml()?)?;
+    ConfigBootstrap::open(workspace)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmounted_data_root_is_reported_before_its_mount_point_is_changed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Given: a moved DATA ROOT whose volume is not mounted, leaving an empty
+    // mount point with the usual 0755 mode, which only its owner may change.
+    let workspace = TempDir::new()?;
+    let moved_root = workspace.path().join("mounted-data");
+    move_data_root(workspace.path(), &moved_root)?;
+    fs::remove_dir_all(&moved_root)?;
+    fs::create_dir(&moved_root)?;
+    fs::set_permissions(&moved_root, fs::Permissions::from_mode(0o755))?;
+
+    // When: the Controller starts.
+    let result = ConfigBootstrap::open(workspace.path());
+
+    // Then: it reports the missing volume without touching the mount point.
+    assert!(
+        matches!(
+            result,
+            Err(videnoa_controller::config::ConfigError::InvalidRoot {
+                field: "data_root_locator",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::metadata(&moved_root)?.permissions().mode() & 0o777,
+        0o755
+    );
     Ok(())
 }
 

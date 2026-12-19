@@ -294,3 +294,86 @@ fn path_error(field: &'static str, error: &PathError) -> TaskApiError {
     };
     TaskApiError::invalid(field, FieldErrorCode::InvalidValue, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use crate::config::ControllerConfig;
+    use crate::domain::{IdempotencyKey, TaskCreateRequest};
+    use crate::paths::PathCapabilities;
+    use crate::persistence::{Database, DatabaseOptions, Store};
+
+    use super::{IntakeOutcome, TaskService};
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    // Long enough for a spawned task to queue for the pool's connection.
+    const QUEUE: Duration = Duration::from_millis(300);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replay_whose_task_is_purged_meanwhile_is_admitted_again() -> TestResult {
+        // Given: a finished task created under a key, in a database with one
+        // connection, which the pool hands to waiters in arrival order.
+        let directory = TempDir::new()?;
+        let config = ControllerConfig::for_workspace(directory.path())?;
+        std::fs::create_dir(directory.path().join("data"))?;
+        let store = Store::new(
+            Database::open(
+                DatabaseOptions::new(directory.path().join("data/controller.sqlite3"))
+                    .with_max_connections(1),
+            )
+            .await?,
+        );
+        let service = TaskService::new(store.clone(), PathCapabilities::open(&config.paths)?);
+        let root = crate::paths::normalize_resolved(std::fs::canonicalize(directory.path())?);
+        std::fs::write(root.join("input.mkv"), b"test-only media")?;
+        let request: TaskCreateRequest = serde_json::from_value(json!({
+            "input_path": root.join("input.mkv"), "output_path": root.join("output.mp4"),
+            "workflow": "test-only-workflow", "priority": 0, "source": "api",
+            "source_reference": null
+        }))?;
+        let key = IdempotencyKey::new("test-only-purged-replay");
+        let Ok(IntakeOutcome::Created(original)) =
+            service.create(key.clone(), request.clone()).await
+        else {
+            return Err("task was not created".into());
+        };
+        sqlx::query("UPDATE tasks SET status = 'cancelled' WHERE id = ?")
+            .bind(original.id.to_string())
+            .execute(store.database().pool())
+            .await?;
+        let version = store
+            .task(original.id)
+            .await?
+            .ok_or("task missing")?
+            .version;
+
+        // When: the replay reads the key, retention purges the task and its
+        // key, and only then does the replay load the task.
+        let held = store.database().pool().acquire().await?;
+        let replay = tokio::spawn({
+            let service = service.clone();
+            async move { service.create(key, request).await }
+        });
+        tokio::time::sleep(QUEUE).await;
+        let purge = tokio::spawn({
+            let store = store.clone();
+            async move { store.purge_finished_task(original.id, version).await }
+        });
+        tokio::time::sleep(QUEUE).await;
+        drop(held);
+        assert!(purge.await??, "retention purged the task");
+
+        // Then: the request is admitted as a new task instead of failing.
+        match replay.await? {
+            Ok(IntakeOutcome::Created(task)) => assert_ne!(task.id, original.id),
+            Ok(IntakeOutcome::Replayed(_)) => return Err("replayed a purged task".into()),
+            Err(_) => return Err("the replay failed".into()),
+        }
+        Ok(())
+    }
+}

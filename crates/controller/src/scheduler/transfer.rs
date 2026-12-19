@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::domain::{SchedulerStatus, TaskId, WorkerId};
@@ -12,7 +12,9 @@ struct TransferState {
     uploads: u16,
     downloads: u16,
     uploading_workers: BTreeSet<WorkerId>,
-    uploading_tasks: BTreeSet<TaskId>,
+    /// Uploads running per task: a retry on another Worker may start one
+    /// before the old one has ended.
+    uploading_tasks: BTreeMap<TaskId, usize>,
     publishing_tasks: BTreeSet<TaskId>,
 }
 
@@ -55,7 +57,7 @@ impl TransferCoordinator {
                 uploads: 0,
                 downloads: 0,
                 uploading_workers: BTreeSet::new(),
-                uploading_tasks: BTreeSet::new(),
+                uploading_tasks: BTreeMap::new(),
                 publishing_tasks: BTreeSet::new(),
             })),
         })
@@ -69,7 +71,7 @@ impl TransferCoordinator {
                 uploads: 0,
                 downloads: 0,
                 uploading_workers: BTreeSet::new(),
-                uploading_tasks: BTreeSet::new(),
+                uploading_tasks: BTreeMap::new(),
                 publishing_tasks: BTreeSet::new(),
             })),
         }
@@ -91,7 +93,7 @@ impl TransferCoordinator {
         }
         state.uploads += 1;
         state.uploading_workers.insert(worker_id);
-        state.uploading_tasks.insert(task_id);
+        *state.uploading_tasks.entry(task_id).or_default() += 1;
         Some(UploadPermit {
             state: Arc::clone(&self.state),
             worker_id,
@@ -102,7 +104,7 @@ impl TransferCoordinator {
     /// Whether an upload of the task is running, which may still create its
     /// folder on the Worker.
     pub(crate) fn is_uploading(&self, task_id: TaskId) -> bool {
-        lock(&self.state).uploading_tasks.contains(&task_id)
+        lock(&self.state).uploading_tasks.contains_key(&task_id)
     }
 
     pub(super) fn try_publish(&self, task_id: TaskId) -> Option<PublicationPermit> {
@@ -133,7 +135,12 @@ impl Drop for UploadPermit {
         let mut state = lock(&self.state);
         state.uploads = state.uploads.saturating_sub(1);
         state.uploading_workers.remove(&self.worker_id);
-        state.uploading_tasks.remove(&self.task_id);
+        if let Some(running) = state.uploading_tasks.get_mut(&self.task_id) {
+            *running -= 1;
+            if *running == 0 {
+                state.uploading_tasks.remove(&self.task_id);
+            }
+        }
     }
 }
 
@@ -154,5 +161,30 @@ fn lock(state: &Mutex<TransferState>) -> MutexGuard<'_, TransferState> {
     match state.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferCoordinator;
+    use crate::domain::{TaskId, WorkerId};
+
+    #[test]
+    fn a_task_stays_uploading_until_its_last_upload_ends() {
+        // Given: two uploads of one task, to two Workers.
+        let transfers = TransferCoordinator::new(2, 1).expect("nonzero limits");
+        let task_id = TaskId::random();
+        let first = transfers
+            .try_upload(WorkerId::random(), task_id)
+            .expect("first upload admitted");
+        let second = transfers
+            .try_upload(WorkerId::random(), task_id)
+            .expect("second upload admitted");
+
+        // When / Then: the task counts as uploading until both have ended.
+        drop(first);
+        assert!(transfers.is_uploading(task_id));
+        drop(second);
+        assert!(!transfers.is_uploading(task_id));
     }
 }

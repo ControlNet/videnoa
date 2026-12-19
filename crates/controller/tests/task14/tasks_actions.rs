@@ -89,17 +89,31 @@ enum SubmissionLookupReply {
 /// `cancels_keys`, serves `DELETE /api/jobs/by-idempotency-key/{key}` like a
 /// current Worker and counts those; otherwise it routes only the `GET`, as
 /// Workers up to v0.1.12 do.
+type DiscardMockWorker = (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<Result<(), std::io::Error>>,
+);
+
 async fn discard_mock_worker(
     protocol: Option<u32>,
     remote_job_id: RemoteJobId,
     lookup: SubmissionLookupReply,
     cancels_keys: bool,
-) -> TestResult<(
-    std::net::SocketAddr,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    tokio::task::JoinHandle<Result<(), std::io::Error>>,
-)> {
+) -> TestResult<DiscardMockWorker> {
+    discard_mock_worker_with_delete_gate(protocol, remote_job_id, lookup, cancels_keys, None).await
+}
+
+/// A Worker for Discard; with `delete_gate`, each folder delete is counted,
+/// then waits for one permit of the gate before it answers.
+async fn discard_mock_worker_with_delete_gate(
+    protocol: Option<u32>,
+    remote_job_id: RemoteJobId,
+    lookup: SubmissionLookupReply,
+    cancels_keys: bool,
+    delete_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> TestResult<DiscardMockWorker> {
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -167,9 +181,17 @@ async fn discard_mock_worker(
         )
         .route(
             "/api/files/{task_id}",
-            delete(move || async move {
-                workspace_delete_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                StatusCode::NO_CONTENT
+            delete(move || {
+                let gate = delete_gate.clone();
+                async move {
+                    workspace_delete_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(gate) = gate {
+                        if let Ok(permit) = gate.acquire().await {
+                            permit.forget();
+                        }
+                    }
+                    StatusCode::NO_CONTENT
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -805,11 +827,12 @@ async fn retention_clears_a_pending_flag_no_worker_can_act_on() -> TestResult {
     Ok(())
 }
 
-/// A protocol-2 Worker that fences keys and deletes every task folder but
-/// `failing`'s, which it answers with 500. Returns its address, the folders
-/// it was asked to delete, in order, and its server.
+/// A protocol-2 Worker that fences keys and deletes every task folder, but
+/// answers the first `failures` deletions of `failing`'s with 500. Returns its
+/// address, the folders it was asked to delete, in order, and its server.
 async fn worker_failing_one_folder(
     failing: videnoa_controller::domain::TaskId,
+    failures: usize,
 ) -> TestResult<(
     std::net::SocketAddr,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -835,11 +858,13 @@ async fn worker_failing_one_folder(
             delete(move |Path(task_id): Path<String>| {
                 let record = std::sync::Arc::clone(&record);
                 async move {
-                    let failed = task_id == failing.to_string();
-                    record
+                    let mut requested = record
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(task_id);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let failing = failing.to_string();
+                    let failed = task_id == failing
+                        && requested.iter().filter(|id| **id == failing).count() < failures;
+                    requested.push(task_id);
                     if failed {
                         StatusCode::INTERNAL_SERVER_ERROR
                     } else {
@@ -860,7 +885,7 @@ async fn a_folder_that_keeps_failing_does_not_hold_up_later_folders_on_its_worke
     // always fails with a server error.
     let fixture = Fixture::new().await?;
     let first = videnoa_controller::domain::TaskId::from_uuid(uuid::Uuid::from_u128(1));
-    let (address, requested, server) = worker_failing_one_folder(first).await?;
+    let (address, requested, server) = worker_failing_one_folder(first, usize::MAX).await?;
     let worker_id = create_online_retry_worker(&fixture, address).await?;
     assert_eq!(discard_ranked_failure(&fixture, worker_id, 1).await?, first);
     let second = discard_ranked_failure(&fixture, worker_id, 2).await?;
@@ -970,5 +995,116 @@ async fn discard_keeps_the_folder_pending_while_an_upload_of_the_task_is_running
     assert!(task.discarded_worker_folder_pending);
     drop(upload);
     server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discard_keeps_the_folder_pending_when_an_upload_ends_during_the_folder_delete(
+) -> TestResult {
+    // Given: a failed task whose upload is still running, on a Worker that
+    // holds each folder delete until released.
+    let fixture = Fixture::new().await?;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (address, deletes, _, server) = discard_mock_worker_with_delete_gate(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+        Some(std::sync::Arc::clone(&gate)),
+    )
+    .await?;
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    let task_id =
+        create_submitting_failure_without_job_id(&fixture, worker_id, "discard-upload-ends")
+            .await?;
+    let upload = fixture
+        .scheduler
+        .transfers()
+        .try_upload(worker_id, task_id)
+        .ok_or("upload permit taken")?;
+    let version = fixture
+        .store
+        .task(task_id)
+        .await?
+        .ok_or("task missing")?
+        .version;
+    let discarding = tokio::spawn({
+        let router = fixture.router.clone();
+        async move {
+            let response = router
+                .oneshot(Fixture::request(
+                    "POST",
+                    &format!("/api/tasks/{task_id}/discard"),
+                    Some(&json!({"version": version})),
+                )?)
+                .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(response.status())
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while deletes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    // When: the upload ends while the folder is being deleted, after it may
+    // have created the folder again.
+    drop(upload);
+    gate.add_permits(1);
+    assert_eq!(discarding.await??, StatusCode::OK);
+
+    // Then: retention still checks the folder later.
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert!(task.discarded_worker_folder_pending);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_that_recovers_gets_its_failed_folder_tried_while_another_uses_up_every_sweep(
+) -> TestResult {
+    use videnoa_controller::domain::TaskId;
+    use videnoa_controller::tasks::FOLDER_CLEANUPS_PER_SWEEP;
+
+    // Given: a folder whose first deletion fails on one Worker, sorted ahead
+    // of more discarded tasks on a busy Worker than one sweep tries, whose
+    // running jobs keep their folders.
+    let fixture = Fixture::new().await?;
+    let failing = TaskId::from_uuid(uuid::Uuid::from_u128(1));
+    let (address, requested, server) = worker_failing_one_folder(failing, 1).await?;
+    let recovering = create_online_retry_worker(&fixture, address).await?;
+    assert_eq!(
+        discard_ranked_failure(&fixture, recovering, 1).await?,
+        failing
+    );
+    let (busy_address, _, _, busy_server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::Job { status: "running" },
+        true,
+    )
+    .await?;
+    let busy =
+        create_online_worker(&fixture, busy_address, "busy-worker", &["anime-upscale"]).await?;
+    for rank in 2..=FOLDER_CLEANUPS_PER_SWEEP + 2 {
+        discard_ranked_failure(&fixture, busy, u128::try_from(rank)?).await?;
+    }
+    let retention = retention(&fixture)?;
+
+    // When: three sweeps run, every one running out on the busy Worker.
+    for _ in 0..3 {
+        retention.sweep(after_retention()).await?;
+    }
+
+    // Then: the folder that failed was tried again, and its task went.
+    let requested = requested
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(requested, [failing.to_string(), failing.to_string()]);
+    assert!(fixture.store.task(failing).await?.is_none());
+    server.abort();
+    busy_server.abort();
     Ok(())
 }
