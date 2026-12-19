@@ -153,10 +153,11 @@ impl Reconciler {
                         )
                         .await;
                 };
-                match stop_remote_job(worker, remote_job_id).await {
-                    Ok(true) => {}
+                let finished = match stop_remote_job(worker, remote_job_id).await {
+                    Ok(JobStop::Finished) => Some(remote_job_id),
+                    Ok(JobStop::Gone) => None,
                     // Its files stay until the job stops using them.
-                    Ok(false) => {
+                    Ok(JobStop::Running) => {
                         report.defer(task.id);
                         return Ok(());
                     }
@@ -166,8 +167,8 @@ impl Reconciler {
                             .defer_remote(&worker.record, task.id, error, now, stage, report)
                             .await;
                     }
-                }
-                self.finish_cancellation(task, attempt, worker, now, stage, report)
+                };
+                self.finish_cancellation(task, attempt, worker, finished, now, stage, report)
                     .await
             }
             TaskStatus::Reserved
@@ -176,7 +177,7 @@ impl Reconciler {
             | TaskStatus::RemoteCompleted
             | TaskStatus::Downloading
             | TaskStatus::Verifying => {
-                self.finish_cancellation(task, attempt, worker, now, stage, report)
+                self.finish_cancellation(task, attempt, worker, None, now, stage, report)
                     .await
             }
             TaskStatus::Queued
@@ -251,12 +252,14 @@ impl Reconciler {
             }
             return Err(error.into());
         }
+        let mut finished = None;
         if let Some(job_id) = remote_job_id {
             match stop_remote_job(worker, job_id).await {
-                Ok(true) => {}
+                Ok(JobStop::Finished) => finished = Some(job_id),
+                Ok(JobStop::Gone) => {}
                 // The confirmed job is durable now; the next pass waits for
                 // it to stop from Processing.
-                Ok(false) => {
+                Ok(JobStop::Running) => {
                     report.defer(task.id);
                     return Ok(());
                 }
@@ -293,18 +296,25 @@ impl Reconciler {
         {
             return Err(RecoveryError::Conflict);
         }
-        self.finish_cancellation(task, attempt, worker, now, stage, report)
+        self.finish_cancellation(task, attempt, worker, finished, now, stage, report)
             .await
     }
 
     /// Deletes the task's workspace on the worker and marks it cancelled.
     /// Callers stop the task's remote job first: the job reads its input
-    /// from the workspace until it stops.
+    /// from the workspace until it stops. The history of `finished`, the job
+    /// the caller stopped, goes only after the workspace: until then it is
+    /// what shows a later discard that nothing uses the workspace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the stopped job joins the reconciliation context every cancellation step shares"
+    )]
     async fn finish_cancellation(
         &self,
         task: TaskRecord,
         attempt: AttemptRecord,
         worker: &AssignedWorker,
+        finished: Option<RemoteJobId>,
         now: DateTime<Utc>,
         stage: &StagePermit,
         report: &mut RecoveryReport,
@@ -343,6 +353,23 @@ impl Reconciler {
                     .await?;
                 report.push(task.id, RecoveryCommandKind::Terminal);
                 return Ok(());
+            }
+        }
+        if let Some(job_id) = finished {
+            match worker.client.cancel_job(job_id).await {
+                Ok(()) | Err(VidenoaClientError::NotFound) => {}
+                // The next pass finds the job stopped and the workspace gone,
+                // and deletes the history again.
+                Err(error) if error.is_worker_level() => {
+                    return self
+                        .defer_remote(&worker.record, task.id, error, now, stage, report)
+                        .await;
+                }
+                // Only the job's history is left, and it holds no files.
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, %error,
+                        "cancelled task kept its stopped job's history on the worker");
+                }
             }
         }
         let _write = stage.begin_write();
@@ -395,28 +422,43 @@ async fn lookup_submission(
         })
 }
 
-/// Cancels a remote job and reports whether the worker has stopped it. A
-/// worker keeps an active job listed, with its cancel requested, until its
-/// executor exits; deleting a stopped job removes its history.
+/// How far a remote job has stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobStop {
+    /// The job may still use its workspace.
+    Running,
+    /// The job has stopped and the worker keeps its history.
+    Finished,
+    /// The worker no longer lists the job.
+    Gone,
+}
+
+/// Cancels a remote job, unless it has already stopped, and reports how far
+/// it has stopped. A worker keeps an active job listed, with its cancel
+/// requested, until its executor exits. Deleting a stopped job removes its
+/// history, so a stopped job is not sent a second cancel here.
 async fn stop_remote_job(
     worker: &AssignedWorker,
     id: RemoteJobId,
-) -> Result<bool, VidenoaClientError> {
+) -> Result<JobStop, VidenoaClientError> {
+    let stop = job_stop(worker, id).await?;
+    if stop != JobStop::Running {
+        return Ok(stop);
+    }
     match worker.client.cancel_job(id).await {
         Ok(()) | Err(VidenoaClientError::NotFound) => {}
         Err(error) => return Err(error),
     }
+    job_stop(worker, id).await
+}
+
+async fn job_stop(worker: &AssignedWorker, id: RemoteJobId) -> Result<JobStop, VidenoaClientError> {
     match worker.client.job(id).await {
-        Err(VidenoaClientError::NotFound) => Ok(true),
-        Ok(job) => match job.status {
-            JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => {
-                match worker.client.cancel_job(id).await {
-                    Ok(()) | Err(VidenoaClientError::NotFound) => Ok(true),
-                    Err(error) => Err(error),
-                }
-            }
-            JobStatus::Queued | JobStatus::Running | JobStatus::Unknown => Ok(false),
-        },
+        Err(VidenoaClientError::NotFound) => Ok(JobStop::Gone),
+        Ok(job) => Ok(match job.status {
+            JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled => JobStop::Finished,
+            JobStatus::Queued | JobStatus::Running | JobStatus::Unknown => JobStop::Running,
+        }),
         Err(error) => Err(error),
     }
 }

@@ -3,6 +3,7 @@ use std::time::Duration;
 use videnoa_controller::domain::{FailureCode, FailureStage, Task, TaskDetailResponse, TaskStatus};
 
 use crate::mock_videnoa::checkpoints::Checkpoint;
+use crate::mock_videnoa::domain::CancelReason;
 use crate::mock_videnoa::faults::{DeleteOutcome, Fault};
 use crate::mock_videnoa::journal::Route;
 use crate::mock_videnoa::server::MockVidenoa;
@@ -80,6 +81,64 @@ async fn rejected_cancellation_cleanup_persists_task_local_failure() -> TestResu
     assert!(!failure.retryable);
     assert_eq!(worker.counters().await.get(Route::DeleteFile), 1);
     assert_eq!(worker.counters().await.get(Route::Run), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn discard_after_rejected_cancellation_cleanup_deletes_the_worker_folder() -> TestResult {
+    // Given: a processing task whose job stops a while after the cancel
+    // request, on a worker that rejects the first delete of its folder.
+    let worker = MockVidenoa::start_persistent().await?;
+    let fixture = ControllerFixture::start().await?;
+    fixture
+        .register_worker(&worker, "discard-after-cleanup")
+        .await?;
+    let task = fixture
+        .create_task("discard-after-cleanup", b"input-video")
+        .await?;
+    wait_for_status(&fixture, &task, TaskStatus::Processing).await?;
+    let job_id = fixture
+        .store
+        .current_attempt(task.id)
+        .await?
+        .and_then(|attempt| attempt.attempt.remote_job_id)
+        .ok_or_else(|| std::io::Error::other("remote job id missing"))?
+        .to_string();
+    worker.set_fault(Fault::SlowJobCancellation).await;
+    worker
+        .set_fault(Fault::DeleteScript(vec![DeleteOutcome::ClientError]))
+        .await;
+
+    // When: the operator cancels it and the job stops.
+    assert_eq!(fixture.cancel_status(&task).await?, reqwest::StatusCode::OK);
+    worker
+        .request_cancel(&job_id, CancelReason::User, true)
+        .await?;
+
+    // Then: the folder delete fails the task, and the stopped job is kept,
+    // since it is what shows that nothing uses the folder any more.
+    let failed = wait_for_status(&fixture, &task, TaskStatus::Failed).await?;
+    assert_eq!(
+        failed.task.failure.map(|failure| failure.failure_code),
+        Some(FailureCode::CleanupFailed)
+    );
+    assert_eq!(worker.job_count().await, 1);
+    assert!(worker.file_count().await > 0);
+
+    // When: the operator fixes the folder and discards the task.
+    assert_eq!(
+        fixture.discard_status(&task).await?,
+        reqwest::StatusCode::OK
+    );
+
+    // Then: the folder is deleted and nothing is left for retention to retry.
+    assert_eq!(worker.file_count().await, 0);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT discarded_worker_folder_pending FROM tasks WHERE id = ?")
+            .bind(task.id.to_string())
+            .fetch_one(fixture.store.database().pool())
+            .await?;
+    assert_eq!(pending, 0);
     Ok(())
 }
 
