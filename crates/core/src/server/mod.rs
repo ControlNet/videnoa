@@ -3676,22 +3676,16 @@ async fn get_workflow_interface(
     sanitize_workflow_filename(&filename)?;
 
     let workflows_dir = state.resolve_workflows_dir().await;
-    let config = state.inner.config.read().await;
-    let workflows_path = workflows_dir.join(&filename);
-    let presets_path = config.paths.resolved_presets_dir().join(&filename);
-
-    let contents = if workflows_path.exists() {
-        std::fs::read_to_string(&workflows_path)
-    } else if presets_path.exists() {
-        std::fs::read_to_string(&presets_path)
-    } else {
-        return Err(AppError::NotFound(format!(
-            "workflow not found: {filename}"
-        )));
+    let presets_dir = state.inner.config.read().await.paths.resolved_presets_dir();
+    let path = match find_exact_entry(&workflows_dir, &filename).await {
+        Some(path) => path,
+        None => find_exact_entry(&presets_dir, &filename)
+            .await
+            .ok_or_else(|| AppError::NotFound(format!("workflow not found: {filename}")))?,
     };
 
-    let contents =
-        contents.map_err(|e| AppError::Internal(format!("failed to read workflow: {e}")))?;
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|e| AppError::Internal(format!("failed to read workflow: {e}")))?;
     let parsed: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON: {e}")))?;
 
@@ -6908,9 +6902,32 @@ mod tests {
         let presets_dir = unique_temp_dir("videnoa-case-presets");
         std::fs::create_dir_all(&workflows_dir).expect("create workflows dir");
         std::fs::create_dir_all(&presets_dir).expect("create presets dir");
-        write_json_file(&workflows_dir.join("Anime.json"), &serde_json::json!({}));
-        write_json_file(&presets_dir.join("anime.json"), &serde_json::json!({}));
+        write_json_file(
+            &workflows_dir.join("Anime.json"),
+            &serde_json::json!({"interface": {"inputs": ["saved"], "outputs": []}}),
+        );
+        write_json_file(
+            &presets_dir.join("anime.json"),
+            &serde_json::json!({"interface": {"inputs": ["preset"], "outputs": []}}),
+        );
         set_workflow_lookup_dirs(&state, workflows_dir.clone(), presets_dir.clone()).await;
+
+        // The interface lookup matches names the same way.
+        let interface_of = |name: &str| {
+            get_workflow_interface(State(state.clone()), axum::extract::Path(name.to_string()))
+        };
+        let Ok(Json(preset)) = interface_of("anime.json").await else {
+            panic!("preset interface resolves");
+        };
+        assert_eq!(preset["inputs"], serde_json::json!(["preset"]));
+        let Ok(Json(saved)) = interface_of("Anime.json").await else {
+            panic!("saved interface resolves");
+        };
+        assert_eq!(saved["inputs"], serde_json::json!(["saved"]));
+        let Err(missing) = interface_of("ANIME.json").await else {
+            panic!("no file has this exact name");
+        };
+        assert_eq!(missing.into_response().status(), StatusCode::NOT_FOUND);
 
         let Ok(preset) = resolve_run_workflow_file(&state, "anime").await else {
             panic!("preset resolves");
