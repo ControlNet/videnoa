@@ -41,6 +41,9 @@ pub struct DiscardTaskResponse {
     /// Whether the task folder on its Worker is known to be gone. It is kept
     /// when the Worker is offline or deleted, or its job may still run.
     pub worker_folder_deleted: bool,
+    /// Whether the task's temporary files on the Controller are gone. The
+    /// Controller log says why when they are not.
+    pub local_workspace_deleted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

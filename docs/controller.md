@@ -422,7 +422,9 @@ temporary files are released, and its task folder on the Worker is deleted when
 the Worker is online and the task's job, if any, has ended. A task whose
 submission reply was lost is first cancelled on the Worker by its key, so a run
 still on its way cannot start a job there. The response's
-`worker_folder_deleted` says whether that folder is known to be gone. When it
+`worker_folder_deleted` says whether that folder is known to be gone, and
+`local_workspace_deleted` whether the Controller's temporary files are; when
+they are not, the Controller log has the reason. When it
 is not and the Worker still exists, `[history] retention_days` keeps the task
 until a later sweep deletes the folder. The published destination is never
 touched.

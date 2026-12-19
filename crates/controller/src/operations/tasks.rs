@@ -76,9 +76,10 @@ pub(super) async fn abandon(
 }
 
 /// Gives up on a failed task: it can no longer be retried, and its files are
-/// released. The Controller's temporary files always go; the task folder on
-/// the Worker goes only when the Worker is online and the task's job, if any,
-/// has ended. The published destination is never touched.
+/// released. The Controller's temporary files go unless removing them fails,
+/// which the response reports; the task folder on the Worker goes only when
+/// the Worker is online and the task's job, if any, has ended. The published
+/// destination is never touched.
 pub(super) async fn discard(
     State(state): State<OperationsState>,
     id: Result<Path<TaskId>, PathRejection>,
@@ -104,9 +105,14 @@ pub(super) async fn discard(
     // create the folder again during or after the delete below, and end
     // before it is checked again.
     let upload_in_flight = state.scheduler.transfers().is_uploading(id);
-    if let Err(error) = crate::scheduler::remove_task_workspace(&state.paths, id).await {
-        tracing::warn!(task_id = %id, %error, "Discarded task kept its temporary files");
-    }
+    let local_workspace_deleted =
+        match crate::scheduler::remove_task_workspace(&state.paths, id).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(task_id = %id, %error, "Discarded task kept its temporary files");
+                false
+            }
+        };
     // `settled`: no folder is left that anything could still delete.
     let (worker_folder_deleted, settled) = match attempt {
         Some(attempt) if attempt.attempt.worker_id.is_some() => {
@@ -135,6 +141,7 @@ pub(super) async fn discard(
         task_id: id,
         status: committed.status(),
         worker_folder_deleted,
+        local_workspace_deleted,
     }))
 }
 

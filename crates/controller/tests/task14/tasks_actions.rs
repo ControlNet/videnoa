@@ -547,6 +547,42 @@ async fn deleting_the_worker_releases_its_discarded_tasks_to_retention() -> Test
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn discard_reports_temporary_files_it_could_not_delete() -> TestResult {
+    // Given: a failed task whose temporary folder on the Controller cannot be
+    // removed, because a link stands where the folder should be.
+    let fixture = Fixture::new().await?;
+    let (address, _deletes, _key_cancels, server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+    )
+    .await?;
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    let task_id =
+        create_submitting_failure_without_job_id(&fixture, worker_id, "local-kept").await?;
+    let workspace = fixture.workspace.join("data").join(task_id.to_string());
+    if workspace.exists() {
+        std::fs::remove_dir_all(&workspace)?;
+    }
+    let elsewhere = fixture.workspace.join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, &workspace)?;
+
+    // When: the operator discards it.
+    let discarded = discard_task(&fixture, task_id).await?;
+
+    // Then: the response says the temporary files were not deleted, while the
+    // Worker folder still was.
+    assert_eq!(discarded["local_workspace_deleted"], false);
+    assert_eq!(discarded["worker_folder_deleted"], true);
+    assert!(std::fs::symlink_metadata(&workspace).is_ok());
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_task_discarded_with_its_folder_deleted_is_purged_normally() -> TestResult {
     // Given: a task discarded while its Worker was online.
@@ -565,6 +601,7 @@ async fn a_task_discarded_with_its_folder_deleted_is_purged_normally() -> TestRe
 
     // Then: the folder is deleted at once and nothing is left pending.
     assert_eq!(discarded["worker_folder_deleted"], true);
+    assert_eq!(discarded["local_workspace_deleted"], true);
     assert_eq!(key_cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
     let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
