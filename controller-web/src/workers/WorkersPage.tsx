@@ -22,6 +22,9 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   const confirmedDeleteFocusRef = useRef<"add" | "trigger" | null>(null)
   const [confirmedDeleteGeneration, setConfirmedDeleteGeneration] = useState(0)
   const [formOpen, setFormOpen] = useState(false)
+  // Counts form openings, so a save from a dismissed form can tell that a new
+  // form has opened since and must not close it or show its error there.
+  const formOpenCycleRef = useRef(0)
   const [editingWorker, setEditingWorker] = useState<Worker | null>(null)
   const [deletingWorker, setDeletingWorker] = useState<Worker | null>(null)
   const liveEditingWorker = editingWorker === null
@@ -63,9 +66,18 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
 
   function openForm(worker: Worker | null, trigger: HTMLButtonElement): void {
     data.clearActionError()
+    formOpenCycleRef.current += 1
     formButtonRef.current = trigger
     setEditingWorker(worker)
     setFormOpen(true)
+  }
+
+  async function saveFromCurrentForm(save: () => Promise<boolean>): Promise<boolean> {
+    const cycle = formOpenCycleRef.current
+    const saved = await save()
+    if (cycle === formOpenCycleRef.current) return saved
+    data.clearActionError()
+    return false
   }
 
   function closeForm(): void {
@@ -113,7 +125,7 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
         <WorkerTable workers={data.workers} loading={data.loading} disabled={data.mutating} onEdit={openForm} onEnabledChange={(worker, enabled) => void data.setEnabled(worker, enabled)} onDelete={openDelete} />
       </div>
       <WorkerDeleteDialog worker={currentDeletingWorker} deleting={data.mutating} onClose={closeDelete} onConfirm={() => void confirmDelete()} />
-      {formOpen ? <WorkerFormDialog key={editingWorker === null ? "new" : `${editingWorker.id}:${String(editingWorker.version)}`} worker={currentEditingWorker} open reloaded={formReloaded} submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={data.createWorker} onUpdate={data.updateWorker} /> : null}
+      {formOpen ? <WorkerFormDialog key={editingWorker === null ? "new" : `${editingWorker.id}:${String(editingWorker.version)}`} worker={currentEditingWorker} open reloaded={formReloaded} submitting={data.mutating} actionError={data.actionError} onClose={closeForm} onCreate={(request) => saveFromCurrentForm(() => data.createWorker(request))} onUpdate={(worker, request) => saveFromCurrentForm(() => data.updateWorker(worker, request))} /> : null}
     </div>
   )
 }

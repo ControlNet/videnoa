@@ -6,6 +6,25 @@ import { type Worker, type WorkerUpdateRequest, workerUpdateRequestSchema } from
 import { appWorkerUpdateStore } from "../events/workerUpdates"
 import { WorkersPage } from "./WorkersPage"
 
+const createdWorker: Worker = {
+  id: "550e8400-e29b-41d4-a716-446655440000",
+  version: 1,
+  name: "render-east",
+  transport: "http",
+  api_url: "https://worker.example/api/",
+  has_password: false,
+  enabled: true,
+  online: false,
+  compute_slots: 1,
+  capabilities: { workflows: [], invalid_workflows: [], refreshed_at: null },
+  capacity: { used_slots: 0, available_slots: 1, assigned_tasks: 0, staged_tasks: 0, processing_tasks: 0, active_uploads: 0, active_downloads: 0, progress: null },
+  last_seen_at: null,
+  last_assigned_at: null,
+  created_at: "2030-01-01T00:00:00Z",
+  updated_at: "2030-01-01T00:00:00Z",
+  last_error: null,
+}
+
 describe("Workers page", () => {
   it("renders dense operational state and an accessible add dialog", async () => {
     // Given: one offline enabled worker with durable activity and an error.
@@ -476,5 +495,42 @@ describe("Workers page", () => {
     expect(putBodies[1]?.version).toBe(5)
     expect(putBodies[1]?.compute_slots).toBe(8)
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Worker" })).not.toBeInTheDocument())
+  })
+
+  it.each([
+    ["succeeds", () => Response.json(createdWorker)],
+    ["fails", () => Response.json({ error: { code: "invalid_request", message: "name is taken", retryable: false, field_errors: [{ field: "name", code: "invalid_value", message: "name is taken" }] } }, { status: 400 })],
+  ] as const)("leaves a reopened Add Worker form alone when the dismissed form's save %s late", async (_outcome, answer) => {
+    // Given: an Add Worker save whose POST stays pending.
+    let finishPost!: (response: Response) => void
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "POST") return new Promise<Response>((resolve) => { finishPost = resolve })
+        return Response.json({ items: [], total: 0 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<WorkersPage apiClient={apiClient} />)
+    fireEvent.click(screen.getByRole("button", { name: "Add Worker" }))
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-east" } })
+    fireEvent.change(screen.getByLabelText("Worker API URL"), { target: { value: "https://worker.example/api/" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save Worker" }))
+    await waitFor(() => expect(finishPost).toBeTypeOf("function"))
+
+    // When: the operator dismisses it with Escape, opens Add Worker again, and the first POST then answers.
+    fireEvent(screen.getByRole("dialog", { name: "Add Worker" }), new Event("cancel", { cancelable: true }))
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Add Worker" }))
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-west" } })
+    await act(async () => {
+      finishPost(answer())
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    // Then: the new form stays open with its own input and no error from the old one.
+    const dialog = screen.getByRole("dialog", { name: "Add Worker" })
+    expect(within(dialog).getByLabelText("Worker name")).toHaveValue("render-west")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 })
