@@ -809,6 +809,12 @@ curl --fail http://127.0.0.1:3001/api/health
 
 - Startup cannot create `data`: verify workspace permissions for the process or
   container user.
+- "another Controller is already using this workspace": a Controller already
+  runs from this working directory and holds `data/instance.lock`. Stop it
+  first; two Controllers must not share one database.
+- "configured data root has no controller.toml": DATA ROOT was moved to a
+  directory that is now empty, usually a volume that is not mounted. Mount it
+  and start again. Controller refuses to start a fresh, empty instance there.
 - Setup 400: password and `password_confirmation` must match and contain at least
   12 bytes.
 - Setup 403: `Origin` must match Host; Secure cookies require HTTPS.

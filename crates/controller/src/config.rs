@@ -26,7 +26,7 @@ mod validate;
 mod policy_dto;
 #[path = "config/manager.rs"]
 mod runtime_owner;
-pub use local::ConfigBootstrap;
+pub use local::{ConfigBootstrap, InstanceLock};
 pub use policy_dto::{PolicyUpdate, SettingsRecord, SettingsUpdate};
 pub use runtime_owner::ConfigManager;
 pub use serving::{
@@ -172,6 +172,8 @@ pub struct RetryConfig {
 pub enum ConfigError {
     #[error("configuration file is missing or invalid: {path}")]
     MissingConfigFile { path: PathBuf },
+    #[error("another Controller is already using this workspace ({path})")]
+    InstanceLocked { path: PathBuf },
     #[error("configuration I/O failed at {path}")]
     Io {
         path: PathBuf,

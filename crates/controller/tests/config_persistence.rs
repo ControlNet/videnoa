@@ -300,3 +300,86 @@ fn restart_keeps_existing_nonempty_cache_root_without_marker() -> TestResult {
     assert!(cache_root.join("task-1/part.mkv").exists());
     Ok(())
 }
+
+#[test]
+fn a_second_instance_lock_is_refused_until_the_first_is_released() -> TestResult {
+    let workspace = TempDir::new()?;
+    let held = ConfigBootstrap::lock_instance(workspace.path())?;
+
+    let second = ConfigBootstrap::lock_instance(workspace.path());
+    assert!(matches!(
+        second,
+        Err(videnoa_controller::config::ConfigError::InstanceLocked { .. })
+    ));
+
+    drop(held);
+    let _reacquired = ConfigBootstrap::lock_instance(workspace.path())?;
+    Ok(())
+}
+
+#[test]
+fn the_instance_lock_is_not_copied_into_a_moved_data_root() -> TestResult {
+    // Given: a running Controller's lock and a pending DATA ROOT move.
+    let workspace = TempDir::new()?;
+    let _held = ConfigBootstrap::lock_instance(workspace.path())?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let moved_root = workspace.path().join("moved-data");
+    let mut changed = bootstrap.config().clone();
+    changed.paths.data_root.clone_from(&moved_root);
+    bootstrap.persist(&changed.to_toml()?)?;
+
+    // When: startup moves the data while the lock is held.
+    let migrated = ConfigBootstrap::open(workspace.path())?;
+
+    // Then: the data moved, and the lock stayed in the workspace data directory.
+    assert_eq!(migrated.config().paths.data_root, moved_root);
+    assert!(workspace.path().join("data/instance.lock").is_file());
+    assert!(!moved_root.join("instance.lock").exists());
+    Ok(())
+}
+
+#[test]
+fn restart_refuses_a_moved_data_root_whose_volume_is_not_mounted() -> TestResult {
+    // Given: a DATA ROOT moved to another directory, which is now empty, as
+    // a mount point is while its volume is not mounted.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let moved_root = workspace.path().join("mounted-data");
+    let mut changed = bootstrap.config().clone();
+    changed.paths.data_root.clone_from(&moved_root);
+    bootstrap.persist(&changed.to_toml()?)?;
+    ConfigBootstrap::open(workspace.path())?;
+    fs::remove_dir_all(&moved_root)?;
+    fs::create_dir(&moved_root)?;
+
+    // When: the Controller starts.
+    let result = ConfigBootstrap::open(workspace.path());
+
+    // Then: it refuses, and starts no fresh Controller in the empty directory.
+    assert!(matches!(
+        result,
+        Err(videnoa_controller::config::ConfigError::InvalidRoot {
+            field: "data_root_locator",
+            ..
+        })
+    ));
+    assert_eq!(fs::read_dir(&moved_root)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn restart_keeps_a_located_root_that_is_the_workspace_data_directory() -> TestResult {
+    // Given: a fresh install, whose locator names the workspace data directory.
+    let workspace = TempDir::new()?;
+    ConfigBootstrap::open(workspace.path())?;
+    assert!(workspace
+        .path()
+        .join("data/.videnoa-data-root.toml")
+        .is_file());
+    fs::remove_file(workspace.path().join("data/controller.toml"))?;
+
+    // When/Then: a missing configuration there is recreated with defaults.
+    let restarted = ConfigBootstrap::open(workspace.path())?;
+    assert!(restarted.config_file().is_file());
+    Ok(())
+}

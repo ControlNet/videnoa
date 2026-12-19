@@ -16,6 +16,10 @@ const MIGRATION_MARKER: &str = ".videnoa-data-root-migration.toml";
 const MIGRATION_MARKER_PENDING: &str = ".videnoa-data-root-migration.toml.pending";
 const CACHE_MARKER: &str = ".videnoa-cache-root.toml";
 const CACHE_MARKER_PENDING: &str = ".videnoa-cache-root.toml.pending";
+/// Held by the running Controller in the workspace data directory. It is
+/// never Controller data: it is not copied, and does not make a directory
+/// non-empty.
+pub(super) const INSTANCE_LOCK: &str = "instance.lock";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -209,7 +213,7 @@ fn inspect_migration_directory(
     destination: &Path,
     source: &Path,
 ) -> Result<MigrationDestination, ConfigError> {
-    if directory_is_empty(destination)? {
+    if directory_is_empty(destination, MIGRATION_MARKER_PENDING)? {
         return Ok(MigrationDestination::MissingOrEmpty);
     }
     match read_migration_marker(destination, &destination.join(MIGRATION_MARKER), source)? {
@@ -219,7 +223,7 @@ fn inspect_migration_directory(
 }
 
 fn inspect_cache_directory(cache_root: &Path) -> Result<(), ConfigError> {
-    if directory_is_empty(cache_root)? {
+    if directory_is_empty(cache_root, CACHE_MARKER_PENDING)? {
         return Ok(());
     }
     let marker = cache_root.join(CACHE_MARKER);
@@ -248,14 +252,26 @@ fn inspect_cache_directory(cache_root: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn directory_is_empty(directory: &Path) -> Result<bool, ConfigError> {
-    let mut entries =
+/// Whether `directory` holds nothing but, as regular files, the instance lock
+/// and `pending`: a marker whose write a crash interrupted before its rename,
+/// which the next write of that marker replaces.
+fn directory_is_empty(directory: &Path, pending: &str) -> Result<bool, ConfigError> {
+    let entries =
         fs::read_dir(directory).map_err(|error| io_error(directory.to_path_buf(), error))?;
-    Ok(entries
-        .next()
-        .transpose()
-        .map_err(|error| io_error(directory.to_path_buf(), error))?
-        .is_none())
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error(directory.to_path_buf(), error))?;
+        let name = entry.file_name();
+        if name != INSTANCE_LOCK && name != pending {
+            return Ok(false);
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_error(entry.path(), error))?;
+        if !file_type.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn prepare_destination(
@@ -263,7 +279,7 @@ fn prepare_destination(
     marker: &Path,
     source: &Path,
 ) -> Result<PreparedMigration, ConfigError> {
-    if directory_is_empty(destination)? {
+    if directory_is_empty(destination, MIGRATION_MARKER_PENDING)? {
         persist_migration_marker(destination, source, MigrationState::Copying)?;
         return Ok(PreparedMigration::FreshCopying);
     }
@@ -393,6 +409,7 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), ConfigError> 
             || entry.file_name() == LOCATOR_FILE
             || entry.file_name() == LOCATOR_PENDING
             || entry.file_name() == CACHE_MARKER_PENDING
+            || entry.file_name() == INSTANCE_LOCK
         {
             continue;
         }
@@ -554,9 +571,92 @@ fn io_error(path: PathBuf, source: std::io::Error) -> ConfigError {
 mod tests {
     use std::fs;
 
-    use super::{migrate_data_root, persist_migration_marker, MigrationState};
+    use super::{
+        migrate_data_root, persist_migration_marker, validate_cache_root_destination,
+        validate_migration_destination, MigrationDestination, MigrationState, CACHE_MARKER_PENDING,
+        INSTANCE_LOCK, MIGRATION_MARKER_PENDING,
+    };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_destination_holding_only_an_interrupted_marker_write_is_migrated() -> TestResult {
+        // Given: a crash left the first migration marker's pending write behind.
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let source = base.join("source");
+        let destination = base.join("destination");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+        fs::write(source.join("controller.toml"), b"config")?;
+        fs::write(destination.join(MIGRATION_MARKER_PENDING), b"partial")?;
+
+        // When/Then: the destination counts as empty, and the migration completes.
+        assert_eq!(
+            validate_migration_destination(&source, &destination)?,
+            MigrationDestination::MissingOrEmpty
+        );
+        migrate_data_root(&source, &destination)?;
+        assert_eq!(fs::read(destination.join("controller.toml"))?, b"config");
+        assert!(!destination.join(MIGRATION_MARKER_PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_root_holding_only_an_interrupted_marker_write_is_accepted() -> TestResult {
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let data_root = base.join("data");
+        let cache_root = base.join("cache");
+        fs::create_dir(&data_root)?;
+        fs::create_dir(&cache_root)?;
+        fs::write(cache_root.join(CACHE_MARKER_PENDING), b"partial")?;
+
+        validate_cache_root_destination(&cache_root, &data_root, &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_instance_lock_counts_as_empty_and_is_not_copied() -> TestResult {
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let source = base.join("source");
+        let destination = base.join("destination");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+        fs::write(source.join(INSTANCE_LOCK), b"")?;
+        fs::write(destination.join(INSTANCE_LOCK), b"")?;
+
+        assert_eq!(
+            validate_migration_destination(&source, &destination)?,
+            MigrationDestination::MissingOrEmpty
+        );
+        fs::remove_file(destination.join(INSTANCE_LOCK))?;
+        migrate_data_root(&source, &destination)?;
+        assert!(!destination.join(INSTANCE_LOCK).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_pending_marker_still_makes_a_destination_non_empty() -> TestResult {
+        let directory = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(directory.path())?;
+        let source = base.join("source");
+        let destination = base.join("destination");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+        fs::write(base.join("elsewhere"), b"user data")?;
+        std::os::unix::fs::symlink(
+            base.join("elsewhere"),
+            destination.join(MIGRATION_MARKER_PENDING),
+        )?;
+
+        assert!(validate_migration_destination(&source, &destination).is_err());
+        assert!(migrate_data_root(&source, &destination).is_err());
+        assert_eq!(fs::read(base.join("elsewhere"))?, b"user data");
+        Ok(())
+    }
 
     #[test]
     fn resumed_copying_migration_removes_stale_sqlite_sidecars_absent_from_source() -> TestResult {

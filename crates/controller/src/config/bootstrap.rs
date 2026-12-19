@@ -4,6 +4,21 @@ use std::path::{Path, PathBuf};
 use super::{atomic_file, private, root_locator, ConfigError, ControllerConfig};
 use crate::persistence::Store;
 
+/// Exclusive ownership of a workspace's Controller data for as long as it is
+/// held, so a second Controller cannot migrate or open the same database.
+///
+/// It unlocks on drop: `flock(2)` locks belong to the open file description,
+/// and a child forked by another thread keeps a copy of it until it execs, so
+/// closing the file alone can leave the lock held after its owner is gone.
+#[derive(Debug)]
+pub struct InstanceLock(fs::File);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigBootstrap {
     config: ControllerConfig,
@@ -29,6 +44,11 @@ impl ConfigBootstrap {
         if let Some(located_root) = &located_root {
             require_existing_data_root(located_root)?;
         }
+        // A located root that is not the workspace one is a moved DATA ROOT: its
+        // configuration exists, unless the volume holding it is not mounted.
+        let mut located_elsewhere = located_root
+            .as_ref()
+            .is_some_and(|root| !crate::paths::paths_equal(root, &bootstrap_root));
         let mut active_data_root = located_root.unwrap_or_else(|| bootstrap_root.clone());
         let mut visited = std::collections::HashSet::new();
 
@@ -53,6 +73,13 @@ impl ConfigBootstrap {
                     });
                 }
             };
+            if existing.is_none() && std::mem::take(&mut located_elsewhere) {
+                return Err(ConfigError::InvalidRoot {
+                    field: "data_root_locator",
+                    path: prepared_active_root,
+                    reason: "configured data root has no controller.toml; is its volume mounted?",
+                });
+            }
             let source = match existing {
                 Some(source) if !source.trim().is_empty() => source,
                 Some(_) | None => {
@@ -94,6 +121,42 @@ impl ConfigBootstrap {
             root_locator::migrate_data_root(&prepared_active_root, &data_root)?;
             root_locator::persist(&bootstrap_root, &data_root)?;
             active_data_root = data_root;
+        }
+    }
+
+    /// Takes exclusive ownership of the workspace's Controller data until the
+    /// returned lock is dropped. Take it before [`Self::open`], which may move
+    /// the data, and hold it until the database is closed.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InstanceLocked`] when another process holds it,
+    /// or an error when the data directory or lock file is unusable.
+    pub fn lock_instance(workspace: &Path) -> Result<InstanceLock, ConfigError> {
+        let path = Self::prepare_data_root(workspace)?.join(root_locator::INSTANCE_LOCK);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(ConfigError::InvalidRoot {
+                    field: "instance_lock",
+                    path,
+                    reason: "path is not a regular file",
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(|source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        match file.try_lock() {
+            Ok(()) => Ok(InstanceLock(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(ConfigError::InstanceLocked { path }),
+            Err(fs::TryLockError::Error(source)) => Err(ConfigError::Io { path, source }),
         }
     }
 

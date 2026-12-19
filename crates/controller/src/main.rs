@@ -6,8 +6,8 @@ use std::time::Duration;
 use clap::Parser;
 use videnoa_controller::auth::{AuthService, SESSION_PURGE_INTERVAL};
 use videnoa_controller::config::{
-    listener_channel, serve_reconfigurable, ConfigBootstrap, ControllerConfig, PreparedListener,
-    ServerOverride,
+    listener_channel, serve_reconfigurable, ConfigBootstrap, ControllerConfig, InstanceLock,
+    PreparedListener, ServerOverride,
 };
 use videnoa_controller::operations::{EventHub, OperationsDependencies, OperationsState};
 use videnoa_controller::orchestration::Orchestrator;
@@ -69,8 +69,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_controller(cli: Cli) -> anyhow::Result<()> {
-    let workspace = std::env::current_dir()?.canonicalize()?;
-    let bootstrap = ConfigBootstrap::open(&workspace)?;
+    let (instance, bootstrap) = open_workspace()?;
     let store = open_store(bootstrap.config()).await?;
     let config = load_configuration(&bootstrap, &store, &cli)?;
     let address = SocketAddr::new(config.server.host, config.server.port);
@@ -165,8 +164,25 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
         }
     }
     videnoa_controller::remote::shutdown_iroh().await;
+    close_database(&store, instance).await;
     tracing::info!("Controller shutdown completed");
     Ok(())
+}
+
+/// Locks the workspace before opening its configuration, which may move the
+/// data: a second Controller must not migrate or open the live database before
+/// its own bind would fail. The lock is held until the database is closed.
+fn open_workspace() -> anyhow::Result<(InstanceLock, ConfigBootstrap)> {
+    let workspace = std::env::current_dir()?.canonicalize()?;
+    let instance = ConfigBootstrap::lock_instance(&workspace)?;
+    let bootstrap = ConfigBootstrap::open(&workspace)?;
+    Ok((instance, bootstrap))
+}
+
+/// Closes the database, then releases the lock that kept other Controllers out.
+async fn close_database(store: &Store, instance: InstanceLock) {
+    store.database().clone().close().await;
+    drop(instance);
 }
 
 fn open_path_capabilities(
