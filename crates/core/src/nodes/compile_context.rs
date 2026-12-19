@@ -140,6 +140,8 @@ fn path_identity(path: &Path) -> PathBuf {
             Some(parent.join(absolute.file_name()?))
         })
         .unwrap_or(absolute);
+    // `canonicalize` gives `\\?\C:\...` on Windows, `absolute` gives `C:\...`.
+    let resolved = dunce::simplified(&resolved).to_path_buf();
     if cfg!(any(windows, target_os = "macos")) {
         PathBuf::from(resolved.to_string_lossy().to_lowercase())
     } else {
@@ -1735,6 +1737,19 @@ mod tests {
         claims
             .claim("job-b", &dir.path().join("out-b.mkv"))
             .unwrap();
+    }
+
+    #[test]
+    fn a_claim_keeps_its_identity_once_the_parent_directory_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("later").join("out.mkv");
+        let claims = BatchOutputClaims::new([]);
+        claims.claim("job-a", &output).unwrap();
+
+        // The first claim could not resolve the parent, the second can.
+        std::fs::create_dir(dir.path().join("later")).unwrap();
+        let error = claims.claim("job-b", &output).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
     }
 
     #[test]

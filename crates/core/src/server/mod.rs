@@ -9540,7 +9540,8 @@ mod tests {
                 {"id": "name", "node_type": "StringTemplate",
                  "params": {"num_input": 1, "template": "{str0}.out.mkv"}},
                 {"id": "join", "node_type": "PathJoiner", "params": {}},
-                {"id": "output", "node_type": "VideoOutput", "params": {}}
+                // Left from before `output_path` was wired; the connection wins.
+                {"id": "output", "node_type": "VideoOutput", "params": {"output_path": path(&b)}}
             ],
             "connections": [
                 frames_edge("input", "output"), source_path_edge("input", "output"),

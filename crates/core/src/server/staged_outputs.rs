@@ -120,9 +120,20 @@ pub(super) fn output_paths_in(
         .iter()
         .filter_map(|node| Some((node["id"].as_str()?, node["node_type"].as_str()?)))
         .collect();
+    // A connection into `output_path` overrides the node's own param, which
+    // the editor keeps after the port is wired.
+    let wired: HashSet<&str> = workflow["connections"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter(|connection| connection["to_port"] == "output_path")
+        .filter_map(|connection| connection["to_node"].as_str())
+        .collect();
     let mut paths = Vec::new();
     for node in nodes {
-        if node["node_type"] == "VideoOutput" {
+        if node["node_type"] == "VideoOutput"
+            && !node["id"].as_str().is_some_and(|id| wired.contains(id))
+        {
             if let Some(path) = node["params"]["output_path"].as_str() {
                 paths.push(PathBuf::from(path));
             }
@@ -448,7 +459,8 @@ mod tests {
             "nodes": [
                 {"id": "literal", "node_type": "VideoOutput", "params": {"output_path": "out/a.mkv"}},
                 {"id": "absolute", "node_type": "VideoOutput", "params": {"output_path": "/media/b.mkv"}},
-                {"id": "wired", "node_type": "VideoOutput", "params": {}},
+                // The connection wins over a value left from before it was wired.
+                {"id": "wired", "node_type": "VideoOutput", "params": {"output_path": "stale.mkv"}},
                 {"id": "input", "node_type": "WorkflowInput", "params": {"ports": [
                     {"name": "target", "port_type": "Path", "default_value": "c.mkv"}
                 ]}}
