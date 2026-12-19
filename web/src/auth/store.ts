@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { authenticatedFetch, setCsrfToken } from './transport';
+import { authenticatedFetch, setCsrfToken, startAuthGeneration } from './transport';
 
 export interface Session {
   password_enabled: boolean;
@@ -20,7 +20,9 @@ let authEpoch = 0;
 export const useAuthStore = create<AuthState>((set) => ({
   session: null,
   error: null,
-  accept: (session) => { authEpoch += 1; setCsrfToken(session.csrf_token ?? null); set({ session, error: null }); },
+  // Every accepted session (sign-in, sign-out, expiry, password change) ends
+  // the requests of the one before it.
+  accept: (session) => { authEpoch += 1; startAuthGeneration(); setCsrfToken(session.csrf_token ?? null); set({ session, error: null }); },
   refresh: async () => {
     authEpoch += 1;
     const epoch = authEpoch;

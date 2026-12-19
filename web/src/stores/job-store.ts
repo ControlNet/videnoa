@@ -82,7 +82,10 @@ export const useJobStore = create<JobState>((set, get) => ({
 		const response = await api.submitJob(workflow, options);
 		mutationGeneration += 1;
 		set((state) => ({
-			jobs: [acceptedJob(response, options?.workflowName ?? "ad-hoc workflow", "api_jobs"), ...state.jobs],
+			jobs: withAcceptedJob(
+				state.jobs,
+				acceptedJob(response, options?.workflowName ?? "ad-hoc workflow", "api_jobs"),
+			),
 		}));
 		void get().fetchJobs().catch(() => undefined);
 		return response.id;
@@ -92,7 +95,10 @@ export const useJobStore = create<JobState>((set, get) => ({
 		const response = await api.runByName(workflowName, params);
 		mutationGeneration += 1;
 		set((state) => ({
-			jobs: [acceptedJob(response, workflowName, undefined, params ?? null), ...state.jobs],
+			jobs: withAcceptedJob(
+				state.jobs,
+				acceptedJob(response, workflowName, undefined, params ?? null),
+			),
 		}));
 		void get().fetchJobs().catch(() => undefined);
 		return response.id;
@@ -103,10 +109,10 @@ export const useJobStore = create<JobState>((set, get) => ({
 		mutationGeneration += 1;
 		const source = get().jobs.find((job) => job.id === jobId);
 		set((state) => ({
-			jobs: [{
+			jobs: withAcceptedJob(state.jobs, {
 				...acceptedJob(response, source?.workflow_name, source?.workflow_source, source?.params ?? null),
 				rerun_of_job_id: jobId,
-			}, ...state.jobs],
+			}),
 		}));
 		void get().fetchJobs().catch(() => undefined);
 		return response.id;
@@ -214,6 +220,14 @@ export const useJobStore = create<JobState>((set, get) => ({
 		wsCleanup?.();
 	},
 }));
+
+/**
+ * Add a job the server just accepted. A list read that answered first may
+ * already hold it, with a newer status: that row stays, and no copy is added.
+ */
+function withAcceptedJob(jobs: Job[], accepted: Job): Job[] {
+	return jobs.some((job) => job.id === accepted.id) ? jobs : [accepted, ...jobs];
+}
 
 // Keep the server's creation receipt visible even when the list read is unavailable.
 function acceptedJob(

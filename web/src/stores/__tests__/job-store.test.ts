@@ -544,3 +544,35 @@ it("applies slow polling responses while a newer poll is still pending", async (
 	await second;
 	expect(useJobStore.getState().jobs[0]?.status).toBe("completed");
 });
+
+describe("accepted job already listed", () => {
+	it.each([
+		["submitJob", "/api/jobs", () => useJobStore.getState().submitJob({ nodes: [], connections: [] })],
+		["runByName", "/api/run", () => useJobStore.getState().runByName("named-run")],
+		["rerunJob", "/api/jobs/source-job/rerun", () => useJobStore.getState().rerunJob("source-job")],
+	])("%s keeps the listed row instead of adding a queued copy", async (_name, url, mutate) => {
+		let accept!: (response: Response) => void;
+		let listReads = 0;
+		vi.mocked(fetch).mockImplementation((input, init) => {
+			if (input === url && init?.method === "POST") {
+				return new Promise<Response>((resolve) => {
+					accept = resolve;
+				});
+			}
+			listReads += 1;
+			// The first poll answers before the mutation does; the refresh after
+			// it stays in flight.
+			return listReads === 1
+				? Promise.resolve(jsonResponse([makeJobResponse({ id: "new-job", status: "running" })]))
+				: new Promise<Response>(() => {});
+		});
+
+		const mutation = mutate();
+		await useJobStore.getState().fetchJobs();
+		accept(jsonResponse({ id: "new-job", status: "queued", created_at: "2025-01-01T00:00:00Z" }, 201));
+		await mutation;
+
+		const jobs = useJobStore.getState().jobs;
+		expect(jobs.map((job) => [job.id, job.status])).toEqual([["new-job", "running"]]);
+	});
+});

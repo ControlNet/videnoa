@@ -277,6 +277,29 @@ describe("RunWorkflowDialog", () => {
 		expect(nodeB.params).toEqual({ ports: portsB, b: 30, constructor: 40 });
 	});
 
+	it("does not close the reopened dialog when an earlier submission answers", async () => {
+		vi.mocked(listWorkflows).mockResolvedValue([makeEntry()]);
+		const pending = createDeferred<Awaited<ReturnType<typeof submitJob>>>();
+		vi.mocked(submitJob).mockReturnValueOnce(pending.promise);
+		const props = { onOpenChange: vi.fn(), onSubmitted: vi.fn() };
+		const view = render(<RunWorkflowDialog open={true} {...props} />);
+
+		fireEvent.click(await screen.findByText("Greeting Workflow"));
+		fireEvent.click(await screen.findByRole("button", { name: /Run/i }));
+		await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(1));
+
+		// Escape, then open the dialog again before the submission answers.
+		view.rerender(<RunWorkflowDialog open={false} {...props} />);
+		view.rerender(<RunWorkflowDialog open={true} {...props} />);
+		await act(async () => {
+			pending.resolve({ id: "job-1", status: "queued", created_at: new Date().toISOString() });
+			await pending.promise;
+		});
+
+		expect(props.onSubmitted).toHaveBeenCalledTimes(1);
+		expect(props.onOpenChange).not.toHaveBeenCalled();
+	});
+
 	it("submits the port default when a numeric field is left blank", async () => {
 		vi.mocked(listWorkflows).mockResolvedValue([multiParamEntry]);
 		vi.mocked(submitJob).mockResolvedValue({

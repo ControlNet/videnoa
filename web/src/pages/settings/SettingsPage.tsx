@@ -211,7 +211,7 @@ export function SettingsPage() {
 		} catch (err) {
 			if (currentRequest !== requestIdRef.current) return false;
 			setError(err instanceof Error ? err.message : t("errors.loadConfig"));
-			return true;
+			return false;
 		} finally {
 			if (currentRequest === requestIdRef.current) {
 				setLoading(false);
@@ -360,7 +360,12 @@ export function SettingsPage() {
 					))}
 				</nav>
 
-				<div className="flex min-w-0 flex-col gap-6 py-5 pl-4 pr-[18px] sm:border-l sm:border-border sm:pl-5">
+				{/* Locked while a save runs: its answer replaces the whole form, so an
+				    edit made meanwhile would be lost. */}
+				<fieldset
+					disabled={saving}
+					className="flex min-w-0 flex-col gap-6 py-5 pl-4 pr-[18px] sm:border-l sm:border-border sm:pl-5"
+				>
 					<SettingsSection
 						id="settings-storage"
 						title={t("sections.paths.title")}
@@ -487,7 +492,7 @@ export function SettingsPage() {
 							</dl>
 						)}
 					</SettingsSection>
-				</div>
+				</fieldset>
 			</div>
 
 			{/* Pinned to the foot of the route: a long form never hides its commit. */}

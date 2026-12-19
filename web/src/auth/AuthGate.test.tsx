@@ -186,3 +186,53 @@ it('stays on the login screen when an in-flight refresh resolves after videnoa-a
   expect(screen.queryByText('Protected editor')).not.toBeInTheDocument();
   expect(screen.getByLabelText('Password')).toBeInTheDocument();
 });
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Two requests expire together; the user signs in again after the first.
+it('does not sign out a new session for a 401 sent by the previous one', async () => {
+  const late = deferredResponse();
+  vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(late.promise));
+  const expired = vi.fn();
+  window.addEventListener('videnoa-auth-expired', expired);
+  try {
+    useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: testCsrf });
+    const request = authenticatedFetch('/api/jobs');
+    useAuthStore.getState().accept({ password_enabled: true, authenticated: false });
+    useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: crypto.randomUUID() });
+
+    late.resolve(new Response('', { status: 401 }));
+    expect((await request).status).toBe(401);
+    expect(expired).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener('videnoa-auth-expired', expired);
+  }
+});
+
+it('neither retries an old session write nor lets its token refresh replace the new token', async () => {
+  const fresh = crypto.randomUUID();
+  const staleSession = deferredResponse();
+  const calls: Array<{ url: string; token: string | null }> = [];
+  vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+    calls.push({ url, token: new Headers(init?.headers).get('x-csrf-token') });
+    if (url === '/api/auth/session') return staleSession.promise;
+    return Promise.resolve(new Response('', { status: calls.length === 1 ? 403 : 200 }));
+  }));
+  useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: testCsrf });
+
+  const oldWrite = authenticatedFetch('/api/workflows', { method: 'POST', body: '{}' });
+  await vi.waitFor(() => expect(calls.map((call) => call.url)).toContain('/api/auth/session'));
+  // The user signs out and in again while the old session's token is re-read.
+  useAuthStore.getState().accept({ password_enabled: true, authenticated: false });
+  useAuthStore.getState().accept({ password_enabled: true, authenticated: true, csrf_token: fresh });
+  staleSession.resolve(Response.json({ password_enabled: true, authenticated: true, csrf_token: crypto.randomUUID() }));
+
+  expect((await oldWrite).status).toBe(403);
+  expect(calls.filter((call) => call.url === '/api/workflows')).toHaveLength(1);
+  await authenticatedFetch('/api/config', { method: 'PUT', body: '{}' });
+  expect(calls.at(-1)).toEqual({ url: '/api/config', token: fresh });
+});

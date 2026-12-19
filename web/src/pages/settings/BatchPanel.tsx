@@ -1,5 +1,5 @@
 import { CheckCircle2, Loader2, Send, Workflow } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { submitJob, submitJobWithParams } from "@/api/client";
@@ -328,6 +328,13 @@ export function BatchPanel() {
 	const [error, setError] = useState<string | null>(null);
 	const [result, setResult] = useState<BatchResponse | null>(null);
 	const repeatPlanMetadataRef = useRef<RepeatSubmissionPlanMetadata | null>(null);
+	// Changes whenever the panel opens or closes. A batch submitted before that
+	// finishes into a panel the user has already left: its result, error and
+	// reset must not land in the one open now.
+	const openCycleRef = useRef(0);
+	useEffect(() => {
+		openCycleRef.current += 1;
+	}, [open]);
 
 	// Follow the editor's workflow inputs, keeping text typed for ports that
 	// still exist. Adjusted during render instead of in an effect.
@@ -454,6 +461,8 @@ export function BatchPanel() {
 		setError(null);
 		setResult(null);
 
+		const openCycle = openCycleRef.current;
+		const submittedText = batchDraft.workflowInputs;
 		const submittedJobIds: string[] = [];
 		try {
 			const workflow = useWorkflowStore.getState().exportWorkflow();
@@ -471,16 +480,24 @@ export function BatchPanel() {
 				}
 			}
 
+			toast.success(t("batch.toast.submitted", { count: submittedJobIds.length }));
+			if (openCycle !== openCycleRef.current) return;
 			setResult({
 				job_ids: submittedJobIds,
 				total: submittedJobIds.length,
 			});
-			toast.success(t("batch.toast.submitted", { count: submittedJobIds.length }));
+			// Clear only what was submitted: text typed while the batch ran stays.
 			setBatchDraft((prev) => ({
 				...prev,
-				workflowInputs: buildWorkflowInputTextMap(workflowInputs),
+				workflowInputs: Object.fromEntries(
+					Object.entries(prev.workflowInputs).map(([port, text]) => [
+						port,
+						ownValue(submittedText, port) === text ? "" : text,
+					]),
+				),
 			}));
 		} catch (err) {
+			if (openCycle !== openCycleRef.current) return;
 			const partialProgressLine = `submitted ${submittedJobIds.length} / total ${totalPlannedSubmissions}`;
 			setError(
 				`${err instanceof Error ? err.message : t("batch.errors.submitFailed")}${"\n"}${partialProgressLine}`,
@@ -490,6 +507,7 @@ export function BatchPanel() {
 		}
 	}, [
 		batchDraft.mode,
+		batchDraft.workflowInputs,
 		buildRowValidationErrorMessage,
 		rowValidation,
 		repeatCountValidation,

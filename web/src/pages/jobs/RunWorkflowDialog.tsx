@@ -1,5 +1,5 @@
 import { Loader2, Play } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { WorkflowEntry } from "@/api/client";
 import { listPresets, listWorkflows, submitJob } from "@/api/client";
@@ -67,6 +67,14 @@ export function RunWorkflowDialog({
 		}
 	}
 
+	// Changes whenever the dialog opens or closes. A submission made before
+	// that answers into a dialog the user has already left: it must not close
+	// or reset the one open now.
+	const openCycleRef = useRef(0);
+	useEffect(() => {
+		openCycleRef.current += 1;
+	}, [open]);
+
 	// Fetch workflows when dialog opens
 	useEffect(() => {
 		if (!open) return;
@@ -115,6 +123,7 @@ export function RunWorkflowDialog({
 
 	const handleSubmit = useCallback(async () => {
 		if (!selectedWorkflow) return;
+		const openCycle = openCycleRef.current;
 		setSubmitting(true);
 		try {
 			const inputs = selectedWorkflow.workflow.interface?.inputs ?? [];
@@ -127,8 +136,8 @@ export function RunWorkflowDialog({
 				workflowName: selectedWorkflow.name,
 			});
 			toast.success(t("jobs.dialog.success.submitted"));
-			onOpenChange(false);
 			onSubmitted();
+			if (openCycle === openCycleRef.current) onOpenChange(false);
 		} catch (err: unknown) {
 			toast.error(
 				err instanceof InvalidParamError

@@ -227,6 +227,68 @@ describe("SettingsPage profiling toggle", () => {
 	});
 });
 
+describe("SettingsPage save in flight", () => {
+	it("locks the fields until the save answers, so no edit is lost", async () => {
+		vi.mocked(getConfig).mockResolvedValueOnce({ config: makeConfig(), etag: '"v1"' });
+		let finishSave!: (value: Awaited<ReturnType<typeof updateConfig>>) => void;
+		vi.mocked(updateConfig).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishSave = resolve;
+			}),
+		);
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+		const models = await screen.findByLabelText(/^Models/);
+		fireEvent.change(models, { target: { value: "other-models" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		await waitFor(() => expect(updateConfig).toHaveBeenCalledTimes(1));
+		expect(screen.getByLabelText(/^Models/)).toBeDisabled();
+		expect(screen.getByLabelText("Profiling telemetry")).toBeDisabled();
+
+		await act(async () => {
+			finishSave({
+				config: makeConfig({
+					paths: { ...makeConfig().paths, models_dir: "other-models" },
+				}),
+				etag: '"v2"',
+			});
+		});
+		expect(screen.getByLabelText(/^Models/)).toBeEnabled();
+		expect(screen.getByLabelText(/^Models/)).toHaveValue("other-models");
+	});
+
+	it("reports a failed reload after a conflict instead of saying it reloaded", async () => {
+		vi.mocked(getConfig)
+			.mockResolvedValueOnce({ config: makeConfig(), etag: '"v1"' })
+			.mockRejectedValueOnce(new Error("reload failed: worker unreachable"));
+		vi.mocked(updateConfig).mockRejectedValue(
+			new ApiError(412, "changed", { error: "changed", code: "config_changed" }),
+		);
+		render(
+			<MemoryRouter>
+				<SettingsPage />
+			</MemoryRouter>,
+		);
+		fireEvent.change(await screen.findByLabelText(/^Models/), {
+			target: { value: "other-models" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+		expect(
+			await screen.findByText("reload failed: worker unreachable"),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText(
+				"Settings were changed elsewhere and have been reloaded. Apply your changes again.",
+			),
+		).not.toBeInTheDocument();
+	});
+});
+
 describe("SettingsPage server section", () => {
 	afterEach(() => {
 		delete (globalThis as { __TAURI__?: unknown }).__TAURI__;

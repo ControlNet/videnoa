@@ -88,7 +88,8 @@ beforeEach(async () => {
 	initializeI18n();
 	await i18n.changeLanguage("en");
 
-	vi.clearAllMocks();
+	// Reset, not clear: a test that stops early must not leave queued answers.
+	vi.resetAllMocks();
 	useUIStore.setState({ activeModal: null });
 	setWorkflowInputs([]);
 });
@@ -337,6 +338,71 @@ describe("BatchPanel", () => {
 			expect(screen.getByText("1 job submitted")).toBeInTheDocument();
 		});
 		expect(submitJob).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps text typed while the batch ran and clears only what was submitted", async () => {
+		renderBatchPanel([
+			{ name: "alpha", port_type: "Str" },
+			{ name: "beta", port_type: "Str" },
+		]);
+		let finish!: (value: CreateJobResponse) => void;
+		vi.mocked(submitJobWithParams).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+		);
+		fireEvent.change(screen.getByLabelText("alpha values (one per line)"), {
+			target: { value: "a1" },
+		});
+		fireEvent.change(screen.getByLabelText("beta values (one per line)"), {
+			target: { value: "b1" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+		await waitFor(() => expect(submitJobWithParams).toHaveBeenCalledTimes(1));
+
+		fireEvent.change(screen.getByLabelText("beta values (one per line)"), {
+			target: { value: "b-next" },
+		});
+		await act(async () => {
+			finish(makeJobResponse("job-1"));
+		});
+
+		expect(await screen.findByText("1 job submitted")).toBeInTheDocument();
+		expect(screen.getByLabelText("alpha values (one per line)")).toHaveValue("");
+		expect(screen.getByLabelText("beta values (one per line)")).toHaveValue("b-next");
+	});
+
+	it("does not put an earlier batch's result or reset into the reopened panel", async () => {
+		renderBatchPanel([{ name: "alpha", port_type: "Str" }]);
+		let finish!: (value: CreateJobResponse) => void;
+		vi.mocked(submitJobWithParams).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+		);
+		fireEvent.change(screen.getByLabelText("alpha values (one per line)"), {
+			target: { value: "a1" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Submit Batch" }));
+		await waitFor(() => expect(submitJobWithParams).toHaveBeenCalledTimes(1));
+
+		act(() => {
+			useUIStore.setState({ activeModal: null });
+		});
+		act(() => {
+			useUIStore.setState({ activeModal: "batch" });
+		});
+		fireEvent.change(await screen.findByLabelText("alpha values (one per line)"), {
+			target: { value: "typed after reopening" },
+		});
+		await act(async () => {
+			finish(makeJobResponse("job-1"));
+		});
+
+		expect(screen.getByLabelText("alpha values (one per line)")).toHaveValue(
+			"typed after reopening",
+		);
+		expect(screen.queryByText("1 job submitted")).not.toBeInTheDocument();
 	});
 
 	it("clears the last error when closed with the Close button", async () => {
