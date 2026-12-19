@@ -45,6 +45,9 @@ pub enum ErrorCode {
     /// A client gave up on the submission with this idempotency key before
     /// any job was created for it, so a run with the key creates none.
     SubmissionCancelled,
+    /// `POST /api/jobs/{id}/cancel` found the job already completed, failed
+    /// or cancelled; its history is left as it is.
+    JobAlreadyTerminal,
     /// A code this build does not know, sent by a newer Worker.
     #[serde(other)]
     Unknown,

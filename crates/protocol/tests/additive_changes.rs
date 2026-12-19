@@ -57,6 +57,18 @@ fn submission_cancelled_is_an_additive_code() {
 }
 
 #[test]
+fn job_already_terminal_is_an_additive_code() {
+    let error: ErrorResponse =
+        serde_json::from_value(json!({"error": "finished", "code": "job_already_terminal"}))
+            .expect("readable");
+    assert_eq!(error.code, Some(ErrorCode::JobAlreadyTerminal));
+    assert_eq!(
+        serde_json::to_value(ErrorCode::JobAlreadyTerminal).expect("serializes"),
+        json!("job_already_terminal")
+    );
+}
+
+#[test]
 fn unknown_fields_are_ignored_on_responses_and_requests() {
     let mut extended = job("cancelled");
     extended["added_by_a_newer_worker"] = json!({"nested": [1, 2]});

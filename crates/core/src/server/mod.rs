@@ -1528,6 +1528,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/run/validate", post(validate_run_workflow))
         .route("/api/jobs/{id}", get(get_job).delete(delete_job_history))
         .route("/api/jobs/{id}/rerun", post(rerun_job))
+        .route("/api/jobs/{id}/cancel", post(cancel_job))
         .route(
             "/api/jobs/by-idempotency-key/{key}",
             get(get_job_by_idempotency_key).delete(cancel_idempotency_key),
@@ -3052,21 +3053,13 @@ enum ActiveDeleteAction {
     RequestCancel(CancelRequest),
 }
 
-/// Deletes a finished job's history, or cancels a queued or running job.
-///
-/// A cancelled job is not removed: it keeps its status and the GPU permit
-/// until its executor exits, then becomes `cancelled`. Deleting it again after
-/// that removes its history. Both answer 204, so clients that treat this route
-/// as "cancel" keep working.
-async fn delete_job_history(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, AppError> {
-    let persistence = jobs_persistence(&state)?;
-
+/// Asks a queued or running job to stop, as `DELETE /api/jobs/{id}` and
+/// `POST /api/jobs/{id}/cancel` do. Returns false when no such job is active:
+/// it is unknown or already finished.
+fn cancel_active_job(state: &AppState, persistence: &JobsPersistence, id: &str) -> bool {
     // Inspect active jobs without holding any DashMap shard guard across SQLite I/O.
     let active_action = {
-        match state.inner.jobs.get_mut(&id) {
+        match state.inner.jobs.get_mut(id) {
             Some(mut job) if !job.status.is_terminal() => {
                 let (is_committing, has_unpersisted_retry) = {
                     let guard = state
@@ -3075,8 +3068,8 @@ async fn delete_job_history(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     (
-                        guard.committing.contains(&id),
-                        guard.pending.contains_key(&id),
+                        guard.committing.contains(id),
+                        guard.pending.contains_key(id),
                     )
                 };
                 if is_committing || has_unpersisted_retry {
@@ -3103,18 +3096,55 @@ async fn delete_job_history(
                 if has_unpersisted_retry {
                     state.write_unpersisted_terminal_states();
                 }
-                return Ok(StatusCode::NO_CONTENT);
+                return true;
             }
             ActiveDeleteAction::RequestCancel(request) => {
                 // Conditional SQL update on active rows only: never overwrites
                 // a concurrent terminal transition in `jobs.db`.
-                if let Err(err) = persistence.record_cancel_request(&id, &request) {
+                if let Err(err) = persistence.record_cancel_request(id, &request) {
                     error!(job_id = %id, error = ?err, "Failed to persist cancel request");
                 }
                 info!(job_id = %id, "Job cancellation requested");
-                return Ok(StatusCode::NO_CONTENT);
+                return true;
             }
         }
+    }
+    false
+}
+
+/// Cancels a queued or running job and never deletes anything, unlike
+/// `DELETE /api/jobs/{id}`, which deletes the history of a job that finished
+/// in the meantime. A finished job answers 409 `job_already_terminal`.
+async fn cancel_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let persistence = jobs_persistence(&state)?;
+    if cancel_active_job(&state, persistence, &id) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if state.inner.jobs.contains_key(&id) {
+        return Err(AppError::Conflict {
+            code: ErrorCode::JobAlreadyTerminal,
+            message: format!("job {id} has already finished; there is nothing to cancel"),
+        });
+    }
+    Err(AppError::NotFound(format!("job not found: {id}")).with_code(ErrorCode::JobNotFound))
+}
+
+/// Deletes a finished job's history, or cancels a queued or running job.
+///
+/// A cancelled job is not removed: it keeps its status and the GPU permit
+/// until its executor exits, then becomes `cancelled`. Deleting it again after
+/// that removes its history. Both answer 204, so clients that treat this route
+/// as "cancel" keep working.
+async fn delete_job_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let persistence = jobs_persistence(&state)?;
+    if cancel_active_job(&state, persistence, &id) {
+        return Ok(StatusCode::NO_CONTENT);
     }
 
     // Serialize terminal/unloaded history deletions without holding a DashMap
@@ -7752,6 +7782,67 @@ mod tests {
         assert_eq!(job["cancel_requested"], true);
         assert_eq!(job["cancel_reason"], "user");
         assert_eq!(job["cancel_requested_at"], first["cancel_requested_at"]);
+    }
+
+    async fn post_cancel(app: &mut Router, job_id: &str) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/jobs/{job_id}/cancel"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = send_request(app, req).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn cancel_route_stops_active_jobs_and_never_deletes_history() {
+        let data_dir = test_data_dir();
+        let state = test_state_with_data_dir(data_dir.clone());
+        let mut app = app_router(state.clone());
+
+        // An active job is asked to stop and kept.
+        for status in [JobStatus::Queued, JobStatus::Running] {
+            let id = format!("cancel-active-{}", Uuid::new_v4());
+            let job = build_test_job(id.clone(), status, None);
+            let cancel_probe = job.cancel_token.clone();
+            insert_test_job(&state, job);
+            let (code, _) = post_cancel(&mut app, &id).await;
+            assert_eq!(code, StatusCode::NO_CONTENT);
+            assert!(cancel_probe.is_cancelled());
+            let (code, job) = get_job_json(&mut app, &id).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(job["cancel_requested"], true);
+            assert_eq!(job["cancel_reason"], "user");
+        }
+
+        // A finished job, such as one that completed since the last poll,
+        // answers 409 and keeps its history.
+        for status in [
+            JobStatus::Completed,
+            JobStatus::Failed,
+            JobStatus::Cancelled,
+        ] {
+            let id = format!("cancel-finished-{}", Uuid::new_v4());
+            insert_test_job(&state, build_test_job(id.clone(), status, None));
+            let (code, body) = post_cancel(&mut app, &id).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "job_already_terminal", "{body}");
+            assert!(state.inner.jobs.contains_key(&id));
+            assert!(persisted_job_status(&data_dir, &id).is_some());
+            assert_eq!(get_job_json(&mut app, &id).await.0, StatusCode::OK);
+
+            // DELETE keeps deleting finished history.
+            assert_eq!(delete_job(&mut app, &id).await, StatusCode::NO_CONTENT);
+            assert_eq!(persisted_job_status(&data_dir, &id), None);
+        }
+
+        let (code, body) = post_cancel(&mut app, "missing-job").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "job_not_found", "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
