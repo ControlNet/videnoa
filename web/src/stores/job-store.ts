@@ -133,7 +133,14 @@ export const useJobStore = create<JobState>((set, get) => ({
 	},
 
 	cancelJob: async (jobId) => {
-		await get().deleteJobHistory(jobId);
+		// The row stays listed: the refresh shows the cancel, or that the job
+		// finished before the cancel arrived.
+		try {
+			await api.cancelJob(jobId);
+			mutationGeneration += 1;
+		} finally {
+			void get().fetchJobs().catch(() => undefined);
+		}
 	},
 
 	subscribeToJob: (jobId) => {

@@ -261,8 +261,13 @@ export async function deleteJobHistory(id: string): Promise<void> {
   }
 }
 
+/**
+ * Asks a queued or running job to stop. Unlike `deleteJobHistory`, it never
+ * deletes a job that finished in the meantime: the server answers 409
+ * `job_already_terminal` instead.
+ */
 export function cancelJob(id: string): Promise<void> {
-  return deleteJobHistory(id);
+  return request<void>(`/api/jobs/${id}/cancel`, { method: 'POST' });
 }
 
 // ─── WebSocket progress ──────────────────────────────────────────────────────

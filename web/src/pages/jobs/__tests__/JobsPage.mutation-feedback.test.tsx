@@ -73,6 +73,33 @@ describe("JobsPage mutation failure feedback", () => {
 		expect(toast.error).toHaveBeenCalledWith("Failed to cancel job: cancel failed");
 	});
 
+	it("tells the user a job finished before the cancel instead of reporting a failure", async () => {
+		const cancelJob = vi.fn().mockRejectedValue(
+			new ApiError(409, "finished", { error: "finished", code: "job_already_terminal" }),
+		);
+		const deleteJobHistory = vi.fn();
+		useJobStore.setState({
+			jobs: [makeJob({ id: "running-job", status: "running" })],
+			activeJobId: "running-job",
+			cancelJob,
+			deleteJobHistory,
+		});
+
+		render(<JobsPage />);
+		const cancelButton = screen.getByRole("button", { name: "Cancel" });
+		fireEvent.click(cancelButton);
+
+		await waitFor(() => {
+			expect(cancelJob).toHaveBeenCalledWith("running-job");
+			expect(cancelButton).not.toBeDisabled();
+		});
+		expect(toast.info).toHaveBeenCalledWith(
+			"The job had already finished, so there was nothing to cancel. Its history is kept.",
+		);
+		expect(toast.error).not.toHaveBeenCalled();
+		expect(deleteJobHistory).not.toHaveBeenCalled();
+	});
+
 	it("shows the server message when retrying a job fails", async () => {
 		const rerunJob = vi.fn().mockRejectedValue(new ApiError(500, "rerun failed"));
 		useJobStore.setState({

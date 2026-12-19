@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workflow } from '../../types';
 import {
   ApiError,
+  apiErrorCode,
   browseDirectory,
   cancelJob,
   deleteJobHistory,
@@ -561,14 +562,26 @@ describe('deleteJobHistory()', () => {
 });
 
 describe('cancelJob()', () => {
-  it('remains backward-compatible and delegates to DELETE /api/jobs/{id}', async () => {
+  it('calls POST /api/jobs/{id}/cancel, never the deleting route', async () => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 204 }));
 
     await expect(cancelJob('j1')).resolves.toBeUndefined();
-    expect(fetch).toHaveBeenCalledWith(
-      '/api/jobs/j1',
-      { method: 'DELETE' },
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith('/api/jobs/j1/cancel', { method: 'POST' });
+  });
+
+  it('rejects with the job_already_terminal code when the job finished first', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'finished', code: 'job_already_terminal' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
     );
+
+    const error: unknown = await cancelJob('j1').catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(409);
+    expect(apiErrorCode(error)).toBe('job_already_terminal');
   });
 });
 

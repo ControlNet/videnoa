@@ -246,8 +246,9 @@ describe("deleteJobHistory", () => {
 });
 
 describe("cancelJob", () => {
-	it("delegates to delete history and refreshes jobs", async () => {
+	it("calls the cancel endpoint, keeps the row and refreshes jobs", async () => {
 		const mockFetch = vi.mocked(fetch);
+		useJobStore.setState({ jobs: [makeJobResponse({ id: "j1", status: "running" })] });
 
 		mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
 		mockFetch.mockResolvedValueOnce(
@@ -256,14 +257,32 @@ describe("cancelJob", () => {
 
 		await useJobStore.getState().cancelJob("j1");
 
-		expect(mockFetch).toHaveBeenCalledTimes(2);
-
 		const [url, init] = mockFetch.mock.calls[0];
-		expect(url).toBe("/api/jobs/j1");
-		expect(init).toMatchObject({ method: "DELETE" });
+		expect(url).toBe("/api/jobs/j1/cancel");
+		expect(init).toMatchObject({ method: "POST" });
+		expect(useJobStore.getState().jobs.map((job) => job.id)).toEqual(["j1"]);
 
-		await vi.waitFor(() => expect(useJobStore.getState().jobs).toHaveLength(1));
-		expect(useJobStore.getState().jobs[0].status).toBe("cancelled");
+		await vi.waitFor(() => expect(useJobStore.getState().jobs[0].status).toBe("cancelled"));
+		expect(mockFetch).toHaveBeenCalledTimes(2);
+		expect(mockFetch.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+	});
+
+	it("keeps a job that finished first and refreshes it", async () => {
+		const mockFetch = vi.mocked(fetch);
+		useJobStore.setState({ jobs: [makeJobResponse({ id: "j1", status: "running" })] });
+
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse({ error: "finished", code: "job_already_terminal" }, 409),
+		);
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse([makeJobResponse({ id: "j1", status: "completed" })]),
+		);
+
+		await expect(useJobStore.getState().cancelJob("j1")).rejects.toMatchObject({ status: 409 });
+
+		await vi.waitFor(() => expect(useJobStore.getState().jobs[0]?.status).toBe("completed"));
+		expect(useJobStore.getState().jobs.map((job) => job.id)).toEqual(["j1"]);
+		expect(mockFetch).toHaveBeenCalledTimes(2);
 	});
 });
 

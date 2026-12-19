@@ -133,6 +133,8 @@ export const enResources = {
 		"jobs.page.errors.cancelFailed": "Failed to cancel job",
 		"jobs.page.errors.retryFailed": "Failed to retry job",
 		"jobs.page.errors.deleteFailed": "Failed to delete job history",
+		"jobs.page.notices.alreadyFinished":
+			"The job had already finished, so there was nothing to cancel. Its history is kept.",
 		"jobs.page.title": "Jobs",
 		"jobs.page.summary.total_one": "{{count}} job total",
 		"jobs.page.summary.total_other": "{{count}} jobs total",

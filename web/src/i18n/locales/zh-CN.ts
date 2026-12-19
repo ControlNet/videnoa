@@ -137,6 +137,7 @@ export const zhCNResources: MatchingResources = {
 		"jobs.page.errors.cancelFailed": "取消任务失败",
 		"jobs.page.errors.retryFailed": "重试任务失败",
 		"jobs.page.errors.deleteFailed": "删除任务记录失败",
+		"jobs.page.notices.alreadyFinished": "任务已经结束，无需取消，任务记录已保留。",
 		"jobs.page.title": "任务",
 		"jobs.page.summary.total_one": "共 {{count}} 个任务",
 		"jobs.page.summary.total_other": "共 {{count}} 个任务",

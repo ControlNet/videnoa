@@ -15,7 +15,7 @@ import type { ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { ApiError } from "@/api/client";
+import { ApiError, apiErrorCode } from "@/api/client";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { toast } from "@/components/shared/Toaster";
 import { Badge } from "@/components/ui/badge";
@@ -105,7 +105,11 @@ function ActiveJobCard({ job }: { job: Job }) {
 		try {
 			await cancelJob(job.id);
 		} catch (error) {
-			notifyActionFailure(t("jobs.page.errors.cancelFailed"), error);
+			if (apiErrorCode(error) === "job_already_terminal") {
+				toast.info(t("jobs.page.notices.alreadyFinished"));
+			} else {
+				notifyActionFailure(t("jobs.page.errors.cancelFailed"), error);
+			}
 		} finally {
 			setCancelling(false);
 		}
