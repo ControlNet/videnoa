@@ -62,6 +62,9 @@ pub(super) enum AuthError {
     Invalid,
     RateLimited,
     Unavailable,
+    /// No password is set and the request named an untrusted Host; carries
+    /// that Host.
+    HostNotAllowed(String),
 }
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,6 +80,7 @@ impl From<rusqlite::Error> for AuthError {
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            Self::HostNotAllowed(authority) => return host_not_allowed(&authority),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Authentication required or password incorrect"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "Request origin or CSRF token is invalid"),
             Self::Invalid => (StatusCode::BAD_REQUEST, "Passwords must match, contain 1 to 1024 UTF-8 bytes, and contain no control characters"),
@@ -109,14 +113,29 @@ impl std::str::FromStr for AuthPeer {
     }
 }
 
+/// Whether [`check_host`] trusted the Host a request named. A request from an
+/// untrusted Host passes `check_host` while a password is set, and the
+/// password may be removed before its authentication operation runs, so that
+/// operation checks again with the password state it sees.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HostTrusted(bool);
+
 #[derive(Clone)]
 struct RequestContext {
     headers: HeaderMap,
     peer: Option<AuthPeer>,
+    /// From [`HostTrusted`]; false when `check_host` did not run.
+    host_trusted: bool,
 }
 impl RequestContext {
-    fn new(headers: HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, state: &AppState) -> Self {
+    fn new(
+        headers: HeaderMap,
+        peer: Option<ConnectInfo<SocketAddr>>,
+        host: Option<HostTrusted>,
+        state: &AppState,
+    ) -> Self {
         Self {
+            host_trusted: host.is_some_and(|host| host.0),
             headers,
             peer: peer.map(|p| {
                 state
@@ -144,6 +163,18 @@ impl RequestContext {
         };
         matches!(url.scheme(), "http" | "https")
             && url.origin().ascii_serialization() == format!("{}://{host}", url.scheme())
+    }
+    /// Refuses an untrusted Host while no password is set; see [`HostTrusted`].
+    fn require_trusted_host(&self) -> Result<(), AuthError> {
+        if self.host_trusted {
+            return Ok(());
+        }
+        let authority = self
+            .headers
+            .get(header::HOST)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .unwrap_or_default();
+        Err(AuthError::HostNotAllowed(authority))
     }
     fn cookie(&self, name: &str) -> Option<&str> {
         videnoa_protocol::cookie_value(
@@ -388,6 +419,8 @@ impl AuthService {
             let context = RequestContext {
                 headers,
                 peer: Some(AuthPeer::Iroh(peer)),
+                // A tunnel always needs the password checked above.
+                host_trusted: false,
             };
             let policy = inner
                 .policy
@@ -650,6 +683,8 @@ impl Database {
             Action::Check { mutation } => {
                 if let Some(hash) = hash {
                     self.authenticate(context, &hash, policy, mutation)?;
+                } else {
+                    context.require_trusted_host()?;
                 }
                 Ok(Reply {
                     body: Value::Null,
@@ -684,8 +719,11 @@ impl Database {
             } => {
                 if let Some(hash) = &hash {
                     self.authenticate(context, hash, policy, true)?;
-                } else if !context.same_origin() {
-                    return Err(AuthError::Forbidden);
+                } else {
+                    context.require_trusted_host()?;
+                    if !context.same_origin() {
+                        return Err(AuthError::Forbidden);
+                    }
                 }
                 if !valid_password(&password) || password != confirmation {
                     return Err(AuthError::Invalid);
@@ -794,6 +832,7 @@ pub(super) async fn protect(
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .copied(),
+        request.extensions().get::<HostTrusted>().copied(),
         &state,
     );
     let action = Action::Check {
@@ -889,7 +928,7 @@ fn host_allowed(authority: &str, machine_names: &[String], allowed_hosts: &[Stri
 /// stop rebinding, and behaviour is unchanged. The iroh tunnel requires a password.
 pub(super) async fn check_host(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     // Browsers always send Host, so a request without one is not a rebinding attempt.
@@ -897,7 +936,10 @@ pub(super) async fn check_host(
         Some(value) => String::from_utf8_lossy(value.as_bytes()).into_owned(),
         None => match request.uri().authority() {
             Some(authority) => authority.to_string(),
-            None => return next.run(request).await,
+            None => {
+                request.extensions_mut().insert(HostTrusted(true));
+                return next.run(request).await;
+            }
         },
     };
     let trusted = host_allowed(
@@ -905,6 +947,7 @@ pub(super) async fn check_host(
         local_machine_names(),
         &state.inner.config.read().await.server.allowed_hosts,
     );
+    request.extensions_mut().insert(HostTrusted(trusted));
     if trusted {
         return next.run(request).await;
     }
@@ -913,6 +956,10 @@ pub(super) async fn check_host(
         Ok(_) => {}
         Err(error) => return error.into_response(),
     }
+    host_not_allowed(&authority)
+}
+/// The 403 for a request that named an untrusted Host while no password is set.
+fn host_not_allowed(authority: &str) -> Response {
     let message = format!(
         "Host \"{authority}\" is not allowed while no password is set. Add its host name to \
          server.allowed_hosts in config.toml and restart, or set a password."
@@ -941,12 +988,13 @@ macro_rules! simple_handler {
         pub(super) async fn $name(
             State(state): State<AppState>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+            host: Option<Extension<HostTrusted>>,
             headers: HeaderMap,
         ) -> Response {
             match service(&state) {
                 Ok(auth) => match auth
                     .execute(
-                        RequestContext::new(headers, peer.map(|v| v.0), &state),
+                        RequestContext::new(headers, peer.map(|v| v.0), host.map(|v| v.0), &state),
                         $action,
                     )
                     .await
@@ -964,13 +1012,14 @@ simple_handler!(logout, Action::Logout);
 pub(super) async fn disable(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    host: Option<Extension<HostTrusted>>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(error) = state.refuse_through_iroh(peer.as_ref().map(|v| v.0 .0)) {
         return error.into_response();
     }
     let _settings = state.inner.settings_lock.lock().await;
-    let context = RequestContext::new(headers, peer.map(|v| v.0), &state);
+    let context = RequestContext::new(headers, peer.map(|v| v.0), host.map(|v| v.0), &state);
     let result = async {
         let auth = service(&state)?;
         auth.execute(context.clone(), Action::Check { mutation: true })
@@ -990,13 +1039,14 @@ pub(super) async fn disable(
 pub(super) async fn login(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    host: Option<Extension<HostTrusted>>,
     headers: HeaderMap,
     Json(input): Json<LoginInput>,
 ) -> Response {
     match service(&state) {
         Ok(auth) => match auth
             .execute(
-                RequestContext::new(headers, peer.map(|v| v.0), &state),
+                RequestContext::new(headers, peer.map(|v| v.0), host.map(|v| v.0), &state),
                 Action::Login {
                     password: input.password,
                 },
@@ -1012,6 +1062,7 @@ pub(super) async fn login(
 pub(super) async fn set_password(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    host: Option<Extension<HostTrusted>>,
     headers: HeaderMap,
     Json(input): Json<PasswordInput>,
 ) -> Response {
@@ -1019,7 +1070,7 @@ pub(super) async fn set_password(
     match service(&state) {
         Ok(auth) => match auth
             .execute(
-                RequestContext::new(headers, peer.map(|v| v.0), &state),
+                RequestContext::new(headers, peer.map(|v| v.0), host.map(|v| v.0), &state),
                 Action::SetPassword {
                     password: input.password,
                     confirmation: input.password_confirmation,

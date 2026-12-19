@@ -18,6 +18,7 @@ fn context(reply: Option<&Reply>) -> RequestContext {
     RequestContext {
         headers,
         peer: Some("127.0.0.1".parse().unwrap()),
+        host_trusted: true,
     }
 }
 
@@ -811,6 +812,86 @@ fn host_names_reject_lookalikes_and_credentials() {
     ] {
         assert!(!host_allowed(host, &machine, &[]), "{host}");
     }
+}
+
+#[tokio::test]
+async fn an_untrusted_host_gains_nothing_when_the_password_is_removed_meanwhile() {
+    // A request from an untrusted Host passed `check_host` while a password
+    // was set; by the time its authentication operation runs, there is none.
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let mut rebound = context(None);
+    rebound.host_trusted = false;
+    rebound
+        .headers
+        .insert(header::HOST, "evil.example:38123".parse().unwrap());
+    rebound
+        .headers
+        .insert(header::ORIGIN, "http://evil.example:38123".parse().unwrap());
+
+    for action in [
+        Action::Check { mutation: false },
+        Action::Check { mutation: true },
+    ] {
+        let refused = service.execute(rebound.clone(), action).await;
+        assert!(
+            matches!(&refused, Err(AuthError::HostNotAllowed(host)) if host == "evil.example:38123"),
+            "{:?}",
+            refused.err()
+        );
+    }
+    let refused = service.execute(rebound.clone(), setup("taken")).await;
+    assert!(matches!(refused, Err(AuthError::HostNotAllowed(_))));
+    assert!(!service.password_enabled().unwrap());
+
+    // The refusal is the Host check's own 403.
+    let response = AuthError::HostNotAllowed("evil.example:38123".into()).into_response();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "host_not_allowed");
+
+    // A trusted Host still has open access and may set the first password.
+    assert!(service
+        .execute(context(None), Action::Check { mutation: true })
+        .await
+        .is_ok());
+    assert!(service.execute(context(None), setup("mine")).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_password_claim_waiting_for_settings_is_refused_after_disable() {
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let state = open_access_state(dir.path(), crate::config::AppConfig::default());
+    let auth = state.inner.auth.as_ref().unwrap().clone();
+    let session = auth.execute(context(None), setup("first")).await.unwrap();
+    let router = super::super::app_router(state.clone());
+
+    // Given: a claim from a rebound Host that passed the Host check because a
+    // password was set, and now waits for the settings lock.
+    let settings = state.inner.settings_lock.lock().await;
+    let claim = tokio::spawn(router.oneshot(host_request(
+        "PUT",
+        "/api/auth/password",
+        "evil.example:38123",
+        json!({"password": "taken", "password_confirmation": "taken"}),
+    )));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!claim.is_finished());
+
+    // When: the administrator removes the password meanwhile.
+    auth.execute(context(Some(&session)), Action::Disable)
+        .await
+        .unwrap();
+    drop(settings);
+
+    // Then: the claim is refused and no password is set.
+    let response = claim.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!auth.password_enabled().unwrap());
 }
 
 #[tokio::test]
