@@ -77,7 +77,17 @@ export const taskViewStorageKey = "videnoa.tasks.view.v1"
 
 type StoredTaskView = Omit<TaskQuery, "search" | "offset">
 
-export function loadTaskQuery(storage: Pick<Storage, "getItem">): TaskQuery {
+/** Returns the browser's localStorage, or null where reading it throws (blocked storage). */
+export function browserStorage(): Storage | null {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+export function loadTaskQuery(storage: Pick<Storage, "getItem"> | null): TaskQuery {
+  if (storage === null) return defaults
   let value: unknown
   try {
     const stored = storage.getItem(taskViewStorageKey)
@@ -106,7 +116,8 @@ export function loadTaskQuery(storage: Pick<Storage, "getItem">): TaskQuery {
   }
 }
 
-export function persistTaskQuery(storage: Pick<Storage, "setItem">, query: TaskQuery): void {
+export function persistTaskQuery(storage: Pick<Storage, "setItem"> | null, query: TaskQuery): void {
+  if (storage === null) return
   const view: StoredTaskView = {
     status: query.status,
     source: query.source,

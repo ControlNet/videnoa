@@ -10,7 +10,7 @@ import "./task-detail.css"
 import "./tasks.css"
 import { BatchTaskDialog } from "./BatchTaskDialog"
 import { ManualTaskDialog } from "./ManualTaskDialog"
-import { canonicalLastOffset, loadTaskQuery, parseTaskQuery, persistTaskQuery, type TaskQuery } from "./query"
+import { browserStorage, canonicalLastOffset, loadTaskQuery, parseTaskQuery, persistTaskQuery, type TaskQuery } from "./query"
 import { TaskCounters } from "./TaskCounters"
 import { TaskDetailPane } from "./TaskDetailPane"
 import { TaskTable } from "./TaskTable"
@@ -26,7 +26,7 @@ export function TasksPage({ apiClient }: TasksPageProps) {
   const navigate = useNavigate()
   const [query, setQuery] = useState(() => (
     location.search === ""
-      ? loadTaskQuery(window.localStorage)
+      ? loadTaskQuery(browserStorage())
       : parseTaskQuery(new URLSearchParams(location.search))
   ))
   const [search, setSearch] = useState(query.search)
@@ -44,7 +44,7 @@ export function TasksPage({ apiClient }: TasksPageProps) {
   }, [location.hash, location.pathname, location.search, navigate])
 
   useEffect(() => {
-    persistTaskQuery(window.localStorage, query)
+    persistTaskQuery(browserStorage(), query)
   }, [query])
 
   // The search the debounce below last committed. Only a change from elsewhere

@@ -60,3 +60,29 @@ describe("task search", () => {
     expect(input).toHaveValue("foob")
   })
 })
+
+describe("task view storage", () => {
+  it("renders with in-memory defaults when the browser blocks localStorage", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage")
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("blocked", "SecurityError")
+      },
+    })
+    try {
+      renderPage()
+      expect(await screen.findByRole("heading", { name: "Tasks" })).toBeInTheDocument()
+      // Changing the view still works; persisting it is silently skipped.
+      fireEvent.change(screen.getByLabelText("Search task paths"), { target: { value: "clip" } })
+      expect(screen.getByLabelText("Search task paths")).toHaveValue("clip")
+    } finally {
+      if (descriptor !== undefined) Object.defineProperty(window, "localStorage", descriptor)
+    }
+  })
+})
