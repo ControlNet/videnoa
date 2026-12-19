@@ -5,6 +5,13 @@ use super::models::{empty_progress, Reservation, ReservationOutcome};
 use super::status_sql::{COMPUTE, STAGE_IN};
 use super::{PersistenceError, Store};
 
+/// Clears the task's stage times after reservation, which belong to its
+/// current attempt.
+pub(super) const STAGE_TIMES_CLEARED: &str = "upload_started_at_ms = NULL, staged_at_ms = NULL,
+    submission_started_at_ms = NULL, processing_started_at_ms = NULL,
+    remote_completed_at_ms = NULL, download_started_at_ms = NULL, verified_at_ms = NULL,
+    publishing_started_at_ms = NULL, remote_cleanup_started_at_ms = NULL, completed_at_ms = NULL";
+
 impl Store {
     /// # Errors
     /// Returns an error when the atomic `SQLite` reservation cannot complete.
@@ -16,7 +23,8 @@ impl Store {
         let policy = self.config_manager().scheduler();
         let mut transaction = self.database.pool().begin().await?;
         let sql = format!(
-            "UPDATE tasks SET status = 'reserved', worker_id = ?, requested_worker_id = NULL,
+            "UPDATE tasks SET {STAGE_TIMES_CLEARED},
+                status = 'reserved', worker_id = ?, requested_worker_id = NULL,
                 version = version + 1, attempt_count = attempt_count + 1, updated_at_ms = ?,
                 reserved_at_ms = ?
              WHERE id = ? AND status = 'queued' AND version = ?

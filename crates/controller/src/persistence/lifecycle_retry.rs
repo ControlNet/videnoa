@@ -72,31 +72,35 @@ impl Store {
         write: &RequeueRetryWrite,
     ) -> Result<CasOutcome, PersistenceError> {
         let occurred_at = timestamp(write.occurred_at);
-        let result = sqlx::query(
+        // The next reservation starts a new attempt, which must not inherit
+        // the stage times of the failed one.
+        let sql = format!(
             "UPDATE tasks SET status = 'queued', worker_id = NULL, requested_worker_id = ?,
                 failure_stage = NULL, failure_code = NULL, failure_message = NULL,
                 failure_retryable = NULL, retry_count = 0, next_retry_at_ms = NULL,
                 cancel_requested_at_ms = NULL, progress_json = ?, version = version + 1,
-                updated_at_ms = ?
+                updated_at_ms = ?, reserved_at_ms = NULL, {STAGE_TIMES_CLEARED}
              WHERE id = ? AND status = 'failed' AND version = ? AND discarded_at_ms IS NULL
                AND EXISTS (
                    SELECT 1 FROM task_attempts
                    WHERE id = ? AND task_id = ? AND status = 'failed' AND version = ?
                )
                AND EXISTS (SELECT 1 FROM workers WHERE id = ?)",
-        )
-        .bind(write.requested_worker_id.to_string())
-        .bind(encode_json("progress_json", &empty_progress())?)
-        .bind(occurred_at)
-        .bind(write.task_id.to_string())
-        .bind(sqlite_u64("task_version", write.task_version)?)
-        .bind(write.attempt.id.to_string())
-        .bind(write.task_id.to_string())
-        .bind(sqlite_u64("attempt_version", write.attempt.version)?)
-        // A worker deleted since the request was checked is a stale request.
-        .bind(write.requested_worker_id.to_string())
-        .execute(self.database.pool())
-        .await?;
+            STAGE_TIMES_CLEARED = super::reservation::STAGE_TIMES_CLEARED,
+        );
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(write.requested_worker_id.to_string())
+            .bind(encode_json("progress_json", &empty_progress())?)
+            .bind(occurred_at)
+            .bind(write.task_id.to_string())
+            .bind(sqlite_u64("task_version", write.task_version)?)
+            .bind(write.attempt.id.to_string())
+            .bind(write.task_id.to_string())
+            .bind(sqlite_u64("attempt_version", write.attempt.version)?)
+            // A worker deleted since the request was checked is a stale request.
+            .bind(write.requested_worker_id.to_string())
+            .execute(self.database.pool())
+            .await?;
         if result.rows_affected() != 1 {
             return Ok(CasOutcome::Conflict);
         }

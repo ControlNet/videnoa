@@ -804,3 +804,138 @@ async fn retention_clears_a_pending_flag_no_worker_can_act_on() -> TestResult {
     }
     Ok(())
 }
+
+/// A protocol-2 Worker that fences keys and deletes every task folder but
+/// `failing`'s, which it answers with 500. Returns its address, the folders
+/// it was asked to delete, in order, and its server.
+async fn worker_failing_one_folder(
+    failing: videnoa_controller::domain::TaskId,
+) -> TestResult<(
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<Result<(), std::io::Error>>,
+)> {
+    use axum::extract::Path;
+    use axum::routing::{delete, get};
+    use axum::{Json, Router};
+
+    let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&requested);
+    let app = Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({"status": "ok", "protocol": 2})) }),
+        )
+        .route(
+            "/api/jobs/by-idempotency-key/{key}",
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/api/files/{task_id}",
+            delete(move |Path(task_id): Path<String>| {
+                let record = std::sync::Arc::clone(&record);
+                async move {
+                    let failed = task_id == failing.to_string();
+                    record
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(task_id);
+                    if failed {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((address, requested, server))
+}
+
+#[tokio::test]
+async fn a_folder_that_keeps_failing_does_not_hold_up_later_folders_on_its_worker() -> TestResult {
+    // Given: two discarded tasks on one Worker, whose first folder deletion
+    // always fails with a server error.
+    let fixture = Fixture::new().await?;
+    let first = videnoa_controller::domain::TaskId::from_uuid(uuid::Uuid::from_u128(1));
+    let (address, requested, server) = worker_failing_one_folder(first).await?;
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    assert_eq!(discard_ranked_failure(&fixture, worker_id, 1).await?, first);
+    let second = discard_ranked_failure(&fixture, worker_id, 2).await?;
+    let retention = retention(&fixture)?;
+    let deletes = || {
+        requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+
+    // When: the first sweep fails on the first folder.
+    let sweep = retention.sweep(after_retention()).await?;
+
+    // Then: it leaves the Worker's other folder for later.
+    assert_eq!(sweep.purged_tasks, 0);
+    assert_eq!(deletes(), [first.to_string()]);
+
+    // When: the next sweep runs.
+    let sweep = retention.sweep(after_retention()).await?;
+
+    // Then: it starts after the failing folder, and frees the second task.
+    assert_eq!(sweep.purged_tasks, 1);
+    assert_eq!(deletes(), [first.to_string(), second.to_string()]);
+    assert!(fixture.store.task(second).await?.is_none());
+
+    // When: a third sweep runs.
+    let sweep = retention.sweep(after_retention()).await?;
+
+    // Then: the failing folder is tried again.
+    assert_eq!(sweep.purged_tasks, 0);
+    assert_eq!(
+        deletes(),
+        [first.to_string(), second.to_string(), first.to_string()]
+    );
+    assert!(fixture.store.task(first).await?.is_some());
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retryable_failure_whose_worker_was_deleted_is_purged_by_retention() -> TestResult {
+    // Given: a processing failure that Retry could resume, on a Worker that
+    // is then deleted.
+    let fixture = Fixture::new().await?;
+    let (address, _, _, server) = discard_mock_worker(
+        Some(2),
+        RemoteJobId::random(),
+        SubmissionLookupReply::NotFound,
+        true,
+    )
+    .await?;
+    let worker_id = create_online_retry_worker(&fixture, address).await?;
+    let task_id = create_processing_failure(&fixture, worker_id, RemoteJobId::random()).await?;
+    let worker = fixture
+        .store
+        .worker(worker_id)
+        .await?
+        .ok_or("worker missing")?;
+    assert_eq!(
+        fixture
+            .store
+            .delete_worker(worker_id, worker.version)
+            .await?,
+        videnoa_controller::persistence::WorkerDeleteOutcome::Deleted
+    );
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert!(task.worker_id.is_none());
+
+    // When: retention sweeps after the task expired.
+    let sweep = retention(&fixture)?.sweep(after_retention()).await?;
+
+    // Then: nothing can retry it any more, so it is purged.
+    assert_eq!(sweep.purged_tasks, 1);
+    assert!(fixture.store.task(task_id).await?.is_none());
+    server.abort();
+    Ok(())
+}

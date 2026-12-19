@@ -240,6 +240,88 @@ async fn processing_retry_requeues_and_next_reservation_uses_new_identity() -> T
 }
 
 #[tokio::test]
+async fn a_new_attempt_does_not_inherit_the_stage_times_of_the_failed_one() -> TestResult {
+    // Given: an attempt that started its submission and then failed processing.
+    let fixture = fixture().await?;
+    let old_attempt_id = reserve(&fixture).await?;
+    let remote_job_id = fail_processing(&fixture, old_attempt_id).await?;
+    let failed_task = load_task(&fixture).await?;
+    assert!(failed_task.lifecycle.submission_started_at.is_some());
+    let failed_attempt = load_attempt(&fixture, old_attempt_id).await?;
+
+    // When: the task is requeued.
+    fixture
+        .service
+        .retry_requeue(
+            &failed_task,
+            &failed_attempt,
+            &RequeueRetryCommand {
+                requested_worker_id: fixture.worker_id,
+                terminal: Some(TerminalRemoteEvidence::new(
+                    remote_job_id,
+                    RemoteTerminalStatus::Cancelled,
+                )),
+                workspace: WorkspaceCleaned::new(fixture.task_id),
+            },
+            fixture.now,
+        )
+        .await?;
+
+    // Then: no stage time of the failed attempt is left on the task.
+    let queued = load_task(&fixture).await?;
+    assert_eq!(stage_times(&queued), [None; 11]);
+
+    // When: stale stage times survive on a queued task anyway, as written by
+    // an earlier version, and the task is reserved again.
+    sqlx::query(
+        "UPDATE tasks SET submission_started_at_ms = 1, processing_started_at_ms = 1,
+             staged_at_ms = 1 WHERE id = ?",
+    )
+    .bind(fixture.task_id.to_string())
+    .execute(fixture.store.database().pool())
+    .await?;
+    let queued = load_task(&fixture).await?;
+    fixture
+        .service
+        .reserve(&ReserveCommand {
+            task_id: fixture.task_id,
+            expected_task_version: queued.version,
+            worker_id: fixture.worker_id,
+            attempt_id: AttemptId::random(),
+            submission_key: SubmissionKey::random(),
+            reserved_at: fixture.now,
+        })
+        .await?;
+
+    // Then: the new attempt starts with only its reservation time.
+    let reserved = load_task(&fixture).await?;
+    let mut expected = [None; 11];
+    expected[0] = Some(fixture.now);
+    assert_eq!(stage_times(&reserved), expected);
+    Ok(())
+}
+
+/// The task's stage times, reservation first.
+fn stage_times(
+    task: &videnoa_controller::persistence::TaskRecord,
+) -> [Option<chrono::DateTime<chrono::Utc>>; 11] {
+    let times = &task.lifecycle;
+    [
+        times.reserved_at,
+        times.upload_started_at,
+        times.staged_at,
+        times.submission_started_at,
+        times.processing_started_at,
+        times.remote_completed_at,
+        times.download_started_at,
+        times.verified_at,
+        times.publishing_started_at,
+        times.remote_cleanup_started_at,
+        times.completed_at,
+    ]
+}
+
+#[tokio::test]
 async fn completed_cleanup_clears_its_retry_schedule() -> TestResult {
     // Given: a remote cleanup that has a transfer retry scheduled.
     let fixture = fixture().await?;

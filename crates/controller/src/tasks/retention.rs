@@ -47,6 +47,10 @@ pub struct HistoryRetention {
     worker_folders: DiscardedWorkerFolders,
     /// The task after which the next sweep starts trying Worker folders.
     resume_after: Arc<Mutex<Option<TaskId>>>,
+    /// Per Worker, the task whose folder deletion failed in the last sweep.
+    /// The next sweep tries that Worker's later folders first, so one folder
+    /// that keeps failing cannot hold up every other folder on its Worker.
+    worker_resume_after: Arc<Mutex<HashMap<WorkerId, TaskId>>>,
 }
 
 impl HistoryRetention {
@@ -66,6 +70,7 @@ impl HistoryRetention {
             paths,
             retention_days: config.retention_days,
             resume_after: Arc::default(),
+            worker_resume_after: Arc::default(),
         }
     }
 
@@ -137,6 +142,12 @@ impl HistoryRetention {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut sweep = PurgeSweep::default();
+        sweep.folders.skip_through.clone_from(
+            &self
+                .worker_resume_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         // Tasks after where the last sweep ran out of folder deletions come
         // first, then the rest from the beginning, so the deletions every
         // sweep can afford reach each Worker folder in turn.
@@ -154,6 +165,19 @@ impl HistoryRetention {
             .exhausted
             .then_some(sweep.folders.last_tried)
             .flatten();
+        {
+            let mut cursors = self
+                .worker_resume_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // A sweep that reached every task tried each Worker's later
+            // folders, so the earlier ones are due again; one that ran out
+            // keeps the cursors of Workers it may not have reached.
+            if !sweep.folders.exhausted {
+                cursors.clear();
+            }
+            cursors.extend(sweep.folders.failed_at.drain());
+        }
         if let Some(task_id) = sweep.last_purged {
             // A missing task makes clients refetch their lists.
             self.store.notify_change(DurableChange::Task(task_id));
@@ -247,6 +271,15 @@ impl HistoryRetention {
         {
             return Ok(false);
         }
+        // Folders up to the one that failed last time wait for a sweep that
+        // tried the Worker's later folders.
+        if folders
+            .skip_through
+            .get(&worker_id)
+            .is_some_and(|last_failed| task.id <= *last_failed)
+        {
+            return Ok(false);
+        }
         if folders.tried >= FOLDER_CLEANUPS_PER_SWEEP {
             folders.exhausted = true;
             return Ok(false);
@@ -281,6 +314,7 @@ impl HistoryRetention {
             }
             WorkerFolderCleanup::WorkerUnavailable => {
                 folders.unavailable.insert(worker_id);
+                folders.failed_at.insert(worker_id, task.id);
                 Ok(false)
             }
         }
@@ -306,5 +340,10 @@ struct FolderCleanups {
     unavailable: HashSet<WorkerId>,
     /// Protocol-1 Workers, which cannot free a submission without a known job.
     no_key_cancel: HashSet<WorkerId>,
+    /// Per Worker, the folder that failed in the last sweep: this sweep
+    /// skips that Worker's folders up to it.
+    skip_through: HashMap<WorkerId, TaskId>,
+    /// Per Worker, the folder whose deletion failed in this sweep.
+    failed_at: HashMap<WorkerId, TaskId>,
     clients: HashMap<WorkerId, VidenoaClient>,
 }
