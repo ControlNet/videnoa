@@ -43,7 +43,8 @@ async fn assert_hot_runtime(
     )
     .fetch_one(store.database().pool())
     .await?;
-    assert_eq!(legacy, (0, 3001, 0, 1, 5, String::new(), None));
+    // Only `version` changed: it counts Controller starts, not settings.
+    assert_eq!(legacy, (1, 3001, 0, 1, 5, String::new(), None));
     let projected = std::fs::read_to_string(workspace.path().join("data/controller.toml"))?;
     assert!(projected.contains(&format!("port = {new_port}")));
     assert!(auth.secure_cookie());
@@ -84,7 +85,7 @@ async fn settings_update_persists_toml_and_hot_applies_every_public_field() -> T
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -183,7 +184,7 @@ async fn path_change_is_staged_for_restart_after_scheduler_is_drained() -> TestR
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let active_paths = config.paths.clone();
     let paths = PathCapabilities::open(&active_paths)?;
     let scheduler = Scheduler::load(store.clone())?;
@@ -251,7 +252,7 @@ async fn path_change_requires_paused_scheduler() -> TestResult {
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -301,7 +302,7 @@ async fn toml_failure_changes_neither_runtime_nor_generation() -> TestResult {
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -358,7 +359,7 @@ async fn server_change_without_listener_capability_is_rejected_before_commit() -
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -416,13 +417,13 @@ async fn host_only_change_on_held_port_is_rejected_with_restart_guidance() -> Te
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize_with_server_override(
-        &store,
-        &crate::config::ServerOverride {
-            host: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            port: std::num::NonZeroU16::new(port),
-        },
-    )?;
+    let server_override = crate::config::ServerOverride {
+        host: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        port: std::num::NonZeroU16::new(port),
+    };
+    let config = bootstrap
+        .initialize_with_server_override(&store, &server_override)
+        .await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -480,7 +481,7 @@ async fn session_lifetime_beyond_bound_is_rejected_before_commit() -> TestResult
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;
@@ -573,7 +574,7 @@ async fn idle_settings_fixture() -> TestResult<(TempDir, ConfigBootstrap, Operat
     ))
     .await?;
     let store = Store::new(database);
-    let config = bootstrap.initialize(&store)?;
+    let config = bootstrap.initialize(&store).await?;
     let paths = PathCapabilities::open(&config.paths)?;
     let scheduler = Scheduler::load(store.clone())?;
     let auth = AuthService::new(config.auth.clone(), store.clone())?;

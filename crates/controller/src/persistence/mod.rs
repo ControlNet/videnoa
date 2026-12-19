@@ -112,6 +112,24 @@ impl Store {
     pub(crate) fn submission_admission(&self) -> Arc<tokio::sync::RwLock<()>> {
         self.config.admission()
     }
+
+    /// Counts one more Controller start, in the `version` column of the
+    /// `controller_settings` row that stored settings before `controller.toml`
+    /// did, and returns the new count.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access fails.
+    pub(crate) async fn next_settings_epoch(&self) -> Result<u64, PersistenceError> {
+        let epoch: i64 = sqlx::query_scalar(
+            "UPDATE controller_settings SET version = version + 1 WHERE id = 1 RETURNING version",
+        )
+        .fetch_one(self.database.pool())
+        .await?;
+        u64::try_from(epoch).map_err(|_| PersistenceError::CorruptValue {
+            field: "controller_settings.version",
+            value: epoch.to_string(),
+        })
+    }
 }
 use std::fmt;
 use std::sync::{Arc, OnceLock};

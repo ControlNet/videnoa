@@ -6,7 +6,7 @@ impl ConfigBootstrap {
     ///
     /// # Errors
     /// Returns an error when the configuration cannot be persisted.
-    pub fn initialize_with_server_override(
+    pub async fn initialize_with_server_override(
         &self,
         store: &Store,
         server_override: &ServerOverride,
@@ -21,9 +21,12 @@ impl ConfigBootstrap {
         if config.server != self.config().server {
             self.persist(&config.to_toml()?)?;
         }
-        store
-            .config_manager()
-            .initialize(config.clone(), Some(self.workspace().to_path_buf()));
+        let first_version = super::first_settings_version(store).await?;
+        store.config_manager().initialize_at(
+            config.clone(),
+            Some(self.workspace().to_path_buf()),
+            first_version,
+        );
         Ok(config)
     }
 }

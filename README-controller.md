@@ -148,13 +148,15 @@ The in-memory `ControllerConfig` is the active runtime configuration.
 workers, recovery evidence, idempotency, administrator credential, and sessions.
 Legacy SQLite settings columns remain unused; startup and Settings never read or
 update them, including the old configuration documents and projection journal.
+The one exception is the legacy `version` column, which counts Controller starts.
 
 Web Settings validates policy and prebinds a changed listener, then writes a
 private temporary TOML file, fsyncs it, atomically replaces `controller.toml`, and
 fsyncs `data`. Only after persistence succeeds does it update runtime policy and
 hot-apply scheduler, independent transfer limits, auth, timeouts, retry, and the
 listener. Failed persistence leaves runtime unchanged. Stale Settings generations
-return conflict; the generation is in memory and resets on restart.
+return conflict. Each start begins at a generation above every generation an
+earlier start used, so a save from a page loaded before a restart returns 409.
 The new listener is bound before the old one is released, so changing only
 the host on the same port to an overlapping address (for example `127.0.0.1`
 to `0.0.0.0`) cannot be hot-applied: Settings rejects it before persistence and

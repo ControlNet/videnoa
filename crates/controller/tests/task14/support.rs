@@ -85,7 +85,7 @@ impl Fixture {
         ))
         .await?;
         let store = Store::new(database);
-        let config = bootstrap.initialize(&store)?;
+        let config = bootstrap.initialize(&store).await?;
         let password_hash = hash_password(PASSWORD)?;
         if !store
             .insert_administrator_credential(&password_hash, Utc::now())

@@ -23,6 +23,37 @@ pub struct ConfigManager {
     admission: Arc<tokio::sync::RwLock<()>>,
 }
 
+/// Settings versions one Controller run can hand out before reaching the
+/// first version of the next run.
+const VERSIONS_PER_START: u64 = 1 << 20;
+
+/// The largest integer a browser represents exactly, the most a settings
+/// version may reach.
+const MAX_SETTINGS_VERSION: u64 = (1 << 53) - 1;
+
+/// The first settings version of a Controller run that keeps its settings in
+/// `controller.toml`. Each start gets its own range of versions above those
+/// of every earlier start, so a browser tab left open across a restart never
+/// sees a version it already knows, even when the clock went back or the
+/// restart was immediate, and its next save is refused instead of
+/// overwriting what the new run loaded.
+pub(super) async fn first_settings_version(
+    store: &crate::persistence::Store,
+) -> Result<u64, ConfigError> {
+    let epoch = store
+        .next_settings_epoch()
+        .await
+        .map_err(|error| ConfigError::StartNotRecorded(Box::new(error)))?;
+    epoch
+        .checked_mul(VERSIONS_PER_START)
+        .filter(|first| first.saturating_add(VERSIONS_PER_START - 1) <= MAX_SETTINGS_VERSION)
+        .ok_or(ConfigError::NumericOverflow {
+            field: "settings_version",
+            value: epoch,
+            maximum: MAX_SETTINGS_VERSION / VERSIONS_PER_START,
+        })
+}
+
 impl Default for ConfigManager {
     fn default() -> Self {
         Self {
@@ -41,11 +72,22 @@ impl ConfigManager {
     /// Installs a startup snapshot before runtime components start.
     /// `None` supplies ephemeral configuration for embedded callers and tests.
     pub fn initialize(&self, config: ControllerConfig, workspace: Option<PathBuf>) {
+        self.initialize_at(config, workspace, 0);
+    }
+
+    /// Installs a startup snapshot whose settings version starts at
+    /// `first_version`.
+    pub(crate) fn initialize_at(
+        &self,
+        config: ControllerConfig,
+        workspace: Option<PathBuf>,
+        first_version: u64,
+    ) {
         let config_file = workspace.map(|_| config.paths.data_root.join("controller.toml"));
         *self.write() = State {
             config,
             config_file,
-            generation: 0,
+            generation: first_version,
             updated_at: Utc::now(),
         };
     }

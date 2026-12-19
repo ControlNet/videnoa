@@ -210,7 +210,7 @@ mod tests {
         .await?;
         let store = Store::new(database);
         let bootstrap = crate::config::ConfigBootstrap::open(directory.path())?;
-        bootstrap.initialize(&store)?;
+        bootstrap.initialize(&store).await?;
         let scheduler = Scheduler::load(store)?;
         let admission = scheduler
             .admit(DurableAction::Submit)

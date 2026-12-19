@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run_controller(cli: Cli) -> anyhow::Result<()> {
     let (instance, bootstrap) = open_workspace()?;
     let store = open_store(bootstrap.config()).await?;
-    let config = load_configuration(&bootstrap, &store, &cli)?;
+    let config = load_configuration(&bootstrap, &store, &cli).await?;
     let address = SocketAddr::new(config.server.host, config.server.port);
     let paths = open_path_capabilities(&bootstrap, &config)?;
     let recovery = recovery_runtime(&config, &store, &paths)?;
@@ -248,7 +248,7 @@ async fn open_store(config: &ControllerConfig) -> anyhow::Result<Store> {
     Ok(Store::new(database))
 }
 
-fn load_configuration(
+async fn load_configuration(
     bootstrap: &ConfigBootstrap,
     store: &Store,
     cli: &Cli,
@@ -261,6 +261,7 @@ fn load_configuration(
                 port: cli.port,
             },
         )
+        .await
         .map_err(Into::into)
 }
 

@@ -30,7 +30,7 @@ async fn toml_is_authority_even_when_legacy_sqlite_disagrees() -> TestResult {
     )
     .execute(store.database().pool())
     .await?;
-    bootstrap.initialize(&store)?;
+    bootstrap.initialize(&store).await?;
     assert_eq!(store.config_manager().config(), *bootstrap.config());
     assert!(!store.config_manager().scheduler().paused);
     let scheduler = Scheduler::load(store.clone())?;
@@ -51,7 +51,7 @@ async fn manual_edit_is_inert_until_restart_then_loads_directly() -> TestResult 
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;
     let running = store(&workspace).await?;
-    bootstrap.initialize(&running)?;
+    bootstrap.initialize(&running).await?;
     fs::write(
         bootstrap.config_file(),
         bootstrap.source().replace("port = 3001", "port = 32123"),
@@ -59,7 +59,9 @@ async fn manual_edit_is_inert_until_restart_then_loads_directly() -> TestResult 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(running.config_manager().config().server.port, 3001);
     let restarted = store(&workspace).await?;
-    ConfigBootstrap::open(workspace.path())?.initialize(&restarted)?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&restarted)
+        .await?;
     assert_eq!(restarted.config_manager().config().server.port, 32123);
     Ok(())
 }
@@ -69,7 +71,7 @@ async fn pause_persists_only_in_toml_and_stale_generation_conflicts() -> TestRes
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;
     let running = store(&workspace).await?;
-    bootstrap.initialize(&running)?;
+    bootstrap.initialize(&running).await?;
     let record = running.config_manager().settings()?;
     let mut update = SettingsUpdate {
         expected_version: record.version,
@@ -95,8 +97,71 @@ async fn pause_persists_only_in_toml_and_stale_generation_conflicts() -> TestRes
     ).fetch_one(running.database().pool()).await?;
     assert_eq!(legacy, (0, 0, String::new(), None));
     let restarted = store(&workspace).await?;
-    ConfigBootstrap::open(workspace.path())?.initialize(&restarted)?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&restarted)
+        .await?;
     assert!(restarted.config_manager().scheduler().paused);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_version_after_restart_is_above_every_earlier_version() -> TestResult {
+    // Given: a running Controller whose settings were saved once, as an open
+    // browser tab last saw them.
+    let workspace = TempDir::new()?;
+    let bootstrap = ConfigBootstrap::open(workspace.path())?;
+    let running = store(&workspace).await?;
+    bootstrap.initialize(&running).await?;
+    let first = running.config_manager().settings()?;
+    let mut update = SettingsUpdate {
+        expected_version: first.version,
+        scheduler: first.scheduler,
+        timeouts: first.timeouts,
+        retry: first.retry,
+        updated_at: Utc::now(),
+    };
+    update.scheduler.prefetch_per_worker = 4;
+    let CasOutcome::Applied { new_version: saved } =
+        running.config_manager().update_settings(&update).await?
+    else {
+        return Err("first save was not applied".into());
+    };
+    running.database().pool().close().await;
+
+    // When: the Controller restarts, twice, after its TOML was edited on disk.
+    fs::write(
+        bootstrap.config_file(),
+        fs::read_to_string(bootstrap.config_file())?
+            .replace("prefetch_per_worker = 4", "prefetch_per_worker = 7"),
+    )?;
+    let restarted = store(&workspace).await?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&restarted)
+        .await?;
+    let second = restarted.config_manager().settings()?;
+    restarted.database().pool().close().await;
+    let again = store(&workspace).await?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&again)
+        .await?;
+    let third = again.config_manager().settings()?;
+
+    // Then: each run starts above every version an earlier run handed out,
+    // within the integers a browser represents exactly, and a save based on
+    // a version from before the restart is refused instead of overwriting
+    // the edit.
+    assert!(second.version > saved);
+    assert!(third.version > second.version);
+    assert!(third.version < (1 << 53));
+    assert_eq!(third.scheduler.prefetch_per_worker, 7);
+    for stale in [first.version, saved, second.version] {
+        update.expected_version = stale;
+        assert_eq!(
+            again.config_manager().update_settings(&update).await?,
+            CasOutcome::Conflict
+        );
+    }
+    assert!(fs::read_to_string(bootstrap.config_file())?.contains("prefetch_per_worker = 7"));
     Ok(())
 }
 
@@ -105,14 +170,16 @@ async fn crash_after_toml_write_requires_no_database_repair() -> TestResult {
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;
     let running = store(&workspace).await?;
-    bootstrap.initialize(&running)?;
+    bootstrap.initialize(&running).await?;
     let mut changed = bootstrap.config().clone();
     changed.scheduler.prefetch_per_worker = 9;
     // Simulate interruption after the durable rename, before any runtime application.
     bootstrap.persist(&changed.to_toml()?)?;
     assert_eq!(running.config_manager().scheduler().prefetch_per_worker, 1);
     let restarted = store(&workspace).await?;
-    ConfigBootstrap::open(workspace.path())?.initialize(&restarted)?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&restarted)
+        .await?;
     assert_eq!(
         restarted.config_manager().scheduler().prefetch_per_worker,
         9
@@ -125,7 +192,7 @@ async fn graceful_shutdown_preserves_manual_toml_edits_for_restart() -> TestResu
     let workspace = TempDir::new()?;
     let bootstrap = ConfigBootstrap::open(workspace.path())?;
     let running = store(&workspace).await?;
-    bootstrap.initialize(&running)?;
+    bootstrap.initialize(&running).await?;
     let scheduler = Scheduler::load(running.clone())?;
     let edited = bootstrap.source().replace("port = 3001", "port = 32127");
     fs::write(bootstrap.config_file(), &edited)?;
@@ -135,7 +202,9 @@ async fn graceful_shutdown_preserves_manual_toml_edits_for_restart() -> TestResu
     assert!(running.config_manager().scheduler().paused);
     assert_eq!(fs::read_to_string(bootstrap.config_file())?, edited);
     let restarted = store(&workspace).await?;
-    ConfigBootstrap::open(workspace.path())?.initialize(&restarted)?;
+    ConfigBootstrap::open(workspace.path())?
+        .initialize(&restarted)
+        .await?;
     assert_eq!(restarted.config_manager().config().server.port, 32127);
     assert!(!restarted.config_manager().scheduler().paused);
     Ok(())

@@ -33,6 +33,8 @@ pub use serving::{
     listener_channel, serve_reconfigurable, ListenerHandle, ListenerReceiver, PreparedListener,
 };
 
+use runtime_owner::first_settings_version;
+
 /// Validates pending `data_root` and `cache_root` transitions using the same
 /// acceptance checks startup applies, without creating directories or modifying
 /// permissions.
@@ -209,6 +211,8 @@ pub enum ConfigError {
     InvalidSessionBounds,
     #[error("retry initial delay {initial} must not exceed maximum delay {maximum}")]
     InvalidRetryBounds { initial: u64, maximum: u64 },
+    #[error("the start of this Controller run could not be recorded")]
+    StartNotRecorded(#[source] Box<crate::persistence::PersistenceError>),
 }
 
 impl Default for ControllerConfig {

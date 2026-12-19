@@ -11,8 +11,8 @@ use super::tasks_actions::create_and_cancel_task;
 #[tokio::test]
 async fn settings_pause_counts_cancel_and_readiness_are_operational() -> TestResult {
     let fixture = Fixture::new().await?;
-    update_runtime_settings(&fixture).await?;
-    pause_and_reject_stale_resume(&fixture).await?;
+    let version = update_runtime_settings(&fixture).await?;
+    pause_and_reject_stale_resume(&fixture, version).await?;
     create_and_cancel_task(&fixture).await?;
 
     let counts = fixture
@@ -38,14 +38,16 @@ async fn settings_pause_counts_cancel_and_readiness_are_operational() -> TestRes
     Ok(())
 }
 
-async fn update_runtime_settings(fixture: &Fixture) -> TestResult {
+async fn update_runtime_settings(fixture: &Fixture) -> TestResult<u64> {
     let response = fixture
         .router
         .clone()
         .oneshot(Fixture::request("GET", "/api/settings", None)?)
         .await?;
     let settings = json_body(response).await?;
-    assert_eq!(settings["version"], 0);
+    let initial = settings["version"]
+        .as_u64()
+        .ok_or("settings version missing")?;
     assert_eq!(
         settings["paths"]["data_root"],
         json!(fixture.workspace.join("data"))
@@ -66,7 +68,7 @@ async fn update_runtime_settings(fixture: &Fixture) -> TestResult {
         )?)
         .await?;
     assert_eq!(updated.status(), StatusCode::OK);
-    assert_eq!(json_body(updated).await?["version"], 1);
+    assert_eq!(json_body(updated).await?["version"], initial + 1);
     assert_eq!(
         fixture.scheduler.runtime_settings().timeout_settings(),
         videnoa_controller::domain::TimeoutSettingsDto {
@@ -87,17 +89,17 @@ async fn update_runtime_settings(fixture: &Fixture) -> TestResult {
     assert!(document.contains("health_seconds = 11"));
     assert!(document.contains("poll_seconds = 7"));
     assert!(document.contains("max_attempts = 4"));
-    Ok(())
+    Ok(initial + 1)
 }
 
-async fn pause_and_reject_stale_resume(fixture: &Fixture) -> TestResult {
+async fn pause_and_reject_stale_resume(fixture: &Fixture, version: u64) -> TestResult {
     let paused = fixture
         .router
         .clone()
         .oneshot(Fixture::request(
             "POST",
             "/api/scheduler/pause",
-            Some(&json!({"version": 1})),
+            Some(&json!({"version": version})),
         )?)
         .await?;
     assert_eq!(paused.status(), StatusCode::OK);
@@ -108,7 +110,7 @@ async fn pause_and_reject_stale_resume(fixture: &Fixture) -> TestResult {
         .oneshot(Fixture::request(
             "POST",
             "/api/scheduler/resume",
-            Some(&json!({"version": 1})),
+            Some(&json!({"version": version})),
         )?)
         .await?;
     assert_eq!(stale.status(), StatusCode::CONFLICT);

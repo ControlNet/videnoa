@@ -234,14 +234,19 @@ impl ConfigBootstrap {
     }
 
     /// Installs the startup TOML snapshot into the shared runtime manager.
-    /// `SQLite` is deliberately not read or written.
+    /// `SQLite` holds no configuration; it only counts starts, so that the
+    /// settings versions of this run follow every version an earlier run
+    /// handed out.
     ///
     /// # Errors
     /// Returns an error when the runtime configuration cannot be initialized.
-    pub fn initialize(&self, store: &Store) -> Result<ControllerConfig, ConfigError> {
-        store
-            .config_manager()
-            .initialize(self.config.clone(), Some(self.workspace.clone()));
+    pub async fn initialize(&self, store: &Store) -> Result<ControllerConfig, ConfigError> {
+        let first_version = super::first_settings_version(store).await?;
+        store.config_manager().initialize_at(
+            self.config.clone(),
+            Some(self.workspace.clone()),
+            first_version,
+        );
         Ok(self.config.clone())
     }
 }
