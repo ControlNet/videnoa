@@ -3428,22 +3428,30 @@ fn default_new_workflow_mode() -> u32 {
     0o600
 }
 
-/// Create `path` and write `bytes`, failing with `AlreadyExists` instead of
-/// replacing a file that is already there.
+/// Creates `path` with `bytes`, failing with `AlreadyExists` instead of
+/// replacing a file that is already there. The file appears only once it is
+/// complete, so an interrupted write leaves no empty or partial workflow that
+/// would make every retry fail with `workflow_exists`.
 fn write_new_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    stage_workflow_file(path, bytes)?
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Replaces a saved workflow by writing a hidden file beside it and renaming
 /// it over the old one, so a failed or interrupted write keeps the old file.
 fn replace_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
+    stage_workflow_file(path, bytes)?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Writes and syncs `bytes` to a hidden file beside `path`, with the mode of
+/// the file at `path` or, when there is none, the mode of a new file. The
+/// staging file is removed if it is dropped before being persisted.
+fn stage_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     use std::io::Write;
 
     let parent = path.parent().unwrap_or_else(|| StdPath::new("."));
@@ -3467,8 +3475,7 @@ fn replace_workflow_file(path: &StdPath, bytes: &[u8]) -> std::io::Result<()> {
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    staged.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(staged)
 }
 
 async fn save_workflow(
@@ -10722,6 +10729,36 @@ mod tests {
         let (status, _) = post_workflow(&mut app, save("third", Some(true))).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(saved_description(&dir.join("Dup.json")), "third");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creating_a_saved_workflow_publishes_only_complete_files() {
+        let dir = unique_temp_dir("videnoa-wf-create-atomic");
+        std::fs::create_dir_all(&dir).expect("create workflows dir");
+        let path = dir.join("new.json");
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .expect("list workflows dir")
+                .map(|entry| entry.expect("entry").file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A write cut short before publication leaves nothing behind.
+        drop(stage_workflow_file(&path, b"{\"partial\":").expect("stage"));
+        assert!(names().is_empty());
+
+        write_new_workflow_file(&path, br#"{"v":1}"#).expect("create");
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1}"#);
+
+        // An existing file is a conflict and stays as it was.
+        let error = write_new_workflow_file(&path, br#"{"v":2}"#).expect_err("exists");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1}"#);
+        assert_eq!(names(), ["new.json"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
