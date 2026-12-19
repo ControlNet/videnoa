@@ -11,6 +11,8 @@ import { appInvalidationStore } from "../events/store"
 
 export type SettingsData = {
   readonly settings: SettingsResponse | null
+  /** Counts the Controller answers shown; the optimistic scheduler delta does not count. */
+  readonly revision: number
   readonly loading: boolean
   readonly error: string | null
   readonly actionError: ApiClientError | null
@@ -30,16 +32,39 @@ export function useSettingsData(apiClient: ApiClient): SettingsData {
   const update = useSyncExternalStore(appSchedulerUpdateStore.subscribe, appSchedulerUpdateStore.snapshot)
   const appliedUpdateGeneration = useRef(appSchedulerUpdateStore.snapshot().generation)
   const [settings, setSettings] = useState<SettingsResponse | null>(null)
+  const [revision, setRevision] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<ApiClientError | null>(null)
   const [mutating, setMutating] = useState(false)
   const [retryGeneration, setRetryGeneration] = useState(0)
+  /*
+   * Every read or mutation that answers with settings takes a number when it
+   * starts, and an answer is shown only if no later-started one has been shown.
+   * The settings version cannot order answers: it restarts with the Controller,
+   * so a newer answer may carry a lower or equal version.
+   */
+  const startedRequests = useRef(0)
+  const shownRequest = useRef(0)
+
+  function startRequest(): number {
+    startedRequests.current += 1
+    return startedRequests.current
+  }
+
+  function show(request: number, nextSettings: SettingsResponse): boolean {
+    if (request < shownRequest.current) return false
+    shownRequest.current = request
+    setSettings(nextSettings)
+    setRevision((current) => current + 1)
+    return true
+  }
 
   useEffect(() => {
     void invalidation.generation
     void retryGeneration
     const controller = new AbortController()
+    const request = startRequest()
     queueMicrotask(() => {
       if (!controller.signal.aborted) {
         setLoading(true)
@@ -49,9 +74,8 @@ export function useSettingsData(apiClient: ApiClient): SettingsData {
     void apiClient.request("api/settings", { schema: settingsResponseSchema, signal: controller.signal }).then(
       (nextSettings) => {
         if (controller.signal.aborted) return
-        // A save that committed while this read was in flight already holds a
-        // newer version; keeping the older read would make the next save 409.
-        setSettings((current) => (current !== null && current.version > nextSettings.version ? current : nextSettings))
+        // A save that started after this read may already show newer settings.
+        show(request, nextSettings)
         setLoading(false)
       },
       (reason: unknown) => {
@@ -86,11 +110,13 @@ export function useSettingsData(apiClient: ApiClient): SettingsData {
   }, [update.generation, update.scheduler])
 
   async function mutate(request: () => Promise<SettingsResponse>): Promise<SettingsMutationResult> {
+    const started = startRequest()
     setMutating(true)
     setActionError(null)
     try {
       const nextSettings = await request()
-      setSettings(nextSettings)
+      // A read that started later answered first; it may predate this commit.
+      if (!show(started, nextSettings)) setRetryGeneration((generation) => generation + 1)
       return { ok: true, settings: nextSettings }
     } catch (reason) {
       if (!(reason instanceof ApiClientError)) throw reason
@@ -107,6 +133,7 @@ export function useSettingsData(apiClient: ApiClient): SettingsData {
 
   return {
     settings,
+    revision,
     loading,
     error,
     actionError,

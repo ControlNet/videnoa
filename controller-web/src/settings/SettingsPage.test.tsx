@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import { createApiClient } from "../api/client"
 import { type SettingsResponse, settingsUpdateRequestSchema } from "../api/settingsSchemas"
 import { appSchedulerUpdateStore } from "../events/schedulerUpdates"
+import { appInvalidationStore } from "../events/store"
 import { SettingsPage } from "./SettingsPage"
 
 const testOnlySettings = {
@@ -546,4 +547,64 @@ it("locks every settings field while a save is in flight", async () => {
   await waitFor(() => expect(screen.getByLabelText("Server port")).toBeEnabled())
   expect(screen.getByLabelText("Server port")).toHaveValue(4555)
   expect(screen.getByLabelText(/^Relay URLs/)).toBeEnabled()
+})
+
+// A restarted Controller may report a version lower than or equal to the one this tab holds.
+function restartableController(initial: SettingsResponse) {
+  const state = { remote: initial, updates: [] as ReturnType<typeof settingsUpdateRequestSchema.parse>[] }
+  const apiClient = createApiClient({ onUnauthorized: () => undefined, fetcher: async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+    if (request.method === "PUT") {
+      const update = settingsUpdateRequestSchema.parse(await request.json())
+      state.updates.push(update)
+      if (update.version !== state.remote.version) {
+        return Response.json({ error: { code: "conflict", message: "settings changed since they were read", retryable: false, field_errors: [] } }, { status: 409 })
+      }
+      state.remote = { ...state.remote, version: state.remote.version + 1, server: update.server, timeouts: update.timeouts }
+    }
+    return Response.json(state.remote)
+  } })
+  return { apiClient, state }
+}
+
+it("recovers when a restarted Controller reports a lower settings version", async () => {
+  // Given: a tab holding version 1 with an unsaved port edit.
+  const { apiClient, state } = restartableController({ ...testOnlySettings, version: 1 })
+  render(<SettingsPage apiClient={apiClient} />)
+  fireEvent.change(await screen.findByLabelText("Server port"), { target: { value: "4555" } })
+
+  // When: the Controller restarted at version 0 with a timeout edited on disk, and the save is refused.
+  state.remote = { ...testOnlySettings, version: 0, timeouts: { ...testOnlySettings.timeouts, health_seconds: 20 } }
+  fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+  await waitFor(() => expect(screen.getByLabelText("Health timeout seconds")).toHaveValue(20))
+
+  // Then: the reloaded version 0 is used, so the next save keeps the edit and the on-disk value.
+  expect(screen.getByLabelText("Server port")).toHaveValue(4555)
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save and apply settings" })).toBeEnabled())
+  fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+  await waitFor(() => expect(state.updates).toHaveLength(2))
+  expect(state.updates[0]?.version).toBe(1)
+  expect(state.updates[1]).toMatchObject({ version: 0, server: { port: 4555 }, timeouts: { health_seconds: 20 } })
+  await waitFor(() => expect(screen.getByText("Settings saved and applied")).toBeInTheDocument())
+})
+
+it("refreshes untouched fields when a restarted Controller reports the same settings version", async () => {
+  // Given: a tab holding version 0 with an unsaved port edit.
+  const { apiClient, state } = restartableController({ ...testOnlySettings, version: 0 })
+  render(<SettingsPage apiClient={apiClient} />)
+  fireEvent.change(await screen.findByLabelText("Server port"), { target: { value: "4555" } })
+
+  // When: the Controller restarted at version 0 with a timeout edited on disk, and the event stream reconnects.
+  state.remote = { ...testOnlySettings, version: 0, timeouts: { ...testOnlySettings.timeouts, health_seconds: 20 } }
+  act(() => appInvalidationStore.invalidate("reconnect"))
+
+  // Then: the untouched field shows the value on disk, the edit stays, and a save does not undo the disk edit.
+  await waitFor(() => expect(screen.getByLabelText("Health timeout seconds")).toHaveValue(20))
+  expect(screen.getByLabelText("Server port")).toHaveValue(4555)
+  expect(screen.getByText(/Your unsaved edits are preserved/)).toBeInTheDocument()
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save and apply settings" })).toBeEnabled())
+  fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+  await waitFor(() => expect(state.updates).toHaveLength(1))
+  expect(state.updates[0]).toMatchObject({ version: 0, server: { port: 4555 }, timeouts: { health_seconds: 20 } })
 })

@@ -8,6 +8,8 @@ import { MAX_DURATION_SECONDS, type SettingsResponse, type SettingsUpdateRequest
 
 type SettingsEditorProps = {
   readonly settings: SettingsResponse
+  /** Changes with every Controller answer, never with the optimistic scheduler delta. */
+  readonly revision: number
   readonly actionError: ApiClientError | null
   /** A request that returns new settings is in flight; an edit now would be lost. */
   readonly saving: boolean
@@ -66,22 +68,31 @@ const settingsFieldNames = {
 
 export const settingsFormId = "settings-editor-form"
 
-export function SettingsEditor({ settings, actionError, saving, onSave }: SettingsEditorProps) {
+export function SettingsEditor({ settings, revision, actionError, saving, onSave }: SettingsEditorProps) {
   const formRef = useRef<HTMLFormElement>(null)
   const [baseline, setBaseline] = useState(settings)
+  const [baselineRevision, setBaselineRevision] = useState(revision)
   const [remoteChange, setRemoteChange] = useState(false)
   const [fields, setFields] = useState<SettingsFields>(() => fieldsFrom(settings))
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof SettingsFields, string>>>({})
 
-  // Reconcile only authoritative versions, not the versionless optimistic scheduler delta.
-  // Preserve dirty fields and refresh untouched ones without remounting focused inputs.
-  if (settings.version !== baseline.version) {
+  // Reconcile with each Controller answer, not the optimistic scheduler delta,
+  // when it differs from the settings this form started from: a new version, or
+  // the same version with other values, as a restarted Controller reports after
+  // its file was edited. The version alone cannot tell, because it restarts with
+  // the Controller. Preserve dirty fields and refresh untouched ones without
+  // remounting focused inputs.
+  if (revision !== baselineRevision) {
+    setBaselineRevision(revision)
     const previous = fieldsFrom(baseline)
     const incoming = fieldsFrom(settings)
-    const dirty = (Object.keys(fields) as (keyof SettingsFields)[]).filter((key) => fields[key] !== previous[key])
-    setFields({ ...incoming, ...Object.fromEntries(dirty.map((key) => [key, fields[key]])) })
-    setBaseline(settings)
-    setRemoteChange(remoteChange || dirty.length > 0)
+    const keys = Object.keys(fields) as (keyof SettingsFields)[]
+    if (settings.version !== baseline.version || keys.some((key) => previous[key] !== incoming[key])) {
+      const dirty = keys.filter((key) => fields[key] !== previous[key])
+      setFields({ ...incoming, ...Object.fromEntries(dirty.map((key) => [key, fields[key]])) })
+      setBaseline(settings)
+      setRemoteChange(remoteChange || dirty.length > 0)
+    }
   }
 
   function focusFirstError(errors: Partial<Record<keyof SettingsFields, string>>): void {

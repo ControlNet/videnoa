@@ -88,7 +88,7 @@ export function SettingsPage({ apiClient }: SettingsPageProps) {
       {data.actionError === null ? null : <div className={degradedReconnectHref === null ? "operation-error alert alert--danger" : "operation-error alert alert--danger settings-degraded-error"} role="alert"><span>{settingsActionErrorMessage(data.actionError, data.loading, data.error)}{degradedReconnectHref === null ? null : " The Controller address changed and this page may disconnect."}</span>{degradedReconnectHref === null ? null : <a href={degradedReconnectHref}>Open Controller at the new address</a>}</div>}
       {saveReceipt === null ? null : <ConfigurationSaveReceipt receipt={saveReceipt} />}
       {settings === null ? <output className="operation-loading">{data.loading ? "Loading runtime settings..." : "Runtime settings are unavailable."}</output> : <>
-        <SettingsEditor key={editorGeneration} settings={settings} actionError={data.actionError} saving={data.mutating} onSave={save} />
+        <SettingsEditor key={editorGeneration} settings={settings} revision={data.revision} actionError={data.actionError} saving={data.mutating} onSave={save} />
         {/* Pinned as the route's last child: a long form never hides its own commit. */}
         <footer className="settings-save-bar">
           <span className="spacer" />

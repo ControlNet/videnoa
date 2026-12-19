@@ -128,4 +128,60 @@ describe("settings data requests", () => {
     await waitFor(() => expect(result.current.loading).toBe(false))
     expect(result.current.settings?.version).toBe(4)
   })
+
+  it("accepts a lower version from a restarted Controller", async () => {
+    // Given: loaded settings at version 3.
+    let remote: unknown = testOnlySettings
+    const fetcher: typeof fetch = async () => Response.json(remote)
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const { result } = renderHook(() => useSettingsData(apiClient))
+    await waitFor(() => expect(result.current.settings?.version).toBe(3))
+
+    // When: the Controller restarts and its next read reports version 0.
+    remote = { ...testOnlySettings, version: 0, timeouts: { ...testOnlySettings.timeouts, health_seconds: 20 } }
+    act(() => result.current.retry())
+
+    // Then: the newer read wins although its version is lower.
+    await waitFor(() => expect(result.current.settings?.version).toBe(0))
+    expect(result.current.settings?.timeouts.health_seconds).toBe(20)
+  })
+
+  it("reads again when a read that started after a save answered first", async () => {
+    // Given: a save in flight, then a read that starts after it.
+    let finishPut!: (response: Response) => void
+    let reads = 0
+    const fetcher: typeof fetch = async (input, init) => {
+      if (new Request(input, init).method === "PUT") return new Promise<Response>((resolve) => { finishPut = resolve })
+      reads += 1
+      return Response.json(reads === 3 ? { ...testOnlySettings, version: 4 } : testOnlySettings)
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    const { result } = renderHook(() => useSettingsData(apiClient))
+    await waitFor(() => expect(result.current.settings?.version).toBe(3))
+    let saved!: Promise<unknown>
+    act(() => {
+      saved = result.current.save({
+        version: 3,
+        paths: testOnlySettings.paths,
+        server: testOnlySettings.server,
+        auth: { secure_cookie: true, session_absolute_seconds: 86_400, session_idle_seconds: 3_600 },
+        scheduler: testOnlySettings.scheduler,
+        timeouts: testOnlySettings.timeouts,
+        retry: testOnlySettings.retry,
+      })
+    })
+    act(() => result.current.retry())
+    await waitFor(() => expect(reads).toBe(2))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+
+    // When: the save answers after that read, which may have missed its commit.
+    await act(async () => {
+      finishPut(Response.json({ ...testOnlySettings, version: 4 }))
+      await saved
+    })
+
+    // Then: the hook reads once more and settles on the committed settings.
+    await waitFor(() => expect(reads).toBe(3))
+    await waitFor(() => expect(result.current.settings?.version).toBe(4))
+  })
 })
