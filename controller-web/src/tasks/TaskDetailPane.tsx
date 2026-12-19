@@ -136,16 +136,19 @@ function TaskDetailPaneBody({ apiClient, taskId, onClose, onChanged }: TaskDetai
       data.reload()
     } catch (error) {
       if (!(error instanceof ApiClientError)) throw error
-      if (error.status === 409) {
-        setMessage(`${conflictMessage(error.message)} Current detail and the bounded page were refetched; review the new state before acting again.`)
-        onChanged()
-        data.reload()
-      } else if (error.code === "remote_state_ambiguous") {
+      // The ambiguity codes arrive as 409 too; their recovery steps come first.
+      if (error.code === "remote_state_ambiguous") {
         setMessage("Remote state is ambiguous. Verify the remote terminal state and task workspace manually; retry remains blocked.")
       } else if (error.code === "publication_ambiguous") {
         setMessage("Publication is ambiguous. Inspect the final and staging paths before further action; retry remains blocked.")
+      } else if (error.status === 409) {
+        setMessage(`${conflictMessage(error.message)} Current detail and the bounded page were refetched; review the new state before acting again.`)
       } else {
         setMessage(error.fieldErrors[0]?.message ?? error.message)
+      }
+      if (error.status === 409) {
+        onChanged()
+        data.reload()
       }
     } finally {
       setAction(null)

@@ -9,7 +9,7 @@ type PendingRequest = {
   readonly url: URL
   readonly method: string
   readonly body: Promise<unknown>
-  readonly respond: (body: unknown) => void
+  readonly respond: (body: unknown, status?: number) => void
 }
 
 const taskAId = "00000000-0000-4000-8000-000000000031"
@@ -140,7 +140,7 @@ function controlledApiClient() {
         url: new URL(request.url),
         method: request.method,
         body: request.method === "POST" ? request.clone().json() : Promise.resolve(null),
-        respond: (body) => resolve(Response.json(body)),
+        respond: (body, status = 200) => resolve(Response.json(body, { status })),
       })
     })
   }
@@ -167,6 +167,30 @@ async function pendingPost(requests: readonly PendingRequest[], path: string): P
 function detail(taskValue: Task): TaskDetail {
   return { task: taskValue, attempts: [], total: 0, limit: 100, offset: 0 }
 }
+
+describe("task detail pane ambiguity", () => {
+  it.each([
+    ["remote_state_ambiguous", "Remote state is ambiguous. Verify the remote terminal state and task workspace manually; retry remains blocked."],
+    ["publication_ambiguous", "Publication is ambiguous. Inspect the final and staging paths before further action; retry remains blocked."],
+  ])("shows the recovery steps for a 409 %s and refetches", async (code, expected) => {
+    // Given: a failed task the operator retries.
+    const { apiClient, requests } = controlledApiClient()
+    let changed = 0
+    render(<TaskDetailPane apiClient={apiClient} taskId={taskAId} onClose={() => undefined} onChanged={() => { changed += 1 }} />)
+    await respondTo(requests, taskAId, detail({ ...discardable(taskAId), allowed_actions: ["retry"] }))
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }))
+
+    // When: the Controller refuses it with the ambiguity code, as a 409.
+    const post = await pendingPost(requests, `/api/tasks/${taskAId}/retry`)
+    post.respond({ error: { code, message: "ambiguous", retryable: false, field_errors: [] } }, 409)
+
+    // Then: the operator gets that code's recovery steps, and the detail and page are refetched.
+    expect(await screen.findByText(expected)).toBeInTheDocument()
+    const isDetailRead = (request: PendingRequest) => request.method === "GET" && request.url.pathname === `/api/tasks/${taskAId}`
+    await waitFor(() => expect(requests.filter(isDetailRead)).toHaveLength(2))
+    expect(changed).toBe(1)
+  })
+})
 
 function discardable(id: string): Task {
   return {
