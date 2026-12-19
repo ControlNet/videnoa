@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use url::Url;
 
 use crate::node::{
@@ -31,6 +31,8 @@ const MAX_RETRY_BACKOFF_MS: i64 = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES: i64 = 1_048_576;
 const MIN_MAX_RESPONSE_BYTES: i64 = 1;
 const MAX_MAX_RESPONSE_BYTES: i64 = 16_777_216;
+/// Most headers `headers_json` may set. `HeaderMap` panics past 24,576.
+const MAX_HEADERS: usize = 256;
 
 const CONNECT_TIMEOUT_CAP_MS: i64 = 15_000;
 
@@ -197,13 +199,22 @@ impl Node for HttpRequestNode {
         // hop, so custom headers such as an API key would reach any host the
         // server redirects to. With custom headers, such a redirect is
         // returned to the workflow instead of followed.
+        // A 307 or 308 resends the body, which may hold secrets too, so
+        // such a redirect with a body also stays on its origin. A 303 turns
+        // the request into a body-less GET and is still followed.
         let custom_headers = !headers.is_empty();
+        let has_body = !body.is_empty();
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             policy_tracker.mark_redirected();
             let leaves_origin = attempt.previous().first().is_some_and(|origin| {
                 !crate::jellyfin::is_same_origin_or_https_upgrade(origin, attempt.url())
             });
-            if custom_headers && leaves_origin {
+            let resends_body = has_body
+                && matches!(
+                    attempt.status(),
+                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                );
+            if leaves_origin && (custom_headers || resends_body) {
                 return attempt.stop();
             }
             reqwest::redirect::Policy::default().redirect(attempt)
@@ -223,10 +234,13 @@ impl Node for HttpRequestNode {
         ctx.check_cancelled()?;
         let mut cancel_rx = ctx.cancellation.clone();
         block_on_http(async move {
+            // A Referer would hand the previous URL, often signed, to the
+            // host a redirect leads to.
             let client = reqwest::Client::builder()
                 .connect_timeout(connect_timeout)
                 .timeout(request_timeout)
                 .redirect(redirect_policy)
+                .referer(false)
                 .build()
                 .context("failed to build HTTP client for HttpRequest")?;
 
@@ -414,6 +428,13 @@ fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
         .as_object()
         .ok_or_else(|| anyhow!("headers_json must be a JSON object"))?;
 
+    if object.len() > MAX_HEADERS {
+        bail!(
+            "headers_json has {} headers; at most {MAX_HEADERS} are allowed",
+            object.len()
+        );
+    }
+
     let mut headers = HeaderMap::new();
     for (key, value) in object {
         let value_text = value
@@ -424,7 +445,9 @@ fn parse_headers_json(raw: &str) -> Result<HeaderMap> {
             .with_context(|| format!("invalid header name '{}': not RFC-compliant", key))?;
         let val = HeaderValue::from_str(value_text)
             .with_context(|| format!("invalid header value for '{}': not RFC-compliant", key))?;
-        headers.insert(name, val);
+        headers
+            .try_insert(name, val)
+            .map_err(|_| anyhow!("headers_json has too many headers"))?;
     }
 
     Ok(headers)
@@ -1145,10 +1168,12 @@ mod tests {
 
     #[test]
     fn test_http_request_post_307_redirect_connect_failure_does_not_resend_post() {
+        // An https upgrade on the same host stays on the origin, so the 307
+        // with its body is followed; nothing listens on the port.
         let unreachable = allocate_unreachable_addr();
         let (origin_url, stop, origin_server) = spawn_redirect_origin_server(
             "307 Temporary Redirect",
-            format!("http://{unreachable}/operation-target"),
+            format!("https://{unreachable}/operation-target"),
         );
 
         let inputs = HashMap::from([
@@ -1301,6 +1326,88 @@ mod tests {
         );
         assert_eq!(expect_int(&outputs, "status_code"), 302);
         assert!(!expect_bool(&outputs, "ok"));
+    }
+
+    #[test]
+    fn test_http_request_does_not_follow_cross_origin_307_or_308_with_a_body() {
+        for (status_line, code) in [
+            ("307 Temporary Redirect", 307),
+            ("308 Permanent Redirect", 308),
+        ] {
+            let (other_url, other_stop, other_server) =
+                spawn_redirect_origin_server("200 OK", "/".to_string());
+            let (origin_url, stop, origin_server) =
+                spawn_redirect_origin_server(status_line, format!("{other_url}/"));
+
+            let inputs = HashMap::from([
+                ("method".to_string(), PortData::Str("POST".to_string())),
+                ("url".to_string(), PortData::Str(format!("{origin_url}/x"))),
+                (
+                    "body".to_string(),
+                    PortData::Str("token=s3cr3t".to_string()),
+                ),
+                ("max_retries".to_string(), PortData::Int(0)),
+            ]);
+
+            let outputs =
+                run_node_with_inputs(inputs).expect("the redirect is reported, not followed");
+            let origin_requests = stop_recording_server(stop, origin_server);
+            let other_requests = stop_recording_server(other_stop, other_server);
+
+            assert_eq!(origin_requests.len(), 1, "{status_line}");
+            assert!(
+                other_requests.is_empty(),
+                "{status_line}: the body must not reach another origin: {other_requests:?}"
+            );
+            assert_eq!(expect_int(&outputs, "status_code"), code);
+        }
+    }
+
+    #[test]
+    fn test_http_request_cross_origin_redirect_without_a_body_or_headers_is_followed() {
+        let (other_url, other_stop, other_server) =
+            spawn_redirect_origin_server("200 OK", "/".to_string());
+        let (origin_url, stop, origin_server) =
+            spawn_redirect_origin_server("307 Temporary Redirect", format!("{other_url}/next"));
+
+        let inputs = HashMap::from([
+            ("method".to_string(), PortData::Str("GET".to_string())),
+            (
+                "url".to_string(),
+                PortData::Str(format!("{origin_url}/x?signature=s3cr3t")),
+            ),
+            ("max_retries".to_string(), PortData::Int(0)),
+        ]);
+
+        let outputs = run_node_with_inputs(inputs).expect("the redirect is followed");
+        stop_recording_server(stop, origin_server);
+        let other_requests = stop_recording_server(other_stop, other_server);
+
+        assert_eq!(expect_int(&outputs, "status_code"), 200);
+        assert_eq!(other_requests.len(), 1);
+        assert!(
+            !other_requests[0].to_ascii_lowercase().contains("referer"),
+            "the signed URL must not leak as Referer: {}",
+            other_requests[0]
+        );
+    }
+
+    #[test]
+    fn test_headers_json_with_too_many_headers_is_rejected() {
+        let headers = |count: usize| {
+            let object: serde_json::Map<String, serde_json::Value> = (0..count)
+                .map(|index| (format!("x-h{index}"), serde_json::json!("v")))
+                .collect();
+            serde_json::Value::Object(object).to_string()
+        };
+        assert_eq!(
+            parse_headers_json(&headers(MAX_HEADERS)).unwrap().len(),
+            MAX_HEADERS
+        );
+        for count in [MAX_HEADERS + 1, 30_000] {
+            let err = parse_headers_json(&headers(count)).unwrap_err();
+            assert!(err.to_string().contains("at most 256"), "{count}: {err}");
+        }
     }
 
     #[test]

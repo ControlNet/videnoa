@@ -111,9 +111,12 @@ fn download_to_file(
     ctx.check_cancelled()?;
     let mut cancel_rx = ctx.cancellation.clone();
     block_on_http(async move {
+        // A Referer would hand the previous URL, often signed, to the host
+        // a redirect leads to.
         let client = reqwest::Client::builder()
             .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
             .read_timeout(DOWNLOAD_READ_TIMEOUT)
+            .referer(false)
             .build()
             .context("failed to build HTTP client for downloader")?;
 
@@ -908,6 +911,45 @@ mod tests {
         assert!(
             !tmp_path.exists(),
             ".part file should be removed after success"
+        );
+    }
+
+    #[test]
+    fn test_redirect_does_not_send_the_signed_url_as_referer() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://{}/file.mp4", target.local_addr().unwrap());
+        let target_handle = thread::spawn(move || {
+            let (mut stream, _) = target.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            write_response(&mut stream, 200, "OK", 4, b"data");
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_url = format!(
+            "http://{}/file.mp4?signature=s3cr3t",
+            origin.local_addr().unwrap()
+        );
+        let origin_handle = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            consume_request_headers(&mut stream);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let inputs = HashMap::from([("url".to_string(), PortData::Str(origin_url))]);
+        DownloaderNode::new()
+            .execute(&inputs, &ExecutionContext::default())
+            .expect("the redirected download should succeed");
+        origin_handle.join().unwrap();
+        let target_request = target_handle.join().unwrap();
+
+        assert!(
+            !target_request.to_ascii_lowercase().contains("referer"),
+            "the redirect target must not see the signed URL: {target_request}"
         );
     }
 
