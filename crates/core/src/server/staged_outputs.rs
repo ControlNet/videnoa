@@ -57,13 +57,24 @@ pub(super) fn sweep_interrupted_jobs_with_recorded<'a>(
         {
             sweep_direct_staged_file(path, expected_dir, &mut removed_paths)
         } else {
-            sweep_beside_checked(path, owner, expected_dir, &mut removed_paths)
+            sweep_beside_checked(
+                path,
+                owner,
+                expected_dir,
+                &HashSet::new(),
+                &mut removed_paths,
+            )
         };
         if ok {
             completed_records.push((record.job_id.clone(), record.path.clone()));
         }
     }
 
+    // The fallback cannot check directory identities, so it leaves every
+    // recorded path to the checked sweep above, which may have kept it
+    // because its directory was replaced.
+    let recorded_paths: HashSet<PathBuf> =
+        recorded.iter().map(|record| record.path.clone()).collect();
     let outputs: BTreeSet<(PathBuf, &str)> = jobs
         .into_iter()
         .flat_map(|job| {
@@ -71,9 +82,10 @@ pub(super) fn sweep_interrupted_jobs_with_recorded<'a>(
                 .into_iter()
                 .map(move |path| (path, job.id.as_str()))
         })
+        .filter(|(path, _)| !recorded_paths.contains(path))
         .collect();
     for (output, owner) in outputs {
-        let _ = sweep_beside_checked(&output, owner, None, &mut removed_paths);
+        let _ = sweep_beside_checked(&output, owner, None, &recorded_paths, &mut removed_paths);
     }
 
     SweepReport {
@@ -217,6 +229,11 @@ fn sweep_direct_staged_file(
             if !metadata.file_type().is_file() {
                 return true;
             }
+            // A file with this name in a directory that replaced the
+            // recorded one belongs to someone else; keep it and the record.
+            if !dir_identity_matches(parent_dir_or_cwd(path), expected_dir) {
+                return false;
+            }
             match std::fs::remove_file(path) {
                 Ok(()) => {
                     info!(path = %path.display(), "Removed a staged output left by an interrupted job");
@@ -250,10 +267,13 @@ fn sweep_direct_staged_file(
     }
 }
 
+/// Removes the staged files of `owner` for `output` from its directory,
+/// except those in `skip`.
 fn sweep_beside_checked(
     output: &Path,
     owner: &str,
     expected_dir: Option<StagedDirIdentity>,
+    skip: &HashSet<PathBuf>,
     removed_paths: &mut HashSet<PathBuf>,
 ) -> bool {
     let dir = parent_dir_or_cwd(output);
@@ -305,6 +325,9 @@ fn sweep_beside_checked(
             continue;
         }
         let entry_path = entry.path();
+        if skip.contains(&entry_path) {
+            continue;
+        }
         match entry.file_type() {
             Ok(file_type) if file_type.is_file() => {}
             Ok(_) => continue,
@@ -696,6 +719,59 @@ mod tests {
             sweep_interrupted_jobs_with_recorded(std::iter::empty(), &recorded);
         assert_eq!(already_absent_report.removed, 0);
         assert_eq!(already_absent_report.completed_records, expected_completed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_output_dir_keeps_its_file_with_a_recorded_name() {
+        let root = tempfile::TempDir::new().unwrap();
+        let dir = root.path().join("media");
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("output.mkv");
+        let staged_name = ".output.job-7.a1B2c3.videnoa-video.mkv";
+        let recorded = vec![RecordedStagedFile {
+            job_id: "job-7".to_string(),
+            path: dir.join(staged_name),
+            dir_identity: capture_dir_identity(&dir),
+        }];
+        // A job that was running and writes to `output`, so the fallback
+        // sweep also looks beside it.
+        let job_workflow = serde_json::json!({
+            "nodes": [{"id": "out", "node_type": "VideoOutput",
+                       "params": {"output_path": output.to_str().unwrap()}}],
+            "connections": []
+        });
+        let job = Job {
+            id: "job-7".to_string(),
+            status: crate::server::JobStatus::Running,
+            workflow: serde_json::from_value(job_workflow).unwrap(),
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: None,
+            progress: None,
+            error: None,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            params: None,
+            workflow_name: "staged".to_string(),
+            workflow_source: "api_jobs".to_string(),
+            rerun_of_job_id: None,
+            cancel_request: None,
+        };
+
+        // Given: the recorded directory was moved away and a new one with a
+        // file of the same name took its place.
+        std::fs::rename(&dir, root.path().join("media-moved")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(staged_name), b"someone else's").unwrap();
+
+        // When: startup cleanup runs.
+        let report = sweep_interrupted_jobs_with_recorded([&job], &recorded);
+
+        // Then: neither the checked nor the fallback sweep removes it, and
+        // the record stays.
+        assert_eq!(report.removed, 0);
+        assert!(report.completed_records.is_empty());
+        assert!(dir.join(staged_name).exists());
     }
 
     #[cfg(unix)]
