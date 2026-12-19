@@ -118,6 +118,10 @@ export function validateWindowsArchiveSteps(job, jobName) {
 			!create.run.includes('"$archivePath*"'),
 		`${jobName}: the 7z archive step must build and test in a staging directory and replace only the archive and its numbered volumes`,
 	);
+	requireValue(
+		/\bfinally \{\s*(#[^\n]*\s*)?if \(Test-Path -LiteralPath \$stageDir\) \{\s*Remove-Item -LiteralPath \$stageDir -Recurse -Force\s*\}\s*\}\s*$/.test(create.run),
+		`${jobName}: the 7z archive step must remove the staging directory in a finally block`,
+	);
 	const verify = steps.find((step) => step.run?.includes("$firstVolume"));
 	const run = verify?.run ?? "";
 	const testPos = run.indexOf("7z t $firstVolume");

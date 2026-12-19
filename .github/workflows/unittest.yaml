@@ -465,26 +465,33 @@ jobs:
           # and sidecar files are never deleted.
           $stageDir = Join-Path $env:RUNNER_TEMP ('archive-stage-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $stageDir | Out-Null
-          $stagedArchive = Join-Path $stageDir $env:ARCHIVE_NAME
-          Push-Location $distRoot
           try {
-            # Smoke tests exercise the full payload without release compression cost.
-            7z a -t7z -mx=0 -v2000m $stagedArchive 'videnoa'
-            if ($LASTEXITCODE -ne 0) {
-              throw 'Failed to create Windows smoke archive'
+            $stagedArchive = Join-Path $stageDir $env:ARCHIVE_NAME
+            Push-Location $distRoot
+            try {
+              # Smoke tests exercise the full payload without release compression cost.
+              7z a -t7z -mx=0 -v2000m $stagedArchive 'videnoa'
+              if ($LASTEXITCODE -ne 0) {
+                throw 'Failed to create Windows smoke archive'
+              }
             }
+            finally {
+              Pop-Location
+            }
+            7z t "$stagedArchive.001"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Staged archive failed integrity check: $stagedArchive.001"
+            }
+            $volumePattern = '^' + [regex]::Escape($env:ARCHIVE_NAME) + '(\.[0-9]{3,})?$'
+            Get-ChildItem -LiteralPath $env:RUNNER_TEMP -File | Where-Object { $_.Name -match $volumePattern } | Remove-Item -Force
+            Get-ChildItem -LiteralPath $stageDir -File | Move-Item -Destination $env:RUNNER_TEMP
           }
           finally {
-            Pop-Location
+            # A failed 7z a or 7z t must not leave the multi-GB staging directory behind.
+            if (Test-Path -LiteralPath $stageDir) {
+              Remove-Item -LiteralPath $stageDir -Recurse -Force
+            }
           }
-          7z t "$stagedArchive.001"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Staged archive failed integrity check: $stagedArchive.001"
-          }
-          $volumePattern = '^' + [regex]::Escape($env:ARCHIVE_NAME) + '(\.[0-9]{3,})?$'
-          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -File | Where-Object { $_.Name -match $volumePattern } | Remove-Item -Force
-          Get-ChildItem -LiteralPath $stageDir -File | Move-Item -Destination $env:RUNNER_TEMP
-          Remove-Item -LiteralPath $stageDir -Recurse -Force
       - name: Verify archive layout and split volumes
         shell: pwsh
         run: |

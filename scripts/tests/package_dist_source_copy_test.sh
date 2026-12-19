@@ -223,7 +223,28 @@ ln -s "$TEST_TEMP/out-equal" "$TEST_TEMP/out-link"
 expect_deletion_rejected "$TEST_TEMP/out-equal/videnoa" \
   --output-dir "$TEST_TEMP/out-link" --force
 
-# 6. Binaries come from Cargo's build messages, so a configured target triple
+# 6. Without --source-dir, the checkout holding the script is protected too:
+#    `<parent>/videnoa/scripts/package_dist.sh --output-dir <parent> --force` and
+#    `<parent>/repo/scripts/package_dist.sh --work-dir <parent>` must not delete it.
+expect_script_checkout_kept() {
+  local checkout="$1"
+  shift
+  local log_file="$TEST_TEMP/script-checkout-guard.log"
+  make_checkout "$checkout"
+  mkdir -p "$checkout/scripts"
+  cp "$PACKAGE_SCRIPT" "$REPO_ROOT/scripts/misc_assets.sha256" "$checkout/scripts/"
+  set +e
+  PATH="$STUBS_DIR:$PATH" bash "$checkout/scripts/package_dist.sh" --platform linux64 "$@" >"$log_file" 2>&1
+  local rc=$?
+  set -e
+  [[ $rc -ne 0 && $rc -ne 42 ]] || fail "deletion of the script's checkout was not rejected ($*, rc=$rc)"
+  grep -Fq 'refusing to delete' "$log_file" || fail "script checkout guard did not explain the rejection ($*): $(cat "$log_file")"
+  [[ -f "$checkout/sentinel.txt" && -f "$checkout/scripts/package_dist.sh" ]] || fail "the script's checkout was deleted ($*)"
+}
+expect_script_checkout_kept "$TEST_TEMP/script-out/videnoa" --output-dir "$TEST_TEMP/script-out" --force
+expect_script_checkout_kept "$TEST_TEMP/script-work/repo" --work-dir "$TEST_TEMP/script-work" --output-dir "$TEST_TEMP/script-work-out"
+
+# 7. Binaries come from Cargo's build messages, so a configured target triple
 #    (<target-dir>/<triple>/release) or CARGO_TARGET_DIR is honored.
 eval "$(sed -n -e '/^die() {/,/^}/p' -e '/^cargo_bin_path() {/,/^}/p' "$PACKAGE_SCRIPT")"
 BUILD_MESSAGES="$TEST_TEMP/cargo-build.jsonl"
@@ -243,4 +264,4 @@ if (cargo_bin_path "$BUILD_MESSAGES" videnoa-controller) >/dev/null 2>&1; then
   fail "a bin target missing from the Cargo build messages was accepted"
 fi
 
-printf '[package_dist_source_copy_test] work-dir containment, source deletion guard, source copy exclusions and Cargo binary resolution: PASS\n'
+printf '[package_dist_source_copy_test] work-dir containment, source and script checkout deletion guards, source copy exclusions and Cargo binary resolution: PASS\n'

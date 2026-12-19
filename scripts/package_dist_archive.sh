@@ -82,9 +82,11 @@ create_archive() {
 }
 
 # Every member must sit under the single videnoa/ root (Windows 7-Zip prints
-# backslashes); members follow the 10-dash separator in `7z l -slt` output.
+# backslashes and CRLF line ends); members follow the 10-dash separator in
+# `7z l -slt` output.
 validate_archive_layout() {
   awk '
+    { sub(/\r$/, "") }
     $0 == "----------" { members = 1; next }
     members && sub(/^Path = /, "") {
       if ($0 != "videnoa" && $0 !~ /^videnoa[\/\\]/) { printf "unexpected archive member outside videnoa/: %s\n", $0 > "/dev/stderr"; bad = 1 }

@@ -11,7 +11,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($packageScript,
 if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
 
 # Load only the production helpers; do not execute the packaging entry point.
-foreach ($name in @('Build-FrontendAssets', 'Copy-DirectoryContents', 'Get-NormalizedFullPath', 'Get-PathComparison', 'Test-PathInside', 'Assert-WorkDirOutsideSourceDir', 'Assert-DeletionSparesSourceDir', 'Get-CargoBinaryPath', 'Write-Log', 'Fail')) {
+foreach ($name in @('Build-FrontendAssets', 'Copy-DirectoryContents', 'Get-LinkTargetPath', 'Get-PhysicalPath', 'Get-NormalizedFullPath', 'Get-PathComparison', 'Test-PathInside', 'Assert-WorkDirOutsideSourceDir', 'Assert-DeletionSparesSourceDir', 'Assert-DeletionTargetsSpareCheckouts', 'Get-CargoBinaryPath', 'Write-Log', 'Fail')) {
     $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if ($null -eq $function) { throw "Missing packaging helper: $name" }
     Invoke-Expression $function.Extent.Text
@@ -130,6 +130,76 @@ try {
     Assert-DeletionSparesSourceDir -Target (Join-Path $sourceTree 'videnoa') -ResolvedSourceDir $sourceTree
     Assert-DeletionSparesSourceDir -Target (Join-Path $siblingWork 'repo') -ResolvedSourceDir $sourceTree
 
+    function Assert-Rejected([scriptblock]$Check, [string]$Pattern, [string]$Description) {
+        $rejected = $false
+        try { & $Check }
+        catch {
+            if ($_.Exception.Message -notmatch $Pattern) { throw }
+            $rejected = $true
+        }
+        if (-not $rejected) { throw $Description }
+    }
+
+    # An NTFS junction (a directory symlink elsewhere) must not hide the checkout.
+    $linkedSource = Join-Path $temp 'linked-parent/repo'
+    New-Item -ItemType Directory -Path $linkedSource -Force > $null
+    $parentLink = Join-Path $temp 'parent-link'
+    $sourceLink = Join-Path $temp 'source-link'
+    $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+    New-Item -ItemType $linkType -Path $parentLink -Target (Join-Path $temp 'linked-parent') > $null
+    New-Item -ItemType $linkType -Path $sourceLink -Target $linkedSource > $null
+    Assert-Rejected { Assert-DeletionSparesSourceDir -Target (Join-Path $parentLink 'repo') -ResolvedSourceDir $linkedSource } 'refusing to delete' "$linkType to the source parent bypassed the deletion guard"
+    Assert-Rejected { Assert-DeletionSparesSourceDir -Target $sourceLink -ResolvedSourceDir (Join-Path $temp 'linked-parent/repo') } 'refusing to delete' "$linkType to the source bypassed the deletion guard"
+    Assert-Rejected { Assert-WorkDirOutsideSourceDir -WorkDir (Join-Path $parentLink 'repo/missing/work') -ResolvedSourceDir $linkedSource } 'must not resolve inside' "$linkType to the source parent bypassed the work-dir guard"
+    Assert-Rejected { Assert-WorkDirOutsideSourceDir -WorkDir (Join-Path $sourceLink 'nested-work') -ResolvedSourceDir $linkedSource } 'must not resolve inside' "$linkType to the source bypassed the work-dir guard"
+    Assert-WorkDirOutsideSourceDir -WorkDir (Join-Path $parentLink 'repo-work') -ResolvedSourceDir $linkedSource
+
+    # The checkout holding the script is protected without -SourceDir: running
+    # <parent>/videnoa/scripts/package_dist.ps1 -OutputDir <parent> -Force or
+    # <parent>/repo/scripts/package_dist.ps1 -WorkDir <parent> must not delete it.
+    Assert-Rejected { Assert-DeletionTargetsSpareCheckouts -OutputDir (Join-Path $temp 'script-out') -ProtectedDirs @((Join-Path $temp 'script-out/videnoa')) } 'refusing to delete' 'OutputDir/videnoa equal to the script checkout was accepted'
+    Assert-Rejected { Assert-DeletionTargetsSpareCheckouts -OutputDir (Join-Path $temp 'elsewhere') -WorkDir (Join-Path $temp 'script-work') -ProtectedDirs @($sourceTree, (Join-Path $temp 'script-work/repo')) } 'refusing to delete' 'WorkDir/repo equal to the script checkout was accepted'
+    Assert-DeletionTargetsSpareCheckouts -OutputDir (Join-Path $temp 'elsewhere') -WorkDir (Join-Path $temp 'work') -ProtectedDirs @($sourceTree, $linkedSource)
+
+    $stubDir = Join-Path $temp 'command-stubs'
+    New-Item -ItemType Directory -Path $stubDir -Force > $null
+    foreach ($command in @('git', 'cargo', 'npm', 'protoc')) {
+        if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+            if ($IsWindows) { throw "Missing required command for the packaging guard test: $command" }
+            $stub = Join-Path $stubDir $command
+            Set-Content -LiteralPath $stub -Value "#!/bin/sh`nexit 0"
+            & chmod +x $stub
+        }
+    }
+    $pwshPath = (Get-Process -Id $PID).Path
+    foreach ($case in @(
+            @{ Checkout = (Join-Path $temp 'run-out/videnoa'); Arguments = @('-OutputDir', (Join-Path $temp 'run-out'), '-Force') },
+            @{ Checkout = (Join-Path $temp 'run-work/repo'); Arguments = @('-WorkDir', (Join-Path $temp 'run-work'), '-OutputDir', (Join-Path $temp 'run-work-out')) }
+        )) {
+        $scriptsDir = Join-Path $case.Checkout 'scripts'
+        New-Item -ItemType Directory -Path $scriptsDir -Force > $null
+        Copy-Item -LiteralPath $packageScript, (Join-Path $repoRoot 'scripts/misc_assets.sha256') -Destination $scriptsDir
+        Set-Content -LiteralPath (Join-Path $case.Checkout 'sentinel.txt') -Value 'keep'
+        $previousPath = $env:PATH
+        $previousPreference = $ErrorActionPreference
+        try {
+            $env:PATH = $stubDir + [System.IO.Path]::PathSeparator + $env:PATH
+            $ErrorActionPreference = 'Continue'
+            $output = (& $pwshPath -NoProfile -File (Join-Path $scriptsDir 'package_dist.ps1') -Platform win64 @($case.Arguments) 2>&1 | Out-String)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $env:PATH = $previousPath
+            $ErrorActionPreference = $previousPreference
+        }
+        if ($exitCode -eq 0 -or $output -notmatch 'refusing to delete') {
+            throw "Deleting the script checkout was not rejected ($($case.Arguments -join ' ')): $output"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $case.Checkout 'sentinel.txt') -PathType Leaf)) {
+            throw "The script checkout was deleted ($($case.Arguments -join ' '))"
+        }
+    }
+
     # A configured target triple puts binaries under <target-dir>/<triple>/release.
     $tripleRelease = Join-Path $temp 'custom-target/x86_64-pc-windows-msvc/release'
     $buildMessages = @(
@@ -150,7 +220,7 @@ try {
     catch { $missingRejected = $true }
     if (-not $missingRejected) { throw 'A bin target missing from the Cargo build messages was accepted' }
 
-    Write-Output 'PASS: real prebuilt assets preserved, incomplete assets rejected, distribution build scope, source copy, source deletion guard and Cargo binary resolution validated'
+    Write-Output 'PASS: real prebuilt assets preserved, incomplete assets rejected, distribution build scope, source copy, source and script checkout deletion guards (through links) and Cargo binary resolution validated'
 }
 finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }

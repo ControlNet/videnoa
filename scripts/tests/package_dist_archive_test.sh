@@ -82,8 +82,10 @@ mkdir -p "$test_root/listing-bin"
 cat > "$test_root/listing-bin/7z" <<'EOF'
 #!/usr/bin/env bash
 [[ "$1" == "l" ]] || exit 0
-printf '%s\n' 'Path = videnoa-windows.7z.001' '--' 'Path = videnoa-windows.7z' '----------'
-printf 'Path = %s\n' $PACKAGE_ARCHIVE_MEMBERS
+{
+  printf '%s\n' 'Path = videnoa-windows.7z.001' '--' 'Path = videnoa-windows.7z' '----------'
+  printf 'Path = %s\n' $PACKAGE_ARCHIVE_MEMBERS
+} | if [[ -n "${PACKAGE_ARCHIVE_CRLF:-}" ]]; then sed 's/$/\r/'; else cat; fi
 EOF
 chmod +x "$test_root/listing-bin/7z"
 touch "$test_root/out/videnoa-windows.7z.001"
@@ -93,6 +95,14 @@ PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe videnoa\lib\a.dll' PATH="$t
 if PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe backup\videnoa\a.dll' PATH="$test_root/listing-bin:$PATH" \
   "$archive_helper" verify "$test_root/out/videnoa-windows.7z" 2>/dev/null; then
   fail "Windows backslash member outside videnoa\\ was accepted"
+fi
+# Native 7z.exe output may end lines with CRLF.
+PACKAGE_ARCHIVE_CRLF=1 PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe' PATH="$test_root/listing-bin:$PATH" \
+  "$archive_helper" verify "$test_root/out/videnoa-windows.7z" ||
+  fail "CRLF 7z listing under videnoa\\ was rejected"
+if PACKAGE_ARCHIVE_CRLF=1 PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe extra.txt' PATH="$test_root/listing-bin:$PATH" \
+  "$archive_helper" verify "$test_root/out/videnoa-windows.7z" 2>/dev/null; then
+  fail "CRLF 7z listing with a member outside videnoa\\ was accepted"
 fi
 if PACKAGE_ARCHIVE_MEMBERS='videnoa' PATH="$test_root/listing-bin:$PATH" \
   "$archive_helper" verify "$test_root/out/videnoa-windows.7z" 2>/dev/null; then
@@ -216,4 +226,4 @@ fi
 staging_leftovers=("$test_root"/out/.package-dist-archive-*)
 [[ ! -e "${staging_leftovers[0]}" ]] || fail "archive staging directory was left behind: ${staging_leftovers[*]}"
 
-printf '[package-dist-archive-test] split, single, staged replace, sidecar, anchored layout, resource-safe command, missing-output, missing-create-output, insufficient-space, fatal-create and failed-create preservation contracts passed\n'
+printf '[package-dist-archive-test] split, single, staged replace, sidecar, anchored layout (LF and CRLF), resource-safe command, missing-output, missing-create-output, insufficient-space, fatal-create and failed-create preservation contracts passed\n'

@@ -424,6 +424,18 @@ for (const [workflowPath, job, validate] of [
 	}
 	{
 		const workflow = structuredClone(loadWorkflow(workflowPath));
+		const create = workflow.jobs[job].steps.find((step) => step.run?.includes("7z a"));
+		const finallyIndex = create.run.lastIndexOf("finally {");
+		assert.ok(finallyIndex > 0, `${job}: missing staging cleanup`);
+		create.run = `${create.run.slice(0, finallyIndex)}finally {\n}\nRemove-Item -LiteralPath $stageDir -Recurse -Force\n`;
+		expectContractFailure(
+			`${job} leaves the staging directory behind when 7z fails`,
+			() => validate(workflow),
+			new RegExp(`${job}: the 7z archive step must remove the staging directory in a finally block`),
+		);
+	}
+	{
+		const workflow = structuredClone(loadWorkflow(workflowPath));
 		const verify = workflow.jobs[job].steps.find((step) => step.run?.includes("$firstVolume"));
 		assert.ok(verify, `${job}: missing archive verification step`);
 		const memberCheck = verify.run.indexOf("# Members follow");

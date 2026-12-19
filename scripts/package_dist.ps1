@@ -490,6 +490,56 @@ function Copy-DirectoryContents {
     }
 }
 
+# Returns the full path a symlink or junction points at, or $null for anything else.
+function Get-LinkTargetPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSObject.Methods['ResolveLinkTarget']) {
+        $target = $item.ResolveLinkTarget($true)
+        if ($null -eq $target) { return $null }
+        return $target.FullName
+    }
+    # Windows PowerShell 5.1 (.NET Framework) has no ResolveLinkTarget.
+    if (-not $item.PSObject.Properties['LinkType'] -or -not $item.LinkType) { return $null }
+    $target = @($item.Target)[0]
+    if ([string]::IsNullOrEmpty($target)) { return $null }
+    if (-not [System.IO.Path]::IsPathRooted($target)) {
+        $target = Join-Path -Path (Split-Path -Parent $Path) -ChildPath $target
+    }
+    return [System.IO.Path]::GetFullPath($target)
+}
+
+# Resolves every symlink or junction along an existing path, segment by segment.
+function Get-PhysicalPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$Depth = 0
+    )
+
+    if ($Depth -gt 32) {
+        Fail "too many levels of symbolic links or junctions: $Path"
+    }
+    $root = [System.IO.Path]::GetPathRoot($Path)
+    $parts = @($Path.Substring($root.Length).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+    $current = $root
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $current = Join-Path -Path $current -ChildPath $parts[$i]
+        $target = Get-LinkTargetPath -Path $current
+        if ($null -ne $target) {
+            foreach ($rest in @($parts | Select-Object -Skip ($i + 1))) {
+                $target = Join-Path -Path $target -ChildPath $rest
+            }
+            return Get-PhysicalPath -Path $target -Depth ($Depth + 1)
+        }
+    }
+    return $current
+}
+
+# Like resolve_path_for_containment in package_dist.sh: links in the existing
+# part of the path are resolved so a symlink or NTFS junction cannot hide that
+# a path is inside, or contains, a checkout. Windows resolves '..' textually,
+# which GetFullPath already does.
 function Get-NormalizedFullPath {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -500,8 +550,20 @@ function Get-NormalizedFullPath {
         Join-Path -Path (Get-Location).Path -ChildPath $Path
     }
     $fullPath = [System.IO.Path]::GetFullPath($inputPath)
-    $normalized = $fullPath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
-    if ([string]::IsNullOrEmpty($normalized)) { return $fullPath }
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    $existing = $fullPath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if ($existing.Length -lt $root.Length) { $existing = $root }
+    $missing = @()
+    while ($existing -ne $root -and -not (Test-Path -LiteralPath $existing)) {
+        $missing = @([System.IO.Path]::GetFileName($existing)) + $missing
+        $existing = [System.IO.Path]::GetDirectoryName($existing)
+    }
+    $resolved = Get-PhysicalPath -Path $existing
+    foreach ($part in $missing) {
+        $resolved = Join-Path -Path $resolved -ChildPath $part
+    }
+    $normalized = $resolved.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if ([string]::IsNullOrEmpty($normalized)) { return $resolved }
     return $normalized
 }
 
@@ -540,7 +602,8 @@ function Assert-WorkDirOutsideSourceDir {
     }
 }
 
-# Remove-Item -Recurse on a path that is, or contains, the -SourceDir checkout would delete it.
+# Remove-Item -Recurse on a path that is, or contains, a checkout (-SourceDir
+# or the one holding this script) would delete it.
 function Assert-DeletionSparesSourceDir {
     param(
         [Parameter(Mandatory = $true)][string]$Target,
@@ -550,7 +613,24 @@ function Assert-DeletionSparesSourceDir {
     $normSource = Get-NormalizedFullPath -Path $ResolvedSourceDir
     $normTarget = Get-NormalizedFullPath -Path $Target
     if ([string]::Equals($normTarget, $normSource, (Get-PathComparison)) -or (Test-PathInside -Path $normSource -Parent $normTarget)) {
-        Fail ("refusing to delete {0}: it is or contains -SourceDir (resolved: {1}, source: {2})" -f $Target, $normTarget, $normSource)
+        Fail ("refusing to delete {0}: it is or contains the checkout {1} (resolved: {2})" -f $Target, $normSource, $normTarget)
+    }
+}
+
+# The bundle directory and -WorkDir/repo are deleted with -Recurse; neither may
+# be, or contain, a protected checkout.
+function Assert-DeletionTargetsSpareCheckouts {
+    param(
+        [Parameter(Mandatory = $true)][string]$OutputDir,
+        [string]$WorkDir = '',
+        [Parameter(Mandatory = $true)][string[]]$ProtectedDirs
+    )
+
+    foreach ($protectedDir in $ProtectedDirs) {
+        Assert-DeletionSparesSourceDir -Target (Join-Path $OutputDir 'videnoa') -ResolvedSourceDir $protectedDir
+        if (-not [string]::IsNullOrWhiteSpace($WorkDir)) {
+            Assert-DeletionSparesSourceDir -Target (Join-Path $WorkDir 'repo') -ResolvedSourceDir $protectedDir
+        }
     }
 }
 
@@ -746,10 +826,13 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
 
     if (-not [string]::IsNullOrWhiteSpace($WorkDir)) {
         Assert-WorkDirOutsideSourceDir -WorkDir $WorkDir -ResolvedSourceDir $resolvedSourceDir
-        Assert-DeletionSparesSourceDir -Target (Join-Path $WorkDir 'repo') -ResolvedSourceDir $resolvedSourceDir
     }
-    Assert-DeletionSparesSourceDir -Target (Join-Path $OutputDir 'videnoa') -ResolvedSourceDir $resolvedSourceDir
 }
+
+# The checkout holding this script is protected even without -SourceDir.
+$protectedCheckouts = @(Split-Path -Parent $PSScriptRoot)
+if ($null -ne $resolvedSourceDir) { $protectedCheckouts += $resolvedSourceDir }
+Assert-DeletionTargetsSpareCheckouts -OutputDir $OutputDir -WorkDir $WorkDir -ProtectedDirs $protectedCheckouts
 
 if (-not (Test-Path -LiteralPath $OutputDir -PathType Container)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null

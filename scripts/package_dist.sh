@@ -381,7 +381,8 @@ assert_work_dir_outside_source_dir() {
   fi
 }
 
-# rm -rf of a path that is, or contains, the --source-dir checkout would delete it.
+# rm -rf of a path that is, or contains, a checkout (--source-dir or the one
+# holding this script) would delete it.
 assert_deletion_spares_source_dir() {
   local target="$1"
   local resolved_source="$2"
@@ -389,7 +390,7 @@ assert_deletion_spares_source_dir() {
   resolved_target="$(resolve_path_for_containment "$target")"
 
   if [[ "$resolved_target" == "/" || "$resolved_target" == "$resolved_source" || "$resolved_source" == "$resolved_target/"* ]]; then
-    die "refusing to delete $target: it is or contains --source-dir (resolved: $resolved_target, source: $resolved_source)"
+    die "refusing to delete $target: it is or contains the checkout $resolved_source (resolved: $resolved_target)"
   fi
 }
 
@@ -474,7 +475,9 @@ require_cmd mktemp
 require_cmd sha256sum
 require_cmd tar
 
-readonly MISC_DIGESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/misc_assets.sha256"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_REPO_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd -P)"
+readonly MISC_DIGESTS="$SCRIPT_DIR/misc_assets.sha256"
 [[ -f "$MISC_DIGESTS" ]] || die "missing pinned asset digests: $MISC_DIGESTS"
 
 if [[ "$PLATFORM" == "auto" ]]; then
@@ -516,12 +519,12 @@ if [[ -n "$SOURCE_DIR" ]]; then
 fi
 
 BUNDLE_DIR="$OUTPUT_DIR/videnoa"
-if [[ -n "$local_source" ]]; then
-  assert_deletion_spares_source_dir "$BUNDLE_DIR" "$local_source"
+for protected_checkout in "$SCRIPT_REPO_DIR" ${local_source:+"$local_source"}; do
+  assert_deletion_spares_source_dir "$BUNDLE_DIR" "$protected_checkout"
   if [[ -n "$WORK_DIR" ]]; then
-    assert_deletion_spares_source_dir "$WORK_DIR/repo" "$local_source"
+    assert_deletion_spares_source_dir "$WORK_DIR/repo" "$protected_checkout"
   fi
-fi
+done
 
 mkdir -p "$OUTPUT_DIR"
 
