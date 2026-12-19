@@ -533,4 +533,38 @@ describe("Workers page", () => {
     expect(within(dialog).getByLabelText("Worker name")).toHaveValue("render-west")
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
+
+  it("does not take focus back when a dismissed form's save finishes after focus moved on", async () => {
+    // Given: an Add Worker save whose POST stays pending.
+    let finishPost!: (response: Response) => void
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "POST") return new Promise<Response>((resolve) => { finishPost = resolve })
+        return Response.json({ items: [], total: 0 })
+      },
+      onUnauthorized: () => undefined,
+    })
+    render(<><WorkersPage apiClient={apiClient} /><button type="button">Elsewhere</button></>)
+    fireEvent.click(screen.getByRole("button", { name: "Add Worker" }))
+    fireEvent.change(screen.getByLabelText("Worker name"), { target: { value: "render-east" } })
+    fireEvent.change(screen.getByLabelText("Worker API URL"), { target: { value: "https://worker.example/api/" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save Worker" }))
+    await waitFor(() => expect(finishPost).toBeTypeOf("function"))
+
+    // When: the operator dismisses it with Escape, moves on, and the POST then succeeds.
+    fireEvent(screen.getByRole("dialog", { name: "Add Worker" }), new Event("cancel", { cancelable: true }))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" })
+    elsewhere.focus()
+    await act(async () => {
+      finishPost(Response.json(createdWorker))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    // Then: focus stays where the operator put it.
+    expect(elsewhere).toHaveFocus()
+  })
 })

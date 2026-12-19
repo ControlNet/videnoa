@@ -100,3 +100,18 @@ it('clears a field error once that field is edited', async () => {
 
   expect(screen.queryByText('Enter a worker name.')).not.toBeInTheDocument()
 })
+
+it('does not send a second save while one is in flight', async () => {
+  // Given: a form whose earlier save is still pending.
+  const onUpdate = vi.fn().mockResolvedValue(false)
+  render(<WorkerFormDialog worker={worker} open submitting actionError={null} onClose={vi.fn()} onCreate={vi.fn()} onUpdate={onUpdate} />)
+
+  // When: the operator presses Enter in a field, which submits the form.
+  const form = screen.getByLabelText('Worker name').closest('form')
+  if (form === null) throw new Error('form missing')
+  fireEvent.submit(form)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  // Then: no second save is sent.
+  expect(onUpdate).not.toHaveBeenCalled()
+})

@@ -22,8 +22,8 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   const confirmedDeleteFocusRef = useRef<"add" | "trigger" | null>(null)
   const [confirmedDeleteGeneration, setConfirmedDeleteGeneration] = useState(0)
   const [formOpen, setFormOpen] = useState(false)
-  // Counts form openings, so a save from a dismissed form can tell that a new
-  // form has opened since and must not close it or show its error there.
+  // Counts form openings and closings, so a save from a dismissed form can
+  // tell that its form is gone and must not close a newer one or take focus.
   const formOpenCycleRef = useRef(0)
   const [editingWorker, setEditingWorker] = useState<Worker | null>(null)
   const [deletingWorker, setDeletingWorker] = useState<Worker | null>(null)
@@ -75,12 +75,11 @@ export function WorkersPage({ apiClient }: WorkersPageProps) {
   async function saveFromCurrentForm(save: () => Promise<boolean>): Promise<boolean> {
     const cycle = formOpenCycleRef.current
     const saved = await save()
-    if (cycle === formOpenCycleRef.current) return saved
-    data.clearActionError()
-    return false
+    return cycle === formOpenCycleRef.current && saved
   }
 
   function closeForm(): void {
+    formOpenCycleRef.current += 1
     setFormOpen(false)
     setEditingWorker(null)
     queueMicrotask(() => formButtonRef.current?.focus())

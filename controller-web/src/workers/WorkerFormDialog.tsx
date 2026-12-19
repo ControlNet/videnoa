@@ -71,6 +71,8 @@ export function WorkerFormDialog(props: WorkerFormDialogProps) {
   }
 
   async function submit(): Promise<void> {
+    // Enter in a field submits the form even while the Save button is disabled.
+    if (props.submitting) return
     const raw = {
       name: fields.name,
       ...(fields.transport === "iroh" ? { transport: "iroh" as const, endpoint_id: fields.apiUrl.trim() } : { api_url: fields.apiUrl }),

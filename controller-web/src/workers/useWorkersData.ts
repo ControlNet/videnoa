@@ -63,6 +63,9 @@ export function useWorkersData(apiClient: ApiClient): WorkersData {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<ApiClientError | null>(null)
+  // Advanced by every clear, so a request that was in flight across one does
+  // not show its error to whatever form or action cleared it.
+  const actionErrorSequence = useRef(0)
   const [mutating, setMutating] = useState(false)
   const [retryGeneration, setRetryGeneration] = useState(0)
 
@@ -178,16 +181,22 @@ export function useWorkersData(apiClient: ApiClient): WorkersData {
     queueMicrotask(() => setRetryGeneration((generation) => generation + 1))
   }, [taskUpdate.generation, taskUpdate.task])
 
+  function clearActionError(): void {
+    actionErrorSequence.current += 1
+    setActionError(null)
+  }
+
   async function mutate(request: () => Promise<unknown>): Promise<boolean> {
     setMutating(true)
     setActionError(null)
+    const sequence = actionErrorSequence.current
     try {
       await request()
       setRetryGeneration((generation) => generation + 1)
       return true
     } catch (reason) {
       if (!(reason instanceof ApiClientError)) throw reason
-      setActionError(reason)
+      if (sequence === actionErrorSequence.current) setActionError(reason)
       if (reason.code === "conflict") setRetryGeneration((generation) => generation + 1)
       return false
     } finally {
@@ -202,7 +211,7 @@ export function useWorkersData(apiClient: ApiClient): WorkersData {
     actionError,
     mutating,
     retry: () => setRetryGeneration((generation) => generation + 1),
-    clearActionError: () => setActionError(null),
+    clearActionError,
     createWorker: (request) => mutate(() => apiClient.request("api/workers", { method: "POST", json: request, schema: workerSchema })),
     updateWorker: (worker, request) => mutate(() => apiClient.request(`api/workers/${worker.id}`, { method: "PUT", json: request, schema: workerSchema })),
     setEnabled: (worker, enabled) => mutate(() => apiClient.request(`api/workers/${worker.id}/${enabled ? "enable" : "disable"}`, {

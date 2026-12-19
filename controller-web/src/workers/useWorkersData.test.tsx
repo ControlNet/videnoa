@@ -117,6 +117,36 @@ describe("worker deltas", () => {
 })
 
 describe("worker data requests", () => {
+  it("drops the error of a save whose form was cleared while it was in flight", async () => {
+    // Given: a create request that stays pending.
+    let failCreate!: (response: Response) => void
+    const apiClient = createApiClient({
+      fetcher: async (input, init) => {
+        const request = new Request(input, init)
+        if (request.method === "POST") return new Promise<Response>((resolve) => { failCreate = resolve })
+        return Response.json({ items: [], total: 0 })
+      },
+      onUnauthorized: vi.fn(),
+    })
+    const { result } = renderHook(() => useWorkersData(apiClient))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    let created!: Promise<boolean>
+    act(() => {
+      created = result.current.createWorker({ name: "render-east", api_url: "https://worker.example/api/", enabled: true, compute_slots: 1 })
+    })
+    await waitFor(() => expect(failCreate).toBeTypeOf("function"))
+
+    // When: a new form clears the errors, then the old request fails.
+    act(() => result.current.clearActionError())
+    await act(async () => {
+      failCreate(Response.json({ error: { code: "invalid_request", message: "name is taken", retryable: false } }, { status: 400 }))
+      await created
+    })
+
+    // Then: its error is not shown in place of the new form's.
+    expect(result.current.actionError).toBeNull()
+  })
+
   it("refetches authoritative workers after a stale mutation", async () => {
     // Given: one loaded worker whose disable request conflicts.
     const requests: Request[] = []
