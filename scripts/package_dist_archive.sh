@@ -55,14 +55,43 @@ create_archive() {
   fi
   printf '[package-dist-archive] bundle=%s KiB required=%s KiB available=%s KiB\n' "$bundle_kb" "$required_kb" "$available_kb"
 
-  rm -f "$archive_path" "$archive_path".*
+  # Build and test in a staging directory beside the archive, then replace only
+  # the previous archive and its numbered volumes. A failed build keeps the old
+  # archive, and sidecars such as <archive>.asc are never touched.
+  ARCHIVE_STAGING_DIR="$(mktemp -d "$archive_dir/.package-dist-archive-XXXXXX")"
+  trap 'rm -rf "$ARCHIVE_STAGING_DIR"' EXIT
+  local archive_name
+  archive_name="$(basename "$archive_path")"
+  local staged_archive="$ARCHIVE_STAGING_DIR/$archive_name"
   (
     cd "$dist_root"
-    7z a -t7z "${compression_args[@]}" "-v${volume_size}" "$archive_path" videnoa
+    7z a -t7z "${compression_args[@]}" "-v${volume_size}" "$staged_archive" videnoa
   )
-  if [[ ! -f "$archive_path.001" && ! -f "$archive_path" ]]; then
-    die "Missing archive output: $archive_path(.001)"
-  fi
+  local staged_input="$staged_archive.001"
+  [[ -f "$staged_input" ]] || staged_input="$staged_archive"
+  [[ -f "$staged_input" ]] || die "Missing archive output: $archive_path(.001)"
+  7z t "$staged_input" >/dev/null
+
+  local old_file
+  for old_file in "$archive_path" "$archive_path".*; do
+    if [[ "$old_file" == "$archive_path" || "${old_file#"$archive_path".}" =~ ^[0-9]{3,}$ ]]; then
+      rm -f -- "$old_file"
+    fi
+  done
+  mv -- "$ARCHIVE_STAGING_DIR"/* "$archive_dir"/
+}
+
+# Every member must sit under the single videnoa/ root (Windows 7-Zip prints
+# backslashes); members follow the 10-dash separator in `7z l -slt` output.
+validate_archive_layout() {
+  awk '
+    $0 == "----------" { members = 1; next }
+    members && sub(/^Path = /, "") {
+      if ($0 != "videnoa" && $0 !~ /^videnoa[\/\\]/) { printf "unexpected archive member outside videnoa/: %s\n", $0 > "/dev/stderr"; bad = 1 }
+      if ($0 ~ /^videnoa[\/\\]./) inside = 1
+    }
+    END { exit (bad || !inside) }
+  '
 }
 
 verify_archive() {
@@ -79,7 +108,10 @@ verify_archive() {
   fi
 
   7z t "$archive_input" >/dev/null
-  7z l "$archive_input" | grep -E 'videnoa[/\\]' >/dev/null || die "Archive root layout validation failed: missing videnoa/ root"
+  local listing
+  listing="$(7z l -slt "$archive_input")"
+  validate_archive_layout <<<"$listing" \
+    || die "Archive root layout validation failed: every member must be under a single videnoa/ root"
 }
 
 main() {

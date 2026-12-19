@@ -45,6 +45,60 @@ if "$archive_helper" create "$test_root/dist" "$test_root/out/invalid.7z" 1k inv
   fail "invalid compression level unexpectedly succeeded"
 fi
 
+# Only the archive and its numbered volumes are replaced; sidecars survive and
+# a stale volume from an earlier, larger archive is removed.
+sidecar_archive="$test_root/out/videnoa-sidecar.7z"
+printf 'signature\n' > "$sidecar_archive.asc"
+printf 'backup\n' > "$sidecar_archive.backup"
+printf 'stale volume\n' > "$sidecar_archive.999"
+printf 'old single archive\n' > "$sidecar_archive"
+"$archive_helper" create "$test_root/dist" "$sidecar_archive" 1k 0
+require_file "$sidecar_archive.001"
+grep -Fxq 'signature' "$sidecar_archive.asc" || fail "archive creation deleted the .asc sidecar"
+grep -Fxq 'backup' "$sidecar_archive.backup" || fail "archive creation deleted the .backup sidecar"
+[[ ! -e "$sidecar_archive.999" ]] || fail "archive creation kept a stale numbered volume"
+[[ ! -e "$sidecar_archive" ]] || fail "archive creation kept the previous unsplit archive"
+"$archive_helper" verify "$sidecar_archive"
+
+# The layout check rejects members outside a single videnoa/ root.
+mkdir -p "$test_root/layout/backup/videnoa" "$test_root/layout/videnoa" "$test_root/layout/videnoa-old"
+printf 'x\n' > "$test_root/layout/backup/videnoa/file.txt"
+printf 'x\n' > "$test_root/layout/videnoa/file.txt"
+printf 'x\n' > "$test_root/layout/extra.txt"
+printf 'x\n' > "$test_root/layout/videnoa-old/file.txt"
+for bad_layout in "backup" "videnoa extra.txt" "videnoa videnoa-old"; do
+  bad_archive="$test_root/out/bad-layout-${bad_layout// /-}.7z"
+  # shellcheck disable=SC2086 # each case lists several top-level members
+  (cd "$test_root/layout" && 7z a -t7z "$bad_archive" $bad_layout >/dev/null)
+  if "$archive_helper" verify "$bad_archive" >"$test_root/bad-layout.stdout" 2>"$test_root/bad-layout.stderr"; then
+    fail "archive with top-level members '$bad_layout' passed layout verification"
+  fi
+  grep -Fq 'Archive root layout validation failed' "$test_root/bad-layout.stderr" ||
+    fail "layout failure for '$bad_layout' was not explicit"
+done
+
+# Windows 7-Zip lists members with backslashes.
+mkdir -p "$test_root/listing-bin"
+cat > "$test_root/listing-bin/7z" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == "l" ]] || exit 0
+printf '%s\n' 'Path = videnoa-windows.7z.001' '--' 'Path = videnoa-windows.7z' '----------'
+printf 'Path = %s\n' $PACKAGE_ARCHIVE_MEMBERS
+EOF
+chmod +x "$test_root/listing-bin/7z"
+touch "$test_root/out/videnoa-windows.7z.001"
+PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe videnoa\lib\a.dll' PATH="$test_root/listing-bin:$PATH" \
+  "$archive_helper" verify "$test_root/out/videnoa-windows.7z" ||
+  fail "Windows backslash member paths under videnoa\\ were rejected"
+if PACKAGE_ARCHIVE_MEMBERS='videnoa videnoa\videnoa.exe backup\videnoa\a.dll' PATH="$test_root/listing-bin:$PATH" \
+  "$archive_helper" verify "$test_root/out/videnoa-windows.7z" 2>/dev/null; then
+  fail "Windows backslash member outside videnoa\\ was accepted"
+fi
+if PACKAGE_ARCHIVE_MEMBERS='videnoa' PATH="$test_root/listing-bin:$PATH" \
+  "$archive_helper" verify "$test_root/out/videnoa-windows.7z" 2>/dev/null; then
+  fail "archive with an empty videnoa root was accepted"
+fi
+
 single_archive="$test_root/out/videnoa-linux64-single.7z"
 (
   cd "$test_root/dist"
@@ -56,6 +110,7 @@ require_file "$single_archive"
 mkdir -p "$test_root/command-bin"
 cat > "$test_root/command-bin/7z" <<'EOF'
 #!/usr/bin/env bash
+[[ "$1" == "a" ]] || exit 0
 printf '%s\n' "$@" > "$PACKAGE_ARCHIVE_7Z_ARGS"
 args=("$@")
 archive_index=$((${#args[@]} - 2))
@@ -74,12 +129,18 @@ expected_resource_args=(
   -md=16m
   -mmt=1
   -v2000m
-  "$resource_archive"
+  STAGED_ARCHIVE
   videnoa
 )
 mapfile -t actual_resource_args < "$resource_args"
+staged_resource_archive="${actual_resource_args[6]}"
+actual_resource_args[6]=STAGED_ARCHIVE
 [[ "${actual_resource_args[*]}" == "${expected_resource_args[*]}" ]] ||
   fail "archive creation did not use the exact bounded p7zip settings"
+[[ "$(dirname "$(dirname "$staged_resource_archive")")" == "$test_root/out" &&
+  "$(basename "$staged_resource_archive")" == "resource-safe.7z" ]] ||
+  fail "archive was not built in a staging directory beside the output: $staged_resource_archive"
+require_file "$resource_archive.001"
 
 if "$archive_helper" verify "$test_root/out/missing.7z" >"$test_root/missing.stdout" 2>"$test_root/missing.stderr"; then
   fail "missing archive verification unexpectedly succeeded"
@@ -130,4 +191,29 @@ PATH="$test_root/fake-bin:$PATH" "$archive_helper" create "$test_root/dist" "$te
 [[ "$fatal_status" -eq 2 ]] || fail "7z fatal exit 2 changed to status $fatal_status"
 grep -Fq 'E_FAIL' "$test_root/fatal.stderr" || fail "7z fatal diagnostics were not preserved"
 
-printf '[package-dist-archive-test] split, single, resource-safe command, missing-output, missing-create-output, insufficient-space, and fatal-create contracts passed\n'
+# A failed compression or integrity test leaves the previous archive in place.
+previous_volumes="$(cd "$test_root/out" && sha256sum "$(basename "$stored_archive")".*)"
+if PATH="$test_root/fake-bin:$PATH" "$archive_helper" create "$test_root/dist" "$stored_archive" 1k 0 >/dev/null 2>&1; then
+  fail "failed compression unexpectedly succeeded"
+fi
+cat > "$test_root/fake-bin/7z" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "a" ]]; then
+  args=("$@")
+  touch "${args[$((${#args[@]} - 2))]}.001"
+  exit 0
+fi
+printf 'ERROR: Data Error\n' >&2
+exit 2
+EOF
+chmod +x "$test_root/fake-bin/7z"
+if PATH="$test_root/fake-bin:$PATH" "$archive_helper" create "$test_root/dist" "$stored_archive" 1k 0 >/dev/null 2>&1; then
+  fail "archive that failed 7z t unexpectedly replaced the previous archive"
+fi
+[[ "$(cd "$test_root/out" && sha256sum "$(basename "$stored_archive")".*)" == "$previous_volumes" ]] ||
+  fail "failed archive creation changed the previous archive volumes"
+"$archive_helper" verify "$stored_archive"
+staging_leftovers=("$test_root"/out/.package-dist-archive-*)
+[[ ! -e "${staging_leftovers[0]}" ]] || fail "archive staging directory was left behind: ${staging_leftovers[*]}"
+
+printf '[package-dist-archive-test] split, single, staged replace, sidecar, anchored layout, resource-safe command, missing-output, missing-create-output, insufficient-space, fatal-create and failed-create preservation contracts passed\n'

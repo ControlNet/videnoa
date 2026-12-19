@@ -164,6 +164,13 @@ function Test-MediaTools([string]$Dir) {
     Write-Log "verified media tools in $Dir"
 }
 
+# A reused -WorkDir keeps the previous run's extraction, staging and round-trip
+# output; start each of those directories empty.
+function Reset-Directory([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
+    New-Item -ItemType Directory -Path $Path | Out-Null
+}
+
 function New-MediaToolsBundle {
     if (-not $IsWindows) { Fail '-Build assembles the Windows bundle and must run on Windows' }
     if (-not $OutputDir) { Fail '-OutputDir is required with -Build' }
@@ -184,6 +191,8 @@ function New-MediaToolsBundle {
 
     $ffmpegDir = Join-Path $work 'ffmpeg'
     $mkvtoolnixDir = Join-Path $work 'mkvtoolnix'
+    Reset-Directory $ffmpegDir
+    Reset-Directory $mkvtoolnixDir
     Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $ffmpegDir
     Expand-Archive -LiteralPath $mkvtoolnixZip -DestinationPath $mkvtoolnixDir
     $ffmpegRoot = Join-Path $ffmpegDir ([IO.Path]::GetFileNameWithoutExtension($FfmpegAsset))
@@ -196,7 +205,8 @@ function New-MediaToolsBundle {
 
     $stage = Join-Path $work 'stage'
     $bin = Join-Path $stage 'bin'
-    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    Reset-Directory $stage
+    New-Item -ItemType Directory -Path $bin | Out-Null
     Copy-Item -LiteralPath (Join-Path $ffmpegRoot 'bin/ffmpeg.exe'), (Join-Path $ffmpegRoot 'bin/ffprobe.exe') -Destination $bin
     Copy-Item -LiteralPath (Join-Path $ffmpegRoot 'LICENSE.txt') -Destination (Join-Path $bin 'FFMPEG-LICENSE.txt')
     Copy-Item -LiteralPath $mkvtoolnixTools -Destination $bin
@@ -219,8 +229,8 @@ function New-MediaToolsBundle {
         '  MKVToolNix, GPL-2.0. License: MKVTOOLNIX-LICENSE.txt. Project: https://mkvtoolnix.download/'
     ) | Set-Content -LiteralPath (Join-Path $bin 'README-windows-tools.txt') -Encoding utf8
 
-    # Skip a SHA256SUMS left in a reused -WorkDir, and write LF line endings so sha256sum -c accepts the file.
-    $sums = Get-ChildItem -LiteralPath $bin -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name | ForEach-Object {
+    # Write LF line endings so sha256sum -c accepts the file.
+    $sums = Get-ChildItem -LiteralPath $bin -File | Sort-Object Name | ForEach-Object {
         "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
     }
     Set-Content -LiteralPath (Join-Path $bin 'SHA256SUMS') -Value (($sums -join "`n") + "`n") -NoNewline -Encoding ascii
@@ -236,6 +246,7 @@ function New-MediaToolsBundle {
 
     # Round-trip: the packaged archive must extract to bin/ and verify again.
     $roundTrip = Join-Path $work 'roundtrip'
+    Reset-Directory $roundTrip
     Expand-Archive -LiteralPath $zip -DestinationPath $roundTrip
     Test-MediaTools (Join-Path $roundTrip 'bin')
 

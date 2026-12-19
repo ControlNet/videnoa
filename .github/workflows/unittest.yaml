@@ -454,15 +454,19 @@ jobs:
         run: |
           $distRoot = Join-Path $env:RUNNER_TEMP 'dist-win64'
           $bundleDir = Join-Path $distRoot 'videnoa'
-          $archivePath = Join-Path $env:RUNNER_TEMP $env:ARCHIVE_NAME
           if (-not (Test-Path $bundleDir -PathType Container)) {
             throw "Expected bundle directory not found: $bundleDir"
           }
-          Get-ChildItem -Path "$archivePath*" -ErrorAction SilentlyContinue | Remove-Item -Force
+          # Build and test in a staging directory, then replace only the previous
+          # archive and its numbered volumes: a failed build keeps the old archive
+          # and sidecar files are never deleted.
+          $stageDir = Join-Path $env:RUNNER_TEMP ('archive-stage-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+          $stagedArchive = Join-Path $stageDir $env:ARCHIVE_NAME
           Push-Location $distRoot
           try {
             # Smoke tests exercise the full payload without release compression cost.
-            7z a -t7z -mx=0 -v2000m $archivePath 'videnoa'
+            7z a -t7z -mx=0 -v2000m $stagedArchive 'videnoa'
             if ($LASTEXITCODE -ne 0) {
               throw 'Failed to create Windows smoke archive'
             }
@@ -470,6 +474,14 @@ jobs:
           finally {
             Pop-Location
           }
+          7z t "$stagedArchive.001"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Staged archive failed integrity check: $stagedArchive.001"
+          }
+          $volumePattern = '^' + [regex]::Escape($env:ARCHIVE_NAME) + '(\.[0-9]{3,})?$'
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -File | Where-Object { $_.Name -match $volumePattern } | Remove-Item -Force
+          Get-ChildItem -LiteralPath $stageDir -File | Move-Item -Destination $env:RUNNER_TEMP
+          Remove-Item -LiteralPath $stageDir -Recurse -Force
       - name: Verify archive layout and split volumes
         shell: pwsh
         run: |
@@ -487,12 +499,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Archive integrity validation failed: $firstVolume"
           }
-          $listing = 7z l $firstVolume
+          $listing = 7z l -slt $firstVolume
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to inspect archive listing for $firstVolume"
           }
-          if (-not ($listing -match 'videnoa[/\\]')) {
-            throw "Archive root layout validation failed: missing videnoa/ root"
+          # Members follow the 10-dash separator; each must sit under the single videnoa\ root.
+          $separator = [array]::IndexOf($listing, '----------')
+          if ($separator -lt 0) {
+            throw "Archive listing has no member section: $firstVolume"
+          }
+          $members = @($listing | Select-Object -Skip ($separator + 1) | Where-Object { $_.StartsWith('Path = ') } | ForEach-Object { $_.Substring(7) })
+          $outside = @($members | Where-Object { $_ -ne 'videnoa' -and $_ -notmatch '^videnoa[/\\]' })
+          if ($outside.Count -gt 0) {
+            throw "Archive root layout validation failed: members outside videnoa/: $($outside -join ', ')"
+          }
+          if (-not ($members | Where-Object { $_ -match '^videnoa[/\\].' })) {
+            throw 'Archive root layout validation failed: missing videnoa/ root'
           }
 
   docker-build-smoke:

@@ -6,6 +6,7 @@ import {
 	requireValue,
 	validateGraph,
 	validateJobHygiene,
+	validateWindowsArchiveSteps,
 } from "./common.mjs";
 
 const releaseVersion = `${String.fromCharCode(36)}{RELEASE_VERSION}`;
@@ -158,19 +159,7 @@ export function validateReleaseWorkflow(workflow) {
 		const verifyIndex = steps.findIndex((step) => step.run?.includes("scripts/media_tools.ps1 -Verify"));
 		requireValue(packageIndex >= 0 && verifyIndex > packageIndex, `${name}: must verify the bundled media tools after packaging`);
 	}
-	const archive = jobs["package-win64"].steps.find((step) => step.run?.includes("7z a"));
-	requireValue(archive?.run.includes("$LASTEXITCODE"), "package-win64: the 7z archive step must check $LASTEXITCODE");
-	const winArchiveVerify = jobs["package-win64"].steps.find(
-		(step) => step.name === "Validate archive root layout",
-	);
-	const testPos = winArchiveVerify?.run?.indexOf("7z t $firstVolume") ?? -1;
-	const listPos = winArchiveVerify?.run?.indexOf("7z l $firstVolume") ?? -1;
-	requireValue(
-		testPos >= 0 &&
-			listPos > testPos &&
-			winArchiveVerify.run.slice(testPos, listPos).includes("$LASTEXITCODE"),
-		"package-win64: Validate archive root layout must run 7z t $firstVolume and check $LASTEXITCODE before listing",
-	);
+	validateWindowsArchiveSteps(jobs["package-win64"], "package-win64");
 	const winDeps = jobs["package-win64"].steps.find(
 		(step) => step.name === "Install dependencies",
 	);

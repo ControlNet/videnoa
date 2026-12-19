@@ -98,6 +98,44 @@ export function validateJobHygiene(jobs, workflowName) {
 	}
 }
 
+/**
+ * Windows archive steps build and test the archive in a staging directory,
+ * replace only the archive and its numbered volumes, and require every
+ * `7z l -slt` member to sit under the single videnoa/ root.
+ */
+export function validateWindowsArchiveSteps(job, jobName) {
+	const steps = job.steps ?? [];
+	const create = steps.find((step) => step.run?.includes("7z a"));
+	requireValue(
+		create?.run.includes("$LASTEXITCODE"),
+		`${jobName}: the 7z archive step must check $LASTEXITCODE`,
+	);
+	requireValue(
+		create.run.includes("7z a -t7z") &&
+			create.run.includes("$stagedArchive 'videnoa'") &&
+			create.run.includes('7z t "$stagedArchive.001"') &&
+			create.run.includes("(\\.[0-9]{3,})?$") &&
+			!create.run.includes('"$archivePath*"'),
+		`${jobName}: the 7z archive step must build and test in a staging directory and replace only the archive and its numbered volumes`,
+	);
+	const verify = steps.find((step) => step.run?.includes("$firstVolume"));
+	const run = verify?.run ?? "";
+	const testPos = run.indexOf("7z t $firstVolume");
+	const listPos = run.indexOf("7z l -slt $firstVolume");
+	requireValue(
+		testPos >= 0 &&
+			listPos > testPos &&
+			run.slice(testPos, listPos).includes("$LASTEXITCODE"),
+		`${jobName}: archive verification must run 7z t $firstVolume and check $LASTEXITCODE before 7z l -slt $firstVolume`,
+	);
+	requireValue(
+		run.includes("'----------'") &&
+			run.includes("-notmatch '^videnoa[/\\\\]'") &&
+			!run.includes("-match 'videnoa["),
+		`${jobName}: archive verification must require every 7z l -slt member under the videnoa/ root`,
+	);
+}
+
 export function validateGraph(jobs, workflowName) {
 	for (const [jobName, job] of Object.entries(jobs)) {
 		for (const dependency of asList(job.needs)) {

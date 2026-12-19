@@ -186,4 +186,61 @@ do
   fi
 done
 
-printf '[package_dist_source_copy_test] work-dir containment and source copy exclusions: PASS\n'
+# 5. A deletion target (work-dir/repo or output-dir/videnoa) that is, or contains,
+#    --source-dir must be rejected before anything is removed.
+make_checkout() {
+  mkdir -p "$1"
+  touch "$1/Cargo.toml"
+  printf 'keep\n' >"$1/sentinel.txt"
+}
+
+expect_deletion_rejected() {
+  local checkout="$1"
+  shift
+  local log_file="$TEST_TEMP/deletion-guard.log"
+  set +e
+  run_package_stubbed --platform linux64 --source-dir "$checkout" "$@" >"$log_file" 2>&1
+  local rc=$?
+  set -e
+  [[ $rc -ne 0 && $rc -ne 42 ]] || fail "deletion of --source-dir was not rejected ($*, rc=$rc)"
+  grep -Fq 'refusing to delete' "$log_file" || fail "deletion guard did not explain the rejection ($*): $(cat "$log_file")"
+  [[ -f "$checkout/sentinel.txt" ]] || fail "--source-dir checkout was deleted ($*)"
+}
+
+make_checkout "$TEST_TEMP/parent/repo"
+expect_deletion_rejected "$TEST_TEMP/parent/repo" \
+  --work-dir "$TEST_TEMP/parent" --output-dir "$TEST_TEMP/parent-out"
+
+make_checkout "$TEST_TEMP/out-equal/videnoa"
+expect_deletion_rejected "$TEST_TEMP/out-equal/videnoa" \
+  --output-dir "$TEST_TEMP/out-equal" --force
+
+make_checkout "$TEST_TEMP/out-ancestor/videnoa/nested/checkout"
+expect_deletion_rejected "$TEST_TEMP/out-ancestor/videnoa/nested/checkout" \
+  --output-dir "$TEST_TEMP/out-ancestor" --force
+
+ln -s "$TEST_TEMP/out-equal" "$TEST_TEMP/out-link"
+expect_deletion_rejected "$TEST_TEMP/out-equal/videnoa" \
+  --output-dir "$TEST_TEMP/out-link" --force
+
+# 6. Binaries come from Cargo's build messages, so a configured target triple
+#    (<target-dir>/<triple>/release) or CARGO_TARGET_DIR is honored.
+eval "$(sed -n -e '/^die() {/,/^}/p' -e '/^cargo_bin_path() {/,/^}/p' "$PACKAGE_SCRIPT")"
+BUILD_MESSAGES="$TEST_TEMP/cargo-build.jsonl"
+TRIPLE_RELEASE="$TEST_TEMP/custom-target/x86_64-unknown-linux-gnu/release"
+cat >"$BUILD_MESSAGES" <<EOF
+{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"videnoa_core"},"executable":null,"fresh":true}
+{"reason":"build-script-executed","package_id":"videnoa-app"}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"videnoa"},"executable":"$TRIPLE_RELEASE/videnoa","fresh":false}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"videnoa-desktop"},"executable":"$TRIPLE_RELEASE/videnoa-desktop","fresh":false}
+{"reason":"build-finished","success":true}
+EOF
+[[ "$(cargo_bin_path "$BUILD_MESSAGES" videnoa)" == "$TRIPLE_RELEASE/videnoa" ]] \
+  || fail "Worker binary path was not taken from the Cargo build messages"
+[[ "$(cargo_bin_path "$BUILD_MESSAGES" videnoa-desktop)" == "$TRIPLE_RELEASE/videnoa-desktop" ]] \
+  || fail "desktop binary path was not taken from the Cargo build messages"
+if (cargo_bin_path "$BUILD_MESSAGES" videnoa-controller) >/dev/null 2>&1; then
+  fail "a bin target missing from the Cargo build messages was accepted"
+fi
+
+printf '[package_dist_source_copy_test] work-dir containment, source deletion guard, source copy exclusions and Cargo binary resolution: PASS\n'

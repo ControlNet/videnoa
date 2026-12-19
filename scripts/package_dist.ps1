@@ -490,47 +490,89 @@ function Copy-DirectoryContents {
     }
 }
 
+function Get-NormalizedFullPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $inputPath = if ([System.IO.Path]::IsPathRooted($Path)) {
+        $Path
+    }
+    else {
+        Join-Path -Path (Get-Location).Path -ChildPath $Path
+    }
+    $fullPath = [System.IO.Path]::GetFullPath($inputPath)
+    $normalized = $fullPath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if ([string]::IsNullOrEmpty($normalized)) { return $fullPath }
+    return $normalized
+}
+
+function Get-PathComparison {
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        return [System.StringComparison]::OrdinalIgnoreCase
+    }
+    return [System.StringComparison]::Ordinal
+}
+
+function Test-PathInside {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Parent
+    )
+
+    $prefix = if ($Parent.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $Parent
+    }
+    else {
+        $Parent + [System.IO.Path]::DirectorySeparatorChar
+    }
+    return $Path.StartsWith($prefix, (Get-PathComparison))
+}
+
 function Assert-WorkDirOutsideSourceDir {
     param(
         [Parameter(Mandatory = $true)][string]$WorkDir,
         [Parameter(Mandatory = $true)][string]$ResolvedSourceDir
     )
 
-    $sourceInput = if ([System.IO.Path]::IsPathRooted($ResolvedSourceDir)) {
-        $ResolvedSourceDir
-    }
-    else {
-        Join-Path -Path (Get-Location).Path -ChildPath $ResolvedSourceDir
-    }
-    $workInput = if ([System.IO.Path]::IsPathRooted($WorkDir)) {
-        $WorkDir
-    }
-    else {
-        Join-Path -Path (Get-Location).Path -ChildPath $WorkDir
-    }
-
-    $normSource = [System.IO.Path]::GetFullPath($sourceInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
-    $normWork = [System.IO.Path]::GetFullPath($workInput).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
-    if ([string]::IsNullOrEmpty($normSource)) { $normSource = [System.IO.Path]::GetFullPath($sourceInput) }
-    if ([string]::IsNullOrEmpty($normWork)) { $normWork = [System.IO.Path]::GetFullPath($workInput) }
-
-    $comparison = if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
-        [System.StringComparison]::OrdinalIgnoreCase
-    }
-    else {
-        [System.StringComparison]::Ordinal
-    }
-
-    $prefix = if ($normSource.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
-        $normSource
-    }
-    else {
-        $normSource + [System.IO.Path]::DirectorySeparatorChar
-    }
-
-    if ([string]::Equals($normWork, $normSource, $comparison) -or $normWork.StartsWith($prefix, $comparison)) {
+    $normSource = Get-NormalizedFullPath -Path $ResolvedSourceDir
+    $normWork = Get-NormalizedFullPath -Path $WorkDir
+    if ([string]::Equals($normWork, $normSource, (Get-PathComparison)) -or (Test-PathInside -Path $normWork -Parent $normSource)) {
         Fail ("-WorkDir must not resolve inside -SourceDir: {0} (resolved: {1}, source: {2})" -f $WorkDir, $normWork, $normSource)
     }
+}
+
+# Remove-Item -Recurse on a path that is, or contains, the -SourceDir checkout would delete it.
+function Assert-DeletionSparesSourceDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Target,
+        [Parameter(Mandatory = $true)][string]$ResolvedSourceDir
+    )
+
+    $normSource = Get-NormalizedFullPath -Path $ResolvedSourceDir
+    $normTarget = Get-NormalizedFullPath -Path $Target
+    if ([string]::Equals($normTarget, $normSource, (Get-PathComparison)) -or (Test-PathInside -Path $normSource -Parent $normTarget)) {
+        Fail ("refusing to delete {0}: it is or contains -SourceDir (resolved: {1}, source: {2})" -f $Target, $normTarget, $normSource)
+    }
+}
+
+# Returns the executable Cargo built for a bin target, read from
+# --message-format=json output; this honors CARGO_TARGET_DIR and build.target.
+function Get-CargoBinaryPath {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$BuildMessages,
+        [Parameter(Mandatory = $true)][string]$BinaryName
+    )
+
+    $paths = @(foreach ($line in $BuildMessages) {
+            if (-not $line.StartsWith('{')) { continue }
+            $message = $line | ConvertFrom-Json
+            if ($message.reason -eq 'compiler-artifact' -and $message.executable -and $message.target.name -eq $BinaryName -and $message.target.kind -contains 'bin') {
+                $message.executable
+            }
+        })
+    if ($paths.Count -ne 1) {
+        Fail "cargo build reported no single executable for bin target: $BinaryName"
+    }
+    return $paths[0]
 }
 
 function Expand-ZipArchivePortable {
@@ -683,7 +725,6 @@ switch ($resolvedPlatform) {
         $binAsset = 'bin_win64.zip'
         $libPart1 = 'lib_win64.zip.001'
         $libPart2 = 'lib_win64.zip.002'
-        $exeSuffix = '.exe'
         $distBinaryName = 'videnoa.exe'
         $distDesktopBinaryName = 'videnoa-desktop.exe'
     }
@@ -705,7 +746,9 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
 
     if (-not [string]::IsNullOrWhiteSpace($WorkDir)) {
         Assert-WorkDirOutsideSourceDir -WorkDir $WorkDir -ResolvedSourceDir $resolvedSourceDir
+        Assert-DeletionSparesSourceDir -Target (Join-Path $WorkDir 'repo') -ResolvedSourceDir $resolvedSourceDir
     }
+    Assert-DeletionSparesSourceDir -Target (Join-Path $OutputDir 'videnoa') -ResolvedSourceDir $resolvedSourceDir
 }
 
 if (-not (Test-Path -LiteralPath $OutputDir -PathType Container)) {
@@ -773,16 +816,12 @@ try {
     # web/dist is ready above; embed it instead of letting build.rs rebuild it.
     $env:VIDENOA_WEB_PREBUILT = '1'
     try {
-        & cargo build --release --locked -p videnoa-app -p videnoa-desktop
+        $buildMessages = & cargo build --release --locked -p videnoa-app -p videnoa-desktop --message-format=json-render-diagnostics
         if ($LASTEXITCODE -ne 0) {
             Fail 'cargo build failed'
         }
-        # Honor Cargo's configured target directory for persistent CI build caches.
-        $metadata = & cargo metadata --no-deps --format-version 1
-        if ($LASTEXITCODE -ne 0) {
-            Fail 'cargo metadata failed'
-        }
-        $targetDirectory = ($metadata | ConvertFrom-Json).target_directory
+        $videnoaBinSrc = Get-CargoBinaryPath -BuildMessages $buildMessages -BinaryName 'videnoa'
+        $videnoaDesktopBinSrc = Get-CargoBinaryPath -BuildMessages $buildMessages -BinaryName 'videnoa-desktop'
     }
     finally {
         Remove-Item -Path Env:VIDENOA_WEB_PREBUILT -ErrorAction SilentlyContinue
@@ -828,9 +867,6 @@ try {
 
     Write-Log "assembling bundle directory: $bundleDir"
     New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
-
-    $videnoaBinSrc = Join-Path -Path $targetDirectory -ChildPath ("release/videnoa{0}" -f $exeSuffix)
-    $videnoaDesktopBinSrc = Join-Path -Path $targetDirectory -ChildPath ("release/videnoa-desktop{0}" -f $exeSuffix)
 
     if (-not (Test-Path -LiteralPath $videnoaBinSrc -PathType Leaf)) {
         Fail "missing build output: $videnoaBinSrc"

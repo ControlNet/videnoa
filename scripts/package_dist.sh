@@ -381,6 +381,37 @@ assert_work_dir_outside_source_dir() {
   fi
 }
 
+# rm -rf of a path that is, or contains, the --source-dir checkout would delete it.
+assert_deletion_spares_source_dir() {
+  local target="$1"
+  local resolved_source="$2"
+  local resolved_target
+  resolved_target="$(resolve_path_for_containment "$target")"
+
+  if [[ "$resolved_target" == "/" || "$resolved_target" == "$resolved_source" || "$resolved_source" == "$resolved_target/"* ]]; then
+    die "refusing to delete $target: it is or contains --source-dir (resolved: $resolved_target, source: $resolved_source)"
+  fi
+}
+
+# Prints the executable Cargo built for a bin target, read from
+# --message-format=json output; this honors CARGO_TARGET_DIR and build.target.
+cargo_bin_path() {
+  local build_messages="$1"
+  local bin_name="$2"
+  local bin_path
+  bin_path="$(node -e '
+    const [file, name] = process.argv.slice(1);
+    const paths = require("fs").readFileSync(file, "utf8").split("\n")
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line))
+      .filter((m) => m.reason === "compiler-artifact" && m.executable && m.target.name === name && m.target.kind.includes("bin"))
+      .map((m) => m.executable);
+    if (paths.length === 1) console.log(paths[0]);
+  ' "$build_messages" "$bin_name")"
+  [[ -n "$bin_path" ]] || die "cargo build reported no single executable for bin target: $bin_name"
+  printf '%s\n' "$bin_path"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo)
@@ -456,7 +487,6 @@ case "$PLATFORM" in
     LIB_PART_1="lib_linux64.zip.001"
     LIB_PART_2="lib_linux64.zip.002"
     CUDNN_ASSET="cudnn_linux64_9.14.zip"
-    EXE_SUFFIX=""
     DIST_BINARY_NAME="videnoa"
     DIST_DESKTOP_BINARY_NAME="videnoa-desktop"
     ;;
@@ -465,7 +495,6 @@ case "$PLATFORM" in
     LIB_PART_1="lib_win64.zip.001"
     LIB_PART_2="lib_win64.zip.002"
     CUDNN_ASSET=""
-    EXE_SUFFIX=".exe"
     DIST_BINARY_NAME="videnoa.exe"
     DIST_DESKTOP_BINARY_NAME="videnoa-desktop.exe"
     ;;
@@ -486,6 +515,14 @@ if [[ -n "$SOURCE_DIR" ]]; then
   fi
 fi
 
+BUNDLE_DIR="$OUTPUT_DIR/videnoa"
+if [[ -n "$local_source" ]]; then
+  assert_deletion_spares_source_dir "$BUNDLE_DIR" "$local_source"
+  if [[ -n "$WORK_DIR" ]]; then
+    assert_deletion_spares_source_dir "$WORK_DIR/repo" "$local_source"
+  fi
+fi
+
 mkdir -p "$OUTPUT_DIR"
 
 if [[ -z "$WORK_DIR" ]]; then
@@ -497,7 +534,6 @@ fi
 
 CLONE_DIR="$WORK_DIR/repo"
 DOWNLOAD_DIR="$WORK_DIR/download"
-BUNDLE_DIR="$OUTPUT_DIR/videnoa"
 
 if [[ -e "$BUNDLE_DIR" ]]; then
   if [[ "$FORCE_OVERWRITE" == "true" ]]; then
@@ -537,11 +573,14 @@ validate_source_tree "$CLONE_DIR"
 build_frontend_assets "$CLONE_DIR"
 
 log "building release Worker and desktop binaries"
+CARGO_BUILD_MESSAGES="$WORK_DIR/cargo-build.jsonl"
 (
   cd "$CLONE_DIR"
   # web/dist was just built above; embed it instead of letting build.rs rebuild it.
-  VIDENOA_WEB_PREBUILT=1 cargo build --release --locked -p videnoa-app -p videnoa-desktop
+  VIDENOA_WEB_PREBUILT=1 cargo build --release --locked -p videnoa-app -p videnoa-desktop --message-format=json-render-diagnostics >"$CARGO_BUILD_MESSAGES"
 )
+VIDENOA_BIN_SRC="$(cargo_bin_path "$CARGO_BUILD_MESSAGES" videnoa)"
+VIDENOA_DESKTOP_BIN_SRC="$(cargo_bin_path "$CARGO_BUILD_MESSAGES" videnoa-desktop)"
 
 log "downloading release assets from tag '$RELEASE_TAG'"
 for asset in "$BIN_ASSET" "$LIB_PART_1" "$LIB_PART_2" "models.zip" $CUDNN_ASSET; do
@@ -555,14 +594,6 @@ cat "$DOWNLOAD_DIR/$LIB_PART_1" "$DOWNLOAD_DIR/$LIB_PART_2" > "$MERGED_LIB_ZIP"
 
 log "assembling bundle directory: $BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR"
-
-# Honor Cargo's configured target directory so CI can retain compiled dependencies.
-TARGET_DIRECTORY="$(
-  cd "$CLONE_DIR"
-  cargo metadata --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).target_directory'
-)"
-VIDENOA_BIN_SRC="$TARGET_DIRECTORY/release/videnoa${EXE_SUFFIX}"
-VIDENOA_DESKTOP_BIN_SRC="$TARGET_DIRECTORY/release/videnoa-desktop${EXE_SUFFIX}"
 
 if [[ ! -f "$VIDENOA_BIN_SRC" ]]; then
   die "missing build output: $VIDENOA_BIN_SRC"

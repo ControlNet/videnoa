@@ -404,8 +404,37 @@ for (const name of ["package-linux64", "package-win64"]) {
 	expectContractFailure(
 		"release Windows archive skips 7z t integrity check",
 		() => validateReleaseWorkflow(workflow),
-		/package-win64: Validate archive root layout must run 7z t \$firstVolume/,
+		/package-win64: archive verification must run 7z t \$firstVolume/,
 	);
+}
+for (const [workflowPath, job, validate] of [
+	[releasePath, "package-win64", validateReleaseWorkflow],
+	[unitPath, "package-win64-smoke", validateUnitWorkflow],
+]) {
+	{
+		const workflow = structuredClone(loadWorkflow(workflowPath));
+		const create = workflow.jobs[job].steps.find((step) => step.run?.includes("7z a"));
+		assert.ok(create, `${job}: missing 7z archive step`);
+		create.run = `Get-ChildItem -Path "$archivePath*" -ErrorAction SilentlyContinue | Remove-Item -Force\n${create.run.replaceAll("$stagedArchive", "$archivePath")}`;
+		expectContractFailure(
+			`${job} deletes every "<archive>*" sidecar before building`,
+			() => validate(workflow),
+			new RegExp(`${job}: the 7z archive step must build and test in a staging directory`),
+		);
+	}
+	{
+		const workflow = structuredClone(loadWorkflow(workflowPath));
+		const verify = workflow.jobs[job].steps.find((step) => step.run?.includes("$firstVolume"));
+		assert.ok(verify, `${job}: missing archive verification step`);
+		const memberCheck = verify.run.indexOf("# Members follow");
+		assert.ok(memberCheck > 0, `${job}: missing anchored member check`);
+		verify.run = `${verify.run.slice(0, memberCheck)}if (-not ($listing -match 'videnoa[/\\\\]')) {\n  throw 'missing videnoa/ root'\n}\n`;
+		expectContractFailure(
+			`${job} accepts backup/videnoa/file.txt with an unanchored listing match`,
+			() => validate(workflow),
+			new RegExp(`${job}: archive verification must require every 7z l -slt member under the videnoa/ root`),
+		);
+	}
 }
 {
 	const workflow = structuredClone(loadWorkflow(releasePath));
