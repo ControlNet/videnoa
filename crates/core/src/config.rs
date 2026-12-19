@@ -368,6 +368,10 @@ impl AppConfig {
             .parse()
             .with_context(|| format!("failed to parse config TOML: {}", path.display()))?;
         let version = config_version(&table);
+        let workflows_dir_set = table
+            .get("paths")
+            .and_then(|paths| paths.get("workflows_dir"))
+            .is_some();
         if version > CONFIG_VERSION {
             tracing::warn!(
                 version,
@@ -379,7 +383,9 @@ impl AppConfig {
         let mut config: Self = toml::Value::Table(table)
             .try_into()
             .with_context(|| format!("failed to parse config TOML: {}", path.display()))?;
-        if version < 2 {
+        // A version 1 file that leaves `workflows_dir` out meant the version 1
+        // default, not the version 2 default that deserializing filled in.
+        if version < 2 && workflows_dir_set {
             config.paths.workflows_dir = migrate_v1_workflows_dir(&config.paths.workflows_dir);
         }
         Ok(config)
@@ -729,6 +735,40 @@ mod tests {
         .expect("write");
         let config = AppConfig::load_from_path(&path).expect("load v2");
         assert_eq!(config.paths.workflows_dir, PathBuf::from("my-workflows"));
+
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn a_version_1_config_without_workflows_dir_uses_the_version_1_default() {
+        let temp = unique_temp_dir();
+        fs::create_dir_all(&temp).expect("create temp dir");
+        let path = temp.join("config.toml");
+        fs::write(&path, "[server]\nport = 4000\n").expect("write");
+
+        let config = AppConfig::load_from_path(&path).expect("load minimal v1");
+
+        // `<cwd>/data/workflows` in version 1 is the data directory's
+        // `workflows` folder, which `migrate_legacy_workflows_dir` fills when
+        // the data directory is elsewhere.
+        assert_eq!(config.server.port, 4000);
+        assert_eq!(config.paths.workflows_dir, PathBuf::from("workflows"));
+        assert_eq!(
+            config
+                .paths
+                .resolved_workflows_dir(Path::new("/srv/videnoa")),
+            PathBuf::from("/srv/videnoa/workflows")
+        );
+        let root = temp.join("migrate");
+        let cwd = root.join("cwd");
+        fs::create_dir_all(cwd.join("data/workflows")).expect("create legacy dir");
+        fs::write(cwd.join("data/workflows/mine.json"), "{}").expect("write workflow");
+        let data_dir = root.join("state");
+        assert_eq!(
+            migrate_legacy_workflows_dir(&config.paths, &data_dir, &cwd).expect("migrate"),
+            1
+        );
+        assert!(data_dir.join("workflows/mine.json").is_file());
 
         fs::remove_dir_all(&temp).ok();
     }
