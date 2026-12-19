@@ -32,7 +32,7 @@ async fn existing_session_obeys_tightened_absolute_lifetime() -> TestResult {
     tightened.session_idle = Duration::from_secs(15);
 
     // When: policy is tightened and the existing session is checked beyond the new cap.
-    fixture.auth.reconfigure(tightened)?;
+    fixture.auth.reconfigure(tightened).await?;
     let result = fixture
         .auth
         .validate_session_at(token, issued.created_at + ChronoDuration::seconds(31))
@@ -61,7 +61,7 @@ async fn existing_session_obeys_tightened_idle_lifetime() -> TestResult {
     tightened.session_idle = Duration::from_secs(300);
 
     // When: idle lifetime is tightened to five minutes.
-    fixture.auth.reconfigure(tightened)?;
+    fixture.auth.reconfigure(tightened).await?;
     let recent = fixture
         .auth
         .validate_session_at(token, issued.last_used_at + ChronoDuration::minutes(2))
@@ -93,12 +93,12 @@ async fn unrepresentable_lifetime_fails_instead_of_panicking() -> TestResult {
     both.session_absolute = idle_only.session_idle;
 
     // When / Then: renewing, validating and logging in return an error.
-    fixture.auth.reconfigure(idle_only)?;
+    fixture.auth.reconfigure(idle_only).await?;
     assert!(matches!(
         fixture.auth.authenticate_session_at(token, now).await,
         Err(AuthError::InvalidLifetime)
     ));
-    fixture.auth.reconfigure(both)?;
+    fixture.auth.reconfigure(both).await?;
     assert!(matches!(
         fixture.auth.validate_session_at(token, now).await,
         Err(AuthError::InvalidLifetime)
@@ -124,7 +124,7 @@ async fn existing_insecure_cookie_session_is_rejected_after_secure_policy_enable
     tightened.secure_cookie = true;
 
     // When: secure-cookie policy is enabled and the browser reuses its old cookie.
-    fixture.auth.reconfigure(tightened)?;
+    fixture.auth.reconfigure(tightened).await?;
     let mut request = request("GET", "/api/auth/session", Body::empty())?;
     request
         .headers_mut()

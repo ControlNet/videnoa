@@ -82,6 +82,26 @@ impl Store {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Revokes every live session whose fingerprint is not `fingerprint`.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` cannot revoke the sessions.
+    pub async fn revoke_sessions_except(
+        &self,
+        password_hash_fingerprint: AuthDigest,
+        revoked_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, PersistenceError> {
+        Ok(sqlx::query(
+            "UPDATE auth_sessions SET revoked_at_ms = ?
+             WHERE revoked_at_ms IS NULL AND password_hash_fingerprint != ?",
+        )
+        .bind(timestamp(revoked_at))
+        .bind(password_hash_fingerprint.as_bytes().as_slice())
+        .execute(self.database.pool())
+        .await?
+        .rows_affected())
+    }
+
     /// # Errors
     /// Returns an error when `SQLite` cannot rotate the session CSRF digest.
     pub async fn update_session_csrf(

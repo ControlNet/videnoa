@@ -372,7 +372,7 @@ async fn live_policy_reconfiguration_updates_new_cookie_security_and_lifetime() 
     updated.session_idle = Duration::from_mins(15);
 
     // When: the live auth policy changes and a subsequent login is issued.
-    fixture.auth.reconfigure(updated)?;
+    fixture.auth.reconfigure(updated).await?;
     let body = serde_json::to_vec(&serde_json::json!({"password": PASSWORD}))?;
     let response = fixture
         .router()
@@ -436,7 +436,10 @@ async fn passive_session_validation_does_not_extend_idle_expiry() -> TestResult 
 #[tokio::test]
 async fn default_sessions_renew_for_seven_days_but_never_beyond_thirty_days() -> TestResult {
     let fixture = Fixture::new().await?;
-    fixture.auth.reconfigure(ControllerConfig::default().auth)?;
+    fixture
+        .auth
+        .reconfigure(ControllerConfig::default().auth)
+        .await?;
     let (cookie, _) = login(&fixture, PASSWORD).await?;
     let token = cookie
         .strip_prefix(&format!("{SESSION_COOKIE}="))
@@ -471,7 +474,10 @@ async fn default_sessions_renew_for_seven_days_but_never_beyond_thirty_days() ->
 #[tokio::test]
 async fn default_sessions_expire_after_seven_days_without_api_activity() -> TestResult {
     let fixture = Fixture::new().await?;
-    fixture.auth.reconfigure(ControllerConfig::default().auth)?;
+    fixture
+        .auth
+        .reconfigure(ControllerConfig::default().auth)
+        .await?;
     let (cookie, _) = login(&fixture, PASSWORD).await?;
     let token = cookie
         .strip_prefix(&format!("{SESSION_COOKIE}="))
@@ -627,5 +633,109 @@ async fn session_maintenance_purges_expired_rows_at_startup_and_stops_on_shutdow
     tokio::time::timeout(Duration::from_secs(5), maintenance)
         .await
         .map_err(|_| std::io::Error::other("maintenance loop ignored shutdown"))??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_burst_of_wrong_passwords_verifies_no_more_than_the_failure_budget(
+) -> TestResult {
+    // Given: one peer that sends sixteen wrong passwords at once, by login
+    // and as Bearer credentials.
+    let fixture = Fixture::new().await?;
+    let before = fixture.auth.password_verification_count();
+    let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+    let now = Utc::now();
+    let mut attempts = tokio::task::JoinSet::new();
+    for index in 0..16 {
+        let auth = fixture.auth.clone();
+        attempts.spawn(async move {
+            if index % 2 == 0 {
+                auth.authenticate_bearer(peer, "wrong-secret", now).await
+            } else {
+                auth.login(peer, &SecretString::new("wrong-secret"), now)
+                    .await
+                    .map(|_| ())
+            }
+        });
+    }
+
+    // When: every attempt has been answered.
+    let (mut unauthorized, mut limited) = (0, 0);
+    while let Some(result) = attempts.join_next().await {
+        match result? {
+            Err(AuthError::Unauthorized) => unauthorized += 1,
+            Err(AuthError::RateLimited) => limited += 1,
+            other => return Err(format!("unexpected result: {:?}", other.err()).into()),
+        }
+    }
+
+    // Then: only the five-failure budget ran Argon2; the rest were limited.
+    assert_eq!(
+        fixture.auth.password_verification_count() - before,
+        5,
+        "{unauthorized} unauthorized, {limited} limited"
+    );
+    assert_eq!((unauthorized, limited), (5, 11));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverting_the_cookie_policy_does_not_revive_sessions_of_the_old_one() -> TestResult {
+    // Given: a session issued under the current cookie policy.
+    let fixture = Fixture::new().await?;
+    let (cookie, _) = login(&fixture, PASSWORD).await?;
+    let token = cookie
+        .strip_prefix(&format!("{SESSION_COOKIE}="))
+        .ok_or_else(|| std::io::Error::other("unexpected cookie name"))?;
+    let original = fixture.auth.clone();
+    let policy = || {
+        let mut config = ControllerConfig::default().auth;
+        config.session_absolute = Duration::from_hours(24);
+        config.session_idle = Duration::from_secs(3_600);
+        config
+    };
+    let mut secure = policy();
+    secure.secure_cookie = true;
+    let mut insecure = policy();
+    insecure.secure_cookie = false;
+
+    // When: Secure is turned on and off again without the session being used.
+    original.reconfigure(secure).await?;
+    original.reconfigure(insecure).await?;
+
+    // Then: the session stays invalid.
+    assert!(matches!(
+        original.validate_session_at(token, Utc::now()).await,
+        Err(AuthError::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_under_another_cookie_policy_revokes_the_old_sessions() -> TestResult {
+    // Given: a session issued under the current cookie policy.
+    let fixture = Fixture::new().await?;
+    let (cookie, _) = login(&fixture, PASSWORD).await?;
+    let token = cookie
+        .strip_prefix(&format!("{SESSION_COOKIE}="))
+        .ok_or_else(|| std::io::Error::other("unexpected cookie name"))?;
+    let mut secure = ControllerConfig::default().auth;
+    secure.secure_cookie = true;
+    let mut insecure = secure.clone();
+    insecure.secure_cookie = false;
+    insecure.session_absolute = Duration::from_hours(24);
+    insecure.session_idle = Duration::from_secs(3_600);
+
+    // When: the Controller restarts with Secure turned on, and later
+    // restarts with the old policy.
+    let restarted = AuthService::new(secure, fixture.store.clone())?;
+    restarted.revoke_sessions_outside_policy(Utc::now()).await?;
+    let reverted = AuthService::new(insecure, fixture.store.clone())?;
+
+    // Then: the session issued before the first restart stays invalid.
+    assert!(matches!(
+        reverted.validate_session_at(token, Utc::now()).await,
+        Err(AuthError::Unauthorized)
+    ));
     Ok(())
 }

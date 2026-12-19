@@ -133,6 +133,7 @@ async fn apply(
     state
         .auth
         .reconfigure(config.auth)
+        .await
         .map_err(|error| OperationsError::from_auth(&error))?;
     if let Some(handoff) = handoff {
         handoff

@@ -144,11 +144,22 @@ impl AuthService {
         if self.inner.limiter.is_limited(address, now) {
             return Err(AuthError::RateLimited);
         }
-        if self.bearer_matches(password).await? {
-            self.inner.limiter.clear(address);
+        let Some(loaded) = self.inner.password.load(&self.inner.store).await? else {
+            return Err(AuthError::Unauthorized);
+        };
+        if self
+            .inner
+            .password
+            .verify_for_peer(
+                loaded,
+                SecretString::new(password),
+                &self.inner.limiter,
+                address,
+                now,
+            )
+            .await?
+        {
             Ok(())
-        } else if self.inner.limiter.record_failure(address, now) {
-            Err(AuthError::RateLimited)
         } else {
             Err(AuthError::Unauthorized)
         }
@@ -176,6 +187,28 @@ impl AuthService {
             .password
             .verify(loaded, SecretString::new(password))
             .await
+    }
+
+    /// Revokes every session that the current credential and cookie policy
+    /// did not issue, such as one issued before a restart under another
+    /// policy. Such a session can never authenticate now, but would again if
+    /// the policy were turned back.
+    ///
+    /// # Errors
+    /// Returns an error when the credential or session persistence fails.
+    pub async fn revoke_sessions_outside_policy(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AuthError> {
+        let Some(current) = self.inner.password.load(&self.inner.store).await? else {
+            return Ok(0);
+        };
+        let fingerprint = policy_fingerprint(current.fingerprint(), self.policy().secure_cookie);
+        Ok(self
+            .inner
+            .store
+            .revoke_sessions_except(fingerprint, now)
+            .await?)
     }
 
     /// Replaces a session's CSRF digest and returns the new raw proof.

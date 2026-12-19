@@ -70,18 +70,28 @@ impl AuthService {
         })
     }
 
-    /// Replaces the live cookie and session lifetime policy.
+    /// Replaces the live cookie and session lifetime policy. Sessions issued
+    /// under another cookie policy are revoked at once, so turning it back
+    /// cannot revive sessions that were not presented in between.
     ///
     /// # Errors
-    /// Returns an error when configured session lifetimes cannot be represented.
-    pub fn reconfigure(&self, config: AuthConfig) -> Result<(), AuthError> {
+    /// Returns an error when configured session lifetimes cannot be
+    /// represented, or the revocation cannot be persisted.
+    pub async fn reconfigure(&self, config: AuthConfig) -> Result<(), AuthError> {
         duration(config.session_absolute)?;
         duration(config.session_idle)?;
-        *self
-            .inner
-            .policy
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+        let secure_cookie = config.secure_cookie;
+        let previous = std::mem::replace(
+            &mut *self
+                .inner
+                .policy
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            config,
+        );
+        if previous.secure_cookie != secure_cookie {
+            self.revoke_sessions_outside_policy(Utc::now()).await?;
+        }
         Ok(())
     }
 
@@ -170,16 +180,17 @@ impl AuthService {
         let password_matches = self
             .inner
             .password
-            .verify(Arc::clone(&loaded), password.clone())
+            .verify_for_peer(
+                Arc::clone(&loaded),
+                password.clone(),
+                &self.inner.limiter,
+                address,
+                now,
+            )
             .await?;
         if !password_matches {
-            return if self.inner.limiter.record_failure(address, now) {
-                Err(AuthError::RateLimited)
-            } else {
-                Err(AuthError::Unauthorized)
-            };
+            return Err(AuthError::Unauthorized);
         }
-        self.inner.limiter.clear(address);
         self.issue_session(loaded.fingerprint(), now).await
     }
 

@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use tokio::sync::{RwLock, Semaphore};
 use crate::domain::SecretString;
 use crate::persistence::{AuthDigest, PasswordHashRecord, Store};
 
+use super::login_attempts::LoginLimiter;
 use super::AuthError;
 
 const MAX_CONCURRENT_PASSWORD_TASKS: usize = 2;
@@ -78,6 +80,34 @@ impl PasswordEngine {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             loaded.verify(&password)
+        })
+        .await
+        .map_err(|_| AuthError::PasswordVerification)
+    }
+
+    /// Verifies a password from a peer whose failures `limiter` counts. The
+    /// budget is checked once a verification permit is held, and the result is
+    /// recorded before the permit is released, so concurrent attempts from one
+    /// peer cannot run more wrong passwords than the budget allows.
+    pub async fn verify_for_peer(
+        &self,
+        loaded: Arc<LoadedPasswordHash>,
+        password: SecretString,
+        limiter: &LoginLimiter,
+        address: IpAddr,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, AuthError> {
+        let permit = Arc::clone(&self.tasks)
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::PasswordVerification)?;
+        let verification = limiter.begin(address, now).ok_or(AuthError::RateLimited)?;
+        self.verifications.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let matched = loaded.verify(&password);
+            verification.finish(matched);
+            matched
         })
         .await
         .map_err(|_| AuthError::PasswordVerification)

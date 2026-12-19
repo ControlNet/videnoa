@@ -78,7 +78,7 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
     let scheduler = recovery.scheduler;
     let shutdown = recovery.shutdown;
     let payload_limits = recovery.payload_limits;
-    let auth = AuthService::new(config.auth.clone(), store.clone())?;
+    let auth = open_auth(&config, &store).await?;
     let events = EventHub::new();
     let orchestration = Orchestrator::new(
         store.clone(),
@@ -177,6 +177,16 @@ fn open_workspace() -> anyhow::Result<(InstanceLock, ConfigBootstrap)> {
     let instance = ConfigBootstrap::lock_instance(&workspace)?;
     let bootstrap = ConfigBootstrap::open(&workspace)?;
     Ok((instance, bootstrap))
+}
+
+/// Opens authentication and revokes the sessions another credential or cookie
+/// policy issued, such as the one before this start: turning that policy back
+/// later must not revive them.
+async fn open_auth(config: &ControllerConfig, store: &Store) -> anyhow::Result<AuthService> {
+    let auth = AuthService::new(config.auth.clone(), store.clone())?;
+    auth.revoke_sessions_outside_policy(chrono::Utc::now())
+        .await?;
+    Ok(auth)
 }
 
 /// Closes the database, then releases the lock that kept other Controllers out.

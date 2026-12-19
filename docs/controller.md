@@ -191,7 +191,12 @@ Malformed or foreign origins and missing required proof are rejected. Forwarded
 headers are not trusted. HTTPS reverse-proxy first-access setup works with defaults;
 an HTTPS session can enable Secure cookies in Settings, then subsequent mutations
 require HTTPS Origin plus CSRF proof. As before, changing Secure policy invalidates
-old sessions; sign in again to receive a Secure cookie.
+old sessions; sign in again to receive a Secure cookie. Turning the policy back,
+in Settings or across a restart, does not bring those sessions back.
+
+Each client address gets five failed password checks (login or Bearer) in five
+minutes; further attempts get HTTP 429 until the oldest failure ages out.
+Concurrent attempts count against that budget while they are being checked.
 
 `POST /api/auth/login` accepts `{"password":"..."}` after setup.
 `GET /api/auth/session` returns current session metadata and rotates the
