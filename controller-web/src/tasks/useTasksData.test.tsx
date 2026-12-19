@@ -265,3 +265,32 @@ it("merges an in-filter progress update received during an in-flight page read w
   expect(result.current.page?.items[0]?.progress?.percent).toBe(75)
   unmount()
 })
+
+it("refetches a later page when an off-page task leaves the filter", async () => {
+  // Given: page 2 of a queued filter with 51 matches; only one row is on this page.
+  const page2Task = { ...initialTask, status: "queued", worker_id: null, progress: null }
+  let pageReads = 0
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(new Request(input, init).url)
+    if (url.pathname === "/api/status-counts") return Response.json(emptyCounts)
+    pageReads += 1
+    return pageReads === 1
+      ? Response.json({ items: [page2Task], total: 51, limit: 50, offset: 50 })
+      : Response.json({ items: [], total: 50, limit: 50, offset: 50 })
+  }
+  const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+  const query = parseTaskQuery(new URLSearchParams("status=queued&offset=50"))
+  const { result, unmount } = renderHook(() => useTasksData(apiClient, query))
+  await waitFor(() => expect(result.current.page?.total).toBe(51))
+  await waitFor(() => expect(result.current.loading).toBe(false))
+
+  // When: a task from page 1 starts processing and so leaves the queued filter.
+  act(() => {
+    appTaskUpdateStore.publish({ ...initialTask, id: "550e8400-e29b-41d4-a716-446655440088", version: 2, status: "processing" })
+  })
+
+  // Then: one refetch picks up the smaller total.
+  await waitFor(() => expect(result.current.page?.total).toBe(50))
+  expect(pageReads).toBe(2)
+  unmount()
+})

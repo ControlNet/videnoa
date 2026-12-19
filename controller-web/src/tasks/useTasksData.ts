@@ -41,7 +41,10 @@ function reconcileTaskDeltas(
   for (const incoming of values) {
     const current = items.find((task) => task.id === incoming.id)
     if (current === undefined) {
-      if (matchesTaskQuery(incoming, query)) {
+      // A match may join this page. A non-match may be leaving an off-page
+      // slot of this filter, which shifts the total and this page's rows; that
+      // can only happen when the filter has rows beyond the ones shown.
+      if (matchesTaskQuery(incoming, query) || page.total > page.items.length) {
         return { kind: "refetch" }
       }
       continue
