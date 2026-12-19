@@ -82,7 +82,7 @@ async fn contradictory_remote_identity_is_nonretryable_ambiguity() -> TestResult
                 "progress": null,
                 "error": null,
                 "workflow_name": "other-workflow.json",
-                "workflow_source": "workflow",
+                "workflow_source": "api_run_workflows",
                 "params": {"input": "other/input.mkv", "output": "other/output.mp4"},
                 "rerun_of_job_id": null,
                 "duration_ms": null
@@ -106,6 +106,63 @@ async fn contradictory_remote_identity_is_nonretryable_ambiguity() -> TestResult
     assert_eq!(server.counters().await.get(Route::Run), 1);
     assert_eq!(server.counters().await.get(Route::JobCancel), 1);
     assert_eq!(server.active_job_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_job_from_the_other_workflow_source_is_nonretryable_ambiguity() -> TestResult {
+    // Given: a processing task for the saved workflow `eligible-workflow.json`
+    // whose remote job reports the right ID, run name, and paths, but says
+    // the Worker ran the preset of that name instead.
+    let server = MockVidenoa::start().await?;
+    let fixture = Fixture::new(&server, 2).await?;
+    let state = fixture.task_at(TaskStatus::Processing).await?;
+    let attempt = fixture
+        .store
+        .current_attempt(state.task_id)
+        .await?
+        .ok_or_else(|| std::io::Error::other("attempt missing"))?;
+    let (Some(remote_job_id), Some(input), Some(output)) = (
+        attempt.attempt.remote_job_id,
+        attempt.attempt.remote_input_path.as_ref(),
+        attempt.attempt.remote_output_path.as_ref(),
+    ) else {
+        return Err(std::io::Error::other("remote evidence missing").into());
+    };
+    server
+        .set_fault(Fault::Response(ResponseFault {
+            route: Route::JobPoll,
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "id": remote_job_id.to_string(),
+                "status": "running",
+                "created_at": "2026-09-02T00:00:00Z",
+                "started_at": "2026-09-02T00:00:01Z",
+                "completed_at": null,
+                "progress": null,
+                "error": null,
+                "workflow_name": "eligible-workflow",
+                "workflow_source": "api_run_presets",
+                "params": {"input": input.as_str(), "output": output.as_str()},
+                "rerun_of_job_id": null,
+                "duration_ms": null
+            }))?,
+        }))
+        .await;
+
+    // When: recovery polls the known remote job.
+    reconciler(&fixture, ShutdownCoordinator::new())
+        .reconcile_startup(fixture.now)
+        .await?;
+
+    // Then: the job is not the one the task asked for, so the task fails
+    // closed instead of adopting a preset's output.
+    let task = fixture.load_task(state.task_id).await?;
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert_eq!(
+        task.failure.map(|failure| failure.failure_code),
+        Some(FailureCode::RemoteStateAmbiguous)
+    );
     Ok(())
 }
 

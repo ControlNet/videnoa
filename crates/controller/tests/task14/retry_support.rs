@@ -37,7 +37,7 @@ pub fn retry_job(remote_job_id: RemoteJobId) -> Value {
         "progress": null,
         "error": null,
         "workflow_name": "anime-upscale",
-        "workflow_source": "test",
+        "workflow_source": "api_run_presets",
         "params": {"input": "task/input.mkv", "output": "task/output.mp4"},
         "rerun_of_job_id": null,
         "duration_ms": 1000

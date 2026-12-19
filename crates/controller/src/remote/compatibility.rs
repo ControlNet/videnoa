@@ -89,19 +89,22 @@ impl CompatibilityCatalog {
 
     /// Excludes presets a task cannot reach. The Worker's `/api/run` looks a
     /// run name up among saved workflows before presets, so a saved workflow
-    /// with a preset's run name runs in its place.
+    /// with a preset's run name runs in its place. Names are compared without
+    /// case, because a Worker on a case-insensitive file system finds the
+    /// saved workflow `Anime.json` for the run name `anime`.
     pub(crate) fn exclude_shadowed_presets(&mut self) {
-        let workflows: BTreeSet<&str> = self
+        let workflows: BTreeSet<String> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.kind == WorkflowKind::Workflow)
-            .map(|(name, _)| name.run_name())
+            .map(|(name, _)| name.run_name().to_lowercase())
             .collect();
         let shadowed: Vec<WorkflowName> = self
             .entries
             .iter()
             .filter(|(name, entry)| {
-                entry.kind == WorkflowKind::Preset && workflows.contains(name.run_name())
+                entry.kind == WorkflowKind::Preset
+                    && workflows.contains(&name.run_name().to_lowercase())
             })
             .map(|(name, _)| name.clone())
             .collect();

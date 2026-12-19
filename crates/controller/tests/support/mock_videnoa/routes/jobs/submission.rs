@@ -319,9 +319,9 @@ fn workflow_source(name: &str) -> Option<&'static str> {
         .iter()
         .any(|workflow| workflow.filename == format!("{name}.json"))
     {
-        Some("workflow")
+        Some("api_run_workflows")
     } else if preset_entries().iter().any(|preset| preset.id == name) {
-        Some("preset")
+        Some("api_run_presets")
     } else {
         None
     }

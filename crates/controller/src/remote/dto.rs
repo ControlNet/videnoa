@@ -286,7 +286,7 @@ mod tests {
             "progress": null,
             "error": null,
             "workflow_name": "anime-2x",
-            "workflow_source": "preset",
+            "workflow_source": "api_run_presets",
             "params": null,
             "rerun_of_job_id": null,
             "duration_ms": null,

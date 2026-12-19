@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::domain::WorkflowName;
 use crate::lifecycle::{LifecycleFailure, LifecycleService, RemoteAmbiguityStage};
 use crate::persistence::{AttemptRecord, TaskRecord};
 use crate::remote::{CancelReason, Job, JobStatus, VidenoaClientError};
@@ -148,6 +149,18 @@ pub(crate) fn remote_job_identity_matches(
     };
     job.id == remote_job_id
         && job.workflow_name.as_str() == task.request.workflow.run_name()
+        && job.workflow_source == expected_workflow_source(&task.request.workflow)
         && params.get("input") == Some(&Value::String(input.as_str().to_owned()))
         && params.get("output") == Some(&Value::String(output.as_str().to_owned()))
+}
+
+/// The `workflow_source` a Worker records for a run of `workflow`: saved
+/// workflows are named by file name, whose run name drops `.json`; presets
+/// run by their unchanged id.
+fn expected_workflow_source(workflow: &WorkflowName) -> &'static str {
+    if workflow.run_name() == workflow.as_str() {
+        "api_run_presets"
+    } else {
+        "api_run_workflows"
+    }
 }
