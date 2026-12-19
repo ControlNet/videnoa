@@ -2,7 +2,7 @@
 //!
 //! Unlike [`SuperResNode`](super::super_res::SuperResNode) which implements `FrameProcessor`
 //! (one frame in → one frame out), frame interpolation operates on *pairs* of consecutive frames
-//! and produces N-1 interpolated frames between each pair (where N is the multiplier: any integer ≥ 2).
+//! and produces N-1 interpolated frames between each pair (where N is the multiplier: 2 to 16).
 //!
 //! Currently uses RIFE models. Supports two ONNX model formats:
 //! - **Three-input** (RIFE v4.6 and earlier): separate `img0`, `img1`, `timestep` tensors
@@ -98,6 +98,22 @@ pub struct FrameInterpolationNode {
     /// When true, emit Frame::NchwF32 instead of CpuRgb.
     /// Set by compile_graph when downstream node can accept tensor input.
     pub emit_tensor: bool,
+}
+
+/// The largest multiplier: each pair already yields `multiplier - 1` full
+/// frames at once, so a huge one would exhaust memory on the first pair.
+pub(crate) const MAX_MULTIPLIER: u32 = 16;
+
+/// Reads the `multiplier` input, `2` when it is absent.
+pub(crate) fn read_multiplier(inputs: &HashMap<String, PortData>) -> Result<u32> {
+    match inputs.get("multiplier") {
+        Some(PortData::Int(m)) => u32::try_from(*m)
+            .ok()
+            .filter(|m| (2..=MAX_MULTIPLIER).contains(m))
+            .ok_or_else(|| anyhow!("multiplier must be >= 2 and <= {MAX_MULTIPLIER}, got {m}")),
+        Some(_) => bail!("multiplier must be an Int"),
+        None => Ok(2),
+    }
 }
 
 impl FrameInterpolationNode {
@@ -234,6 +250,18 @@ impl FrameInterpolationNode {
         frame1: &Frame,
         scene_change: bool,
     ) -> Result<Vec<Frame>> {
+        self.process_frame_pair_unless_cancelled(frame0, frame1, scene_change, &|| Ok(()))
+    }
+
+    /// [`Self::process_frame_pair`], calling `check_cancelled` before each
+    /// timestep's inference so a cancel does not wait for the whole pair.
+    fn process_frame_pair_unless_cancelled(
+        &mut self,
+        frame0: &Frame,
+        frame1: &Frame,
+        scene_change: bool,
+        check_cancelled: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<Frame>> {
         let steps = self.timesteps();
 
         if scene_change {
@@ -258,6 +286,7 @@ impl FrameInterpolationNode {
             return duplicate_first_frame(frame0, steps.len());
         }
 
+        check_cancelled()?;
         let session_arc = self
             .session
             .as_ref()
@@ -290,6 +319,10 @@ impl FrameInterpolationNode {
                 concat.slice_mut(s![.., 3..6, .., ..]).assign(&img1);
 
                 for &t in &steps {
+                    if let Err(error) = check_cancelled() {
+                        self.concat_buf = Some(concat);
+                        return Err(error);
+                    }
                     concat.slice_mut(s![.., 6..7, .., ..]).fill(t);
 
                     let t_inf = std::time::Instant::now();
@@ -322,6 +355,7 @@ impl FrameInterpolationNode {
             }
             ModelFormat::ThreeInput => {
                 for &t in &steps {
+                    check_cancelled()?;
                     let t_inf = std::time::Instant::now();
                     let output = run_interpolation(
                         &session_arc,
@@ -396,9 +430,11 @@ impl FrameInterpolator for FrameInterpolationNode {
         previous: &Frame,
         current: &Frame,
         is_scene_change: bool,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<Vec<Frame>> {
-        self.process_frame_pair(previous, current, is_scene_change)
+        self.process_frame_pair_unless_cancelled(previous, current, is_scene_change, &|| {
+            ctx.check_cancelled()
+        })
     }
 }
 
@@ -452,11 +488,8 @@ impl Node for FrameInterpolationNode {
             None => bail!("model_path is required"),
         };
 
-        if let Some(PortData::Int(m)) = inputs.get("multiplier") {
-            self.multiplier = u32::try_from(*m)
-                .ok()
-                .filter(|m| *m >= 2)
-                .ok_or_else(|| anyhow!("multiplier must be >= 2, got {m}"))?;
+        if inputs.contains_key("multiplier") {
+            self.multiplier = read_multiplier(inputs)?;
         }
 
         if let Some(PortData::Str(b)) = inputs.get("backend") {
@@ -717,7 +750,7 @@ impl FrameInterpolator for FrameInterpolationInference {
         previous: &Frame,
         current: &Frame,
         is_scene_change: bool,
-        _ctx: &ExecutionContext,
+        ctx: &ExecutionContext,
     ) -> Result<Vec<Frame>> {
         let steps = timesteps_for_multiplier(self.multiplier);
 
@@ -743,6 +776,7 @@ impl FrameInterpolator for FrameInterpolationInference {
         let mut images_written = false;
         let mut results = Vec::with_capacity(steps.len());
         for &t in &steps {
+            ctx.check_cancelled()?;
             let mut cropped = self.pool.take_f32(3 * orig_h * orig_w);
             session.run_with_input(&[&input_shape], |session, input| {
                 let (concat, is_new) = ensure_concat_input(session, input, input_shape)?;
@@ -1644,7 +1678,7 @@ mod tests {
 
     #[test]
     fn execute_rejects_multipliers_that_do_not_fit_before_loading_the_model() {
-        for multiplier in [-1, (1_i64 << 32) + 2] {
+        for multiplier in [-1, 17, 1 << 20, (1_i64 << 32) + 2] {
             let mut node = FrameInterpolationNode::new();
             let inputs = HashMap::from([
                 (
@@ -1665,6 +1699,49 @@ mod tests {
                 "{multiplier}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn read_multiplier_accepts_2_to_16() {
+        let inputs = |value: PortData| HashMap::from([("multiplier".to_string(), value)]);
+        assert_eq!(read_multiplier(&HashMap::new()).unwrap(), 2);
+        assert_eq!(read_multiplier(&inputs(PortData::Int(2))).unwrap(), 2);
+        assert_eq!(read_multiplier(&inputs(PortData::Int(16))).unwrap(), 16);
+        for value in [0, 1, 17, i64::MAX] {
+            let err = read_multiplier(&inputs(PortData::Int(value))).unwrap_err();
+            assert!(err.to_string().contains("<= 16"), "{value}: {err}");
+        }
+        assert!(read_multiplier(&inputs(PortData::Float(2.0))).is_err());
+    }
+
+    #[test]
+    fn interpolate_stops_on_a_cancelled_context_before_inference() {
+        let (cancel, rx) = tokio::sync::watch::channel(true);
+        let ctx = ExecutionContext {
+            cancellation: Some(rx),
+            ..ExecutionContext::default()
+        };
+        let mut node = FrameInterpolationNode::new();
+        let frame = Frame::CpuRgb {
+            data: vec![0; 3],
+            width: 1,
+            height: 1,
+            bit_depth: 8,
+        };
+
+        let err = node
+            .interpolate(&frame, &frame, false, &ctx)
+            .err()
+            .expect("a cancelled pair must not run");
+        assert!(crate::node::is_cancellation(&err), "{err:#}");
+
+        // Without a cancel the same call reaches the missing model.
+        cancel.send(false).unwrap();
+        let err = node
+            .interpolate(&frame, &frame, false, &ctx)
+            .err()
+            .expect("there is no model");
+        assert!(err.to_string().contains("Model not loaded"), "{err:#}");
     }
 
     #[test]

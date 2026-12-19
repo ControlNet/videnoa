@@ -145,6 +145,7 @@ fn test_parallel_interpolator_preserves_scene_change_behavior() -> Result<()> {
         output: output_tx,
         total_frames: Some(3),
         cancel_state: Arc::new(AtomicBool::new(false)),
+        cancellation: watch::channel(false).1,
         stage_name: "scene_aware_interpolator".to_string(),
     })?;
 

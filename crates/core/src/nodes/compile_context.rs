@@ -20,7 +20,7 @@ use crate::nodes::backend::{
     TrtTileIdentity,
 };
 use crate::nodes::frame_interpolation::{
-    FrameInterpolationNode, FrameInterpolationPostprocess, ModelFormat,
+    read_multiplier, FrameInterpolationNode, FrameInterpolationPostprocess, ModelFormat,
 };
 use crate::nodes::rescale::rescaled_dimensions;
 use crate::nodes::resize::ResizeAlgorithm;
@@ -708,7 +708,7 @@ impl VideoCompileContext {
 
     fn create_fi_stages(&self, inputs: &HashMap<String, PortData>) -> Result<Vec<PipelineStage>> {
         // Checked before the model loads, which can mean a TensorRT build.
-        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
+        let multiplier = read_multiplier(inputs)?;
         let node = self.create_fi_node(inputs)?;
         let model_format = node.model_format();
         let num_workers = node.num_workers();
@@ -718,7 +718,7 @@ impl VideoCompileContext {
             .set(self.output_fps_num.get().saturating_mul(multiplier));
         if let Some(total) = self.total_output_frames.get() {
             self.total_output_frames
-                .set(Some(total.saturating_mul(multiplier as u64)));
+                .set(Some(interpolated_frame_count(total, multiplier)));
         }
 
         let sr_to_fi = should_enable_sr_to_fi_passthrough(
@@ -986,12 +986,13 @@ impl CompileContext for VideoCompileContext {
             );
         }
 
-        let multiplier = read_positive_u32(inputs, "multiplier", 2)?;
+        // Checked before the model loads, which can mean a TensorRT build.
+        let multiplier = read_multiplier(inputs)?;
         self.output_fps_num
             .set(self.output_fps_num.get().saturating_mul(multiplier));
         if let Some(total) = self.total_output_frames.get() {
             self.total_output_frames
-                .set(Some(total.saturating_mul(multiplier as u64)));
+                .set(Some(interpolated_frame_count(total, multiplier)));
         }
         self.pipe_bit_depth.set(8);
 
@@ -1260,6 +1261,19 @@ fn ordered_interpolator_stage(
             )?))
         }
         _ => Ok(PipelineStage::ParallelInterpolator(workers)),
+    }
+}
+
+/// Frames an interpolator emits for `total` input frames: every pair adds
+/// `multiplier - 1` frames between its two, and the last frame is kept, so
+/// `(total - 1) * multiplier + 1`.
+fn interpolated_frame_count(total: u64, multiplier: u32) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        (total - 1)
+            .saturating_mul(u64::from(multiplier))
+            .saturating_add(1)
     }
 }
 
@@ -1620,6 +1634,32 @@ mod tests {
                 algorithm: ResizeAlgorithm::Lanczos,
             }]
         );
+    }
+
+    #[test]
+    fn interpolated_frame_count_keeps_the_last_frame_once() {
+        assert_eq!(interpolated_frame_count(0, 2), 0);
+        assert_eq!(interpolated_frame_count(1, 2), 1);
+        assert_eq!(interpolated_frame_count(10, 2), 19);
+        assert_eq!(interpolated_frame_count(10, 3), 28);
+        assert_eq!(interpolated_frame_count(u64::MAX, 16), u64::MAX);
+    }
+
+    #[test]
+    fn frame_interpolation_multiplier_above_16_is_rejected_before_the_model_loads() {
+        let context = context_with_output(64, 64);
+        let inputs = HashMap::from([
+            (
+                "model_path".to_string(),
+                PortData::Path(PathBuf::from("missing-model.onnx")),
+            ),
+            ("multiplier".to_string(), PortData::Int(17)),
+        ]);
+        let err = context
+            .create_stages(Box::new(FrameInterpolationNode::new()), &inputs, true)
+            .err()
+            .expect("multiplier 17 must be rejected");
+        assert!(err.to_string().contains("<= 16"), "{err:#}");
     }
 
     #[test]

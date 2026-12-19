@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{ExecutionContext, Frame, FrameInterpolator, IndexedFrame};
 use coordinator::{CoordinatorChannels, CoordinatorControl, PairCoordinator};
@@ -21,6 +21,8 @@ pub(super) struct ParallelInterpolatorRun {
     pub(super) output: mpsc::Sender<IndexedFrame>,
     pub(super) total_frames: Option<u64>,
     pub(super) cancel_state: Arc<AtomicBool>,
+    /// Given to each lane, which checks it between the inferences of a pair.
+    pub(super) cancellation: watch::Receiver<bool>,
     pub(super) stage_name: String,
 }
 
@@ -31,6 +33,7 @@ pub(super) fn run_parallel_interpolator_loop(run: ParallelInterpolatorRun) -> Re
         output,
         total_frames,
         cancel_state,
+        cancellation,
         stage_name,
     } = run;
     if interpolators.is_empty() {
@@ -41,7 +44,7 @@ pub(super) fn run_parallel_interpolator_loop(run: ParallelInterpolatorRun) -> Re
         job_senders,
         completion_rx,
         handles,
-    } = spawn_workers(interpolators, total_frames, &stage_name)?;
+    } = spawn_workers(interpolators, total_frames, &cancellation, &stage_name)?;
     let channels = CoordinatorChannels {
         input: &mut input,
         output: &output,
@@ -82,6 +85,7 @@ struct WorkerPool {
 fn spawn_workers(
     interpolators: Vec<Box<dyn FrameInterpolator>>,
     total_frames: Option<u64>,
+    cancellation: &watch::Receiver<bool>,
     stage_name: &str,
 ) -> Result<WorkerPool> {
     let (completion_tx, completion_rx) = std_mpsc::channel();
@@ -99,6 +103,7 @@ fn spawn_workers(
         let (job_tx, job_rx) = std_mpsc::sync_channel::<PairJob>(1);
         let lane_completion_tx = completion_tx.clone();
         let lane_stage_name = stage_name.to_string();
+        let lane_cancellation = cancellation.clone();
         let worker = thread::Builder::new()
             .name(format!("videnoa-fi-worker-{lane_id}"))
             .spawn(move || {
@@ -106,6 +111,7 @@ fn spawn_workers(
                     let ctx = ExecutionContext {
                         total_frames,
                         current_frame: job.previous.index,
+                        cancellation: Some(lane_cancellation.clone()),
                         ..Default::default()
                     };
                     let started = Instant::now();

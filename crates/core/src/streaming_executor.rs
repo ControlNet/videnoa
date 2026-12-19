@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use tokio::sync::{mpsc, watch};
 
-use crate::node::{ExecutionContext, FrameProcessor, WorkflowCancelled};
+use crate::node::{is_cancellation, ExecutionContext, FrameProcessor, WorkflowCancelled};
 use crate::types::Frame;
 
 mod parallel_interpolator;
@@ -261,6 +261,7 @@ impl StreamingExecutor {
                         output: next_tx,
                         total_frames: frame_counts.input,
                         cancel_state: cancel_state.clone(),
+                        cancellation: cancel_tx.subscribe(),
                         stage_name,
                     };
                     handles.push(spawn_parallel_interpolator_stage(
@@ -305,9 +306,7 @@ impl StreamingExecutor {
         });
 
         while let Some(error) = error_rx.recv().await {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            keep_first_failure(&mut first_error, error);
         }
 
         // A failed stage closes its output before it reports, so the encoder
@@ -467,6 +466,7 @@ fn spawn_interpolator_stage(
     error_tx: mpsc::UnboundedSender<anyhow::Error>,
 ) -> tokio::task::JoinHandle<()> {
     let stage_name = interpolator.stage_name().to_string();
+    let cancellation = cancel_tx.subscribe();
     tokio::task::spawn_blocking(move || {
         let result = run_interpolator_loop(
             &mut interpolator,
@@ -474,6 +474,7 @@ fn spawn_interpolator_stage(
             output,
             total_frames,
             cancel_state.clone(),
+            cancellation,
             &stage_name,
         );
         if let Err(error) = result {
@@ -703,11 +704,15 @@ fn run_interpolator_loop(
     output: mpsc::Sender<IndexedFrame>,
     total_frames: Option<u64>,
     cancel_state: Arc<AtomicBool>,
+    cancellation: watch::Receiver<bool>,
     stage_name: &str,
 ) -> Result<()> {
+    // An interpolator runs several inferences per pair, so it checks this
+    // between them instead of finishing the pair after a cancel.
     let mut ctx = ExecutionContext {
         total_frames,
         current_frame: 0,
+        cancellation: Some(cancellation),
         ..Default::default()
     };
     let mut previous: Option<IndexedFrame> = None;
@@ -900,6 +905,19 @@ fn interpolate_timestamp(
 fn signal_cancel(cancel_state: &Arc<AtomicBool>, cancel_tx: &watch::Sender<bool>) {
     cancel_state.store(true, Ordering::SeqCst);
     let _ = cancel_tx.send(true);
+}
+
+/// Records `error` unless an earlier one is kept. A stage that fails cancels
+/// the others, and one of them can report that cancel before the failure
+/// arrives: the failure then replaces it, so the pipeline is not reported as
+/// cancelled by the caller.
+fn keep_first_failure(first_error: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    if first_error
+        .as_ref()
+        .is_none_or(|first| is_cancellation(first) && !is_cancellation(&error))
+    {
+        *first_error = Some(error);
+    }
 }
 
 fn report_task_error(
@@ -1607,5 +1625,91 @@ mod tests {
     fn test_interpolated_timestamp_handles_missing_values() {
         assert!(interpolate_timestamp(None, Some(Duration::from_secs(1)), 1, 2).is_none());
         assert!(interpolate_timestamp(Some(Duration::from_secs(0)), None, 1, 2).is_none());
+    }
+
+    /// Interpolates only once the stage's context reports a cancel, counting
+    /// how many calls saw it.
+    struct WaitsForCancel {
+        saw_cancel: Arc<AtomicUsize>,
+    }
+
+    impl FrameInterpolator for WaitsForCancel {
+        fn interpolate(
+            &mut self,
+            previous: &Frame,
+            _current: &Frame,
+            _is_scene_change: bool,
+            ctx: &ExecutionContext,
+        ) -> Result<Vec<Frame>> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Err(error) = ctx.check_cancelled() {
+                    self.saw_cancel.fetch_add(1, Ordering::SeqCst);
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(vec![clone_frame(previous)?])
+        }
+    }
+
+    #[tokio::test]
+    async fn interpolators_see_a_cancel_in_the_middle_of_a_pair() {
+        for parallel in [false, true] {
+            let saw_cancel = Arc::new(AtomicUsize::new(0));
+            let lane = || -> Box<dyn FrameInterpolator> {
+                Box::new(WaitsForCancel {
+                    saw_cancel: Arc::clone(&saw_cancel),
+                })
+            };
+            let stage = if parallel {
+                PipelineStage::ParallelInterpolator(vec![lane(), lane()])
+            } else {
+                PipelineStage::Interpolator(lane())
+            };
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = cancel_tx.send(true);
+            });
+
+            let started = std::time::Instant::now();
+            let error = StreamingExecutor::new(4)
+                .execute_pipeline_stages(
+                    (0_u8..4).map(sample_frame).map(Ok),
+                    vec![stage],
+                    CollectingSink::new(SharedSinkState::new()),
+                    PipelineFrameCounts::new(Some(4), Some(7)),
+                    cancel_rx,
+                    None,
+                )
+                .await
+                .expect_err("a cancelled pipeline must not report success");
+
+            assert!(is_cancellation(&error), "{error:#}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "parallel={parallel}: the pair ran to its end after the cancel"
+            );
+            assert!(saw_cancel.load(Ordering::SeqCst) > 0, "parallel={parallel}");
+        }
+    }
+
+    #[test]
+    fn a_stage_failure_outranks_the_cancel_it_caused() {
+        let failure = || anyhow!("encoder stage failed");
+        let cancel = || anyhow::Error::from(WorkflowCancelled);
+
+        let mut first = None;
+        keep_first_failure(&mut first, cancel());
+        keep_first_failure(&mut first, failure());
+        keep_first_failure(&mut first, cancel());
+        let kept = first.expect("an error is kept");
+        assert!(!is_cancellation(&kept), "{kept:#}");
+
+        let mut first = None;
+        keep_first_failure(&mut first, failure());
+        keep_first_failure(&mut first, anyhow!("a later failure"));
+        assert_eq!(first.unwrap().to_string(), "encoder stage failed");
     }
 }
