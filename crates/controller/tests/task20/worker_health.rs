@@ -606,3 +606,49 @@ async fn idle_health_probes_run_every_health_seconds_not_double() -> TestResult 
     health.await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_the_health_service_while_a_probe_waits_on_a_silent_worker() -> TestResult {
+    // Given: a health service whose probe of a worker is held at the health
+    // response, which the worker never sends.
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let registered = fixture.register_worker(&worker, "silent-probe").await?;
+    fixture.crash().await?;
+    sqlx::query("UPDATE workers SET next_health_check_at_ms = NULL WHERE id = ?")
+        .bind(registered.id.to_string())
+        .execute(fixture.store.database().pool())
+        .await?;
+    let health = worker
+        .pause(crate::mock_videnoa::checkpoints::Checkpoint::BeforeHealthResponse)
+        .await;
+    let scheduler = videnoa_controller::scheduler::Scheduler::load(fixture.store.clone())?;
+    let shutdown = videnoa_controller::recovery::ShutdownCoordinator::new();
+    let service = videnoa_controller::workers::WorkerHealthService::new(
+        fixture.store.clone(),
+        scheduler.runtime_settings().clone(),
+        videnoa_controller::remote::PayloadLimits::new(1024 * 1024, 4096)?,
+        shutdown.clone(),
+        &videnoa_controller::operations::EventHub::new(),
+    );
+    let run = tokio::spawn(service.run());
+    worker.await_checkpoint(&health).await?;
+
+    // When: the Controller shuts down while the probe still waits.
+    let drained = shutdown
+        .shutdown(&scheduler, chrono::Utc::now(), Duration::from_secs(3))
+        .await;
+
+    // Then: the probe is dropped, so the drain completes and the service
+    // stops without waiting for the worker.
+    assert!(
+        matches!(
+            drained,
+            Ok(videnoa_controller::recovery::DrainOutcome::Drained)
+        ),
+        "{drained:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), run).await???;
+    worker.release(health).await?;
+    Ok(())
+}

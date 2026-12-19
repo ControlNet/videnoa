@@ -130,8 +130,10 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
             .await
             .map_err(StartupError::Serve)
     };
-    tokio::pin!(server);
-    tokio::pin!(runtime);
+    // Boxed so that the wait for each can take it and drop it, with what it
+    // holds, before the database is closed.
+    let mut server = Box::pin(server);
+    let mut runtime = Box::pin(runtime);
     let exit = tokio::select! {
         result = &mut server => RuntimeExit::Server(result),
         result = &mut runtime => RuntimeExit::Runtime(result),
@@ -139,12 +141,10 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
     };
     tracing::info!("Controller shutdown started");
     http_shutdown.cancel();
-    let shutdown_result = shutdown
-        .shutdown(&scheduler, chrono::Utc::now(), SHUTDOWN_DRAIN_BOUND)
-        .await;
+    let (deadline, shutdown_result) = drain(&shutdown, &scheduler).await;
     match exit {
         RuntimeExit::Server(primary) => {
-            let runtime_result = runtime.await;
+            let runtime_result = stop_runtime(runtime, deadline).await;
             primary?;
             shutdown_result?;
             runtime_result?;
@@ -156,7 +156,8 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
             server_result?;
         }
         RuntimeExit::Signal(primary) => {
-            let (server_result, runtime_result) = tokio::join!(server, runtime);
+            let (server_result, runtime_result) =
+                tokio::join!(server, stop_runtime(runtime, deadline));
             primary?;
             shutdown_result?;
             server_result?;
@@ -167,6 +168,37 @@ async fn run_controller(cli: Cli) -> anyhow::Result<()> {
     close_database(&store, instance).await;
     tracing::info!("Controller shutdown completed");
     Ok(())
+}
+
+/// Drains in-flight work within [`SHUTDOWN_DRAIN_BOUND`], and returns the
+/// deadline that also bounds the wait for the background services.
+async fn drain(
+    shutdown: &ShutdownCoordinator,
+    scheduler: &Scheduler,
+) -> (
+    tokio::time::Instant,
+    Result<videnoa_controller::recovery::DrainOutcome, videnoa_controller::recovery::ShutdownError>,
+) {
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_BOUND;
+    let drained = shutdown
+        .shutdown(scheduler, chrono::Utc::now(), SHUTDOWN_DRAIN_BOUND)
+        .await;
+    (deadline, drained)
+}
+
+/// Waits for the background services to stop until the shutdown deadline;
+/// past it they are dropped, so a service stuck on a Worker cannot hold the
+/// process open.
+async fn stop_runtime(
+    runtime: impl std::future::Future<Output = Result<(), RuntimeError>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), RuntimeError> {
+    tokio::time::timeout_at(deadline, runtime)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("background services did not stop before the shutdown deadline");
+            Ok(())
+        })
 }
 
 /// Locks the workspace before opening its configuration, which may move the

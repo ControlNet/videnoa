@@ -94,25 +94,33 @@ impl TaskService {
             task_id,
             created_at: now,
         };
-        match self
-            .store
-            .insert_task_with_idempotency(&task, &record)
-            .await
-            .map_err(|_| TaskApiError::Internal)?
-        {
-            TaskIngressOutcome::Inserted => {
-                let task = self.load(task_id).await?;
-                self.events.publish(SseEvent::TaskUpdated {
-                    event_id: SseEventId::random(),
-                    task: task.clone(),
-                });
-                Ok(IntakeOutcome::Created(task))
+        // History retention deletes a finished task together with its key, so
+        // a replayed task that is gone by the time it is loaded was purged in
+        // between: the key is free again, and the request is admitted once more.
+        for _ in 0..2 {
+            match self
+                .store
+                .insert_task_with_idempotency(&task, &record)
+                .await
+                .map_err(|_| TaskApiError::Internal)?
+            {
+                TaskIngressOutcome::Inserted => {
+                    let task = self.load(task_id).await?;
+                    self.events.publish(SseEvent::TaskUpdated {
+                        event_id: SseEventId::random(),
+                        task: task.clone(),
+                    });
+                    return Ok(IntakeOutcome::Created(task));
+                }
+                TaskIngressOutcome::Replay(existing) => {
+                    if let Some(task) = self.find(existing).await? {
+                        return Ok(IntakeOutcome::Replayed(task));
+                    }
+                }
+                TaskIngressOutcome::Conflict => return Err(TaskApiError::Conflict),
             }
-            TaskIngressOutcome::Replay(existing) => {
-                Ok(IntakeOutcome::Replayed(self.load(existing).await?))
-            }
-            TaskIngressOutcome::Conflict => Err(TaskApiError::Conflict),
         }
+        Err(TaskApiError::Internal)
     }
 
     pub(super) fn prepare_task(&self, request: TaskCreateRequest) -> Result<NewTask, TaskApiError> {
@@ -178,23 +186,27 @@ impl TaskService {
         else {
             return Ok(None);
         };
-        if record.request_fingerprint == request_fingerprint {
-            return self
-                .load(record.task_id)
-                .await
-                .map(IntakeOutcome::Replayed)
-                .map(Some);
+        if record.request_fingerprint != request_fingerprint {
+            return Err(TaskApiError::Conflict);
         }
-        Err(TaskApiError::Conflict)
+        // A task purged since its key was read took the key with it.
+        Ok(self
+            .find(record.task_id)
+            .await?
+            .map(IntakeOutcome::Replayed))
     }
 
     async fn load(&self, id: TaskId) -> Result<Task, TaskApiError> {
-        self.store
+        self.find(id).await?.ok_or(TaskApiError::Internal)
+    }
+
+    async fn find(&self, id: TaskId) -> Result<Option<Task>, TaskApiError> {
+        Ok(self
+            .store
             .task(id)
             .await
             .map_err(|_| TaskApiError::Internal)?
-            .map(mapping::task)
-            .ok_or(TaskApiError::Internal)
+            .map(mapping::task))
     }
 }
 

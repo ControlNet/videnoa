@@ -220,6 +220,55 @@ async fn graceful_shutdown_abandons_a_stalled_body_after_the_drain_timeout() -> 
 }
 
 #[tokio::test]
+async fn graceful_shutdown_drops_a_handler_still_running_after_the_drain_timeout() -> TestResult {
+    // Given: a handler that never finishes and records when it is dropped.
+    struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let (listener, address) = bind().await?;
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::sync::Arc::new(Notify::new());
+    let router = Router::new().route(
+        "/stuck",
+        get({
+            let dropped = std::sync::Arc::clone(&dropped);
+            let started = std::sync::Arc::clone(&started);
+            move || async move {
+                let _guard = Dropped(dropped);
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }),
+    );
+    let (signal, stop) = oneshot::channel::<()>();
+    let server = tokio::spawn(
+        HttpServer::new(listener, router)
+            .connection_drain_timeout(TEST_HEADER_TIMEOUT)
+            .serve_with_graceful_shutdown(async move {
+                let _ = stop.await;
+            }),
+    );
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(b"GET /stuck HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await?;
+    tokio::time::timeout(CLOSE_BOUND, started.notified()).await?;
+
+    // When: shutdown is signalled and the drain timeout passes.
+    signal.send(()).map_err(|()| "server dropped the signal")?;
+    tokio::time::timeout(CLOSE_BOUND, server).await???;
+
+    // Then: the connection was closed and its handler dropped.
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    let mut rest = Vec::new();
+    tokio::time::timeout(CLOSE_BOUND, stream.read_to_end(&mut rest)).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn http2_prior_knowledge_is_not_served() -> TestResult {
     // Given: a server; no client of ours speaks cleartext HTTP/2 (h2c).
     let (listener, address) = bind().await?;

@@ -118,6 +118,7 @@ impl WorkerHealthService {
             .cloned()
             .collect();
         let probed_any = !pending.is_empty();
+        let cancellation = self.shutdown.cancellation_token();
         let mut probes = JoinSet::new();
         while !pending.is_empty() || !probes.is_empty() {
             while probes.len() < MAX_CONCURRENT_PROBES {
@@ -140,7 +141,13 @@ impl WorkerHealthService {
                 let limits = self.payload_limits;
                 probes.spawn(probe(worker, cached, observed_at, settings, limits, stage));
             }
-            let Some(joined) = probes.join_next().await else {
+            // On shutdown, dropping the set aborts the probes still waiting on
+            // a Worker, which releases their stages so the drain can finish.
+            let joined = tokio::select! {
+                joined = probes.join_next() => joined,
+                () = cancellation.cancelled() => return Ok(Duration::ZERO),
+            };
+            let Some(joined) = joined else {
                 break;
             };
             let outcome = joined?;

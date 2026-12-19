@@ -26,6 +26,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tower::ServiceExt as _;
 
 /// Longest time a connection may spend sending one HTTP/1 request head,
@@ -34,7 +35,8 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longest time shutdown waits for open connections to finish after asking
 /// them to close. A peer that never sends the body it announced would
-/// otherwise hold shutdown open forever; such connections are abandoned.
+/// otherwise hold shutdown open forever; such connections are closed and
+/// their handlers dropped.
 pub const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pause after a non-transient accept error such as `EMFILE`, matching axum.
@@ -116,16 +118,18 @@ impl HttpServer {
         builder
             .timer(TokioTimer::new())
             .header_read_timeout(header_read_timeout);
-        // Like axum's graceful serve: `shutdown_tx` tells connections to close,
-        // and every connection holds a `close_rx` clone, so `close_tx.closed()`
-        // resolves once the last one has finished.
+        // Like axum's graceful serve, `shutdown_tx` tells connections to close.
+        // Connections run in a set so that the ones still open when the drain
+        // timeout passes are dropped, with their handlers, instead of left
+        // running behind a stopped server.
         let (shutdown_tx, shutdown_rx) = watch::channel(());
-        let (close_tx, close_rx) = watch::channel(());
+        let mut connections = JoinSet::new();
         let mut signal = pin!(signal);
 
         loop {
             let (stream, remote_addr) = tokio::select! {
                 accepted = accept(&listener) => accepted,
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 () = &mut signal => {
                     tracing::trace!("signal received, not accepting new connections");
                     break;
@@ -142,8 +146,7 @@ impl HttpServer {
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades();
             let mut shutdown_rx = shutdown_rx.clone();
-            let close_rx = close_rx.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let mut connection = pin!(connection);
                 let result = tokio::select! {
                     result = connection.as_mut() => result,
@@ -155,25 +158,22 @@ impl HttpServer {
                 if let Err(error) = result {
                     tracing::trace!("failed to serve connection: {error:#}");
                 }
-                drop(close_rx);
             });
         }
 
         drop(listener);
-        drop(close_rx);
         let _ = shutdown_tx.send(());
-        tracing::trace!(
-            "waiting for {} connection(s) to finish",
-            close_tx.receiver_count()
-        );
-        if tokio::time::timeout(connection_drain_timeout, close_tx.closed())
+        tracing::trace!("waiting for {} connection(s) to finish", connections.len());
+        let drained = async { while connections.join_next().await.is_some() {} };
+        if tokio::time::timeout(connection_drain_timeout, drained)
             .await
             .is_err()
         {
             tracing::warn!(
-                "abandoning {} connection(s) still open after shutdown",
-                close_tx.receiver_count()
+                "closing {} connection(s) still open after shutdown",
+                connections.len()
             );
+            connections.shutdown().await;
         }
     }
 }
