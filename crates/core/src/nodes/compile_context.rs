@@ -1,6 +1,6 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -127,25 +127,49 @@ impl BatchOutputClaims {
 }
 
 /// What two paths of a batch are compared by: absolute (a relative path is
-/// taken from the working directory, as a job opens it), with the symlinks of
-/// its existing part resolved, and case-folded on Windows and macOS, whose
-/// file systems usually ignore case.
+/// taken from the working directory, as a job opens it), with the symlinks and
+/// short names of its deepest existing ancestor resolved, and case-folded on
+/// Windows and macOS, whose file systems usually ignore case.
 fn path_identity(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let resolved = absolute
-        .canonicalize()
-        .ok()
-        .or_else(|| {
-            let parent = absolute.parent()?.canonicalize().ok()?;
-            Some(parent.join(absolute.file_name()?))
-        })
-        .unwrap_or(absolute);
+    let resolved = canonicalize_existing_ancestor(&absolute);
     // `canonicalize` gives `\\?\C:\...` on Windows, `absolute` gives `C:\...`.
     let resolved = dunce::simplified(&resolved).to_path_buf();
     if cfg!(any(windows, target_os = "macos")) {
         PathBuf::from(resolved.to_string_lossy().to_lowercase())
     } else {
         resolved
+    }
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the
+/// non-existent tail components in order, so Windows 8.3 short names and
+/// symlinked ancestors resolve identically before and after subdirectories are
+/// created.
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut resolved) = cursor.canonicalize() {
+            for component in missing.into_iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let mut components = cursor.components();
+        let Some(tail) = components.next_back() else {
+            return path.to_path_buf();
+        };
+        let parent = components.as_path();
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        match tail {
+            Component::Normal(part) => missing.push(part),
+            Component::ParentDir => missing.push(tail.as_os_str()),
+            _ => return path.to_path_buf(),
+        }
+        cursor = parent;
     }
 }
 
@@ -1749,6 +1773,55 @@ mod tests {
         // The first claim could not resolve the parent, the second can.
         std::fs::create_dir(dir.path().join("later")).unwrap();
         let error = claims.claim("job-b", &output).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+    }
+
+    #[test]
+    fn a_claim_keeps_its_identity_once_nested_directories_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("a").join("b").join("out.mkv");
+        let claims = BatchOutputClaims::new([]);
+        claims.claim("job-a", &output).unwrap();
+
+        // Neither `a` nor `b` existed at the first claim; only `a` exists now.
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let error = claims.claim("job-b", &output).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+
+        // Now both `a` and `b` exist.
+        std::fs::create_dir(dir.path().join("a").join("b")).unwrap();
+        let error = claims.claim("job-b", &output).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+
+        // And once the output file itself exists, the identity still matches.
+        std::fs::write(&output, b"out").unwrap();
+        let error = claims.claim("job-b", &output).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_resolves_an_existing_symlinked_ancestor_above_missing_subdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let via_link = link.join("a").join("b").join("out.mkv");
+        let via_real = real.join("a").join("b").join("out.mkv");
+
+        // Before `a/b` exist, claiming through the symlink collides with the real path.
+        let claims = BatchOutputClaims::new([]);
+        claims.claim("job-a", &via_link).unwrap();
+        let error = claims.claim("job-b", &via_real).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+
+        // After `a/b` are created, both spellings still collide with the initial claim.
+        std::fs::create_dir_all(real.join("a").join("b")).unwrap();
+        let error = claims.claim("job-b", &via_real).unwrap_err();
+        assert!(error.to_string().contains("another job"), "{error}");
+        let error = claims.claim("job-b", &via_link).unwrap_err();
         assert!(error.to_string().contains("another job"), "{error}");
     }
 
