@@ -219,12 +219,25 @@ pub(crate) async fn cancel(
             .await;
             return StatusCode::NO_CONTENT.into_response();
         }
-        let found = inner.persistent.jobs.remove(&id).is_some();
-        if found {
+        let removed = inner.persistent.jobs.remove(&id);
+        let found = removed.is_some();
+        if let Some(job) = removed {
+            let keys: Vec<String> = inner
+                .persistent
+                .idempotency
+                .iter()
+                .filter(|(_, mapping)| mapping.job_id == id)
+                .map(|(key, _)| key.clone())
+                .collect();
             inner
                 .persistent
                 .idempotency
                 .retain(|_, mapping| mapping.job_id != id);
+            // Like the Worker: deleting a finished job's history fences its
+            // key, so a late duplicate of its run cannot start it again.
+            if !is_active(job.response.status) {
+                inner.persistent.cancelled_keys.extend(keys);
+            }
             if state.persist_locked(&inner).await.is_err() {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "persistence_failed");
             }

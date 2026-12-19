@@ -182,6 +182,66 @@ async fn a_cancelled_task_waits_until_the_worker_has_stopped_its_job() -> TestRe
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_duplicate_run_after_a_cancelled_job_is_cleaned_up_is_refused() -> TestResult {
+    // Given: a processing task the user cancelled, whose job stops after the
+    // cancel request.
+    let worker = MockVidenoa::start_persistent().await?;
+    let mut fixture = ControllerFixture::start().await?;
+    let task = processing_task(&worker, &fixture, "fenced-history").await?;
+    fixture.crash().await?;
+    let job_id = remote_job_id(&fixture, &task).await?;
+    let attempt = fixture
+        .store
+        .current_attempt(task.id)
+        .await?
+        .ok_or("attempt missing")?;
+    let (Some(input), Some(output)) = (
+        attempt.attempt.remote_input_path.as_ref(),
+        attempt.attempt.remote_output_path.as_ref(),
+    ) else {
+        return Err("remote paths missing".into());
+    };
+    worker.set_fault(Fault::SlowJobCancellation).await;
+    request_cancellation(&fixture, &task).await?;
+    let reconciler = fixture.reconciler()?;
+    reconciler.reconcile_task_id(task.id, Utc::now()).await?;
+    worker
+        .request_cancel(&job_id, CancelReason::User, true)
+        .await?;
+
+    // When: the Controller finishes the cancellation, deleting the stopped
+    // job's history on the worker.
+    reconciler.reconcile_task_id(task.id, Utc::now()).await?;
+    assert_eq!(
+        durable_task(&fixture, &task).await?.status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(worker.job_count().await, 0);
+
+    // And: a delayed duplicate of the original run arrives with its key.
+    let workflow = durable_task(&fixture, &task)
+        .await?
+        .request
+        .workflow
+        .run_name()
+        .to_owned();
+    let response = MockClient::new(worker.base_url())?
+        .run_raw(
+            &workflow,
+            &attempt.attempt.submission_key.to_string(),
+            serde_json::json!({"input": input.as_str(), "output": output.as_str()}),
+        )
+        .await?;
+
+    // Then: the worker refuses it instead of starting the job again.
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: ErrorResponse = response.json().await?;
+    assert_eq!(refusal.code, Some(ErrorCode::SubmissionCancelled));
+    assert_eq!(worker.job_count().await, 0);
+    Ok(())
+}
+
 async fn remote_job_id(fixture: &ControllerFixture, task: &Task) -> TestResult<String> {
     Ok(fixture
         .store
