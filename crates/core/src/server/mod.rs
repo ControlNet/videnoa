@@ -2714,19 +2714,17 @@ async fn resolve_run_workflow_file(
         .map_err(|error| error.with_code(ErrorCode::WorkflowNameInvalid))?;
 
     let workflows_dir = state.resolve_workflows_dir().await;
-    let workflows_path = workflows_dir.join(&filename);
-    if workflows_path.exists() {
+    if let Some(path) = find_exact_entry(&workflows_dir, &filename).await {
         return Ok(ResolvedWorkflowFile {
-            path: workflows_path,
+            path,
             workflow_source: WORKFLOW_SOURCE_API_RUN_WORKFLOWS,
         });
     }
 
-    let config = state.inner.config.read().await;
-    let presets_path = config.paths.resolved_presets_dir().join(&filename);
-    if presets_path.exists() {
+    let presets_dir = state.inner.config.read().await.paths.resolved_presets_dir();
+    if let Some(path) = find_exact_entry(&presets_dir, &filename).await {
         return Ok(ResolvedWorkflowFile {
-            path: presets_path,
+            path,
             workflow_source: WORKFLOW_SOURCE_API_RUN_PRESETS,
         });
     }
@@ -2735,6 +2733,22 @@ async fn resolve_run_workflow_file(
         AppError::NotFound(format!("workflow not found: {workflow_name}"))
             .with_code(ErrorCode::WorkflowNotFound),
     )
+}
+
+/// The entry of `dir` named exactly `filename`. `Path::exists` also matches
+/// a differently cased name on a case-insensitive filesystem, where running
+/// the preset `anime` would pick a saved `Anime.json` instead.
+async fn find_exact_entry(dir: &StdPath, filename: &str) -> Option<PathBuf> {
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        names.push(entry.file_name());
+    }
+    has_exact_name(names, filename).then(|| dir.join(filename))
+}
+
+fn has_exact_name(names: impl IntoIterator<Item = std::ffi::OsString>, filename: &str) -> bool {
+    names.into_iter().any(|name| name == filename)
 }
 
 fn validate_run_workflow_name(raw_name: Option<&str>) -> Result<String, AppError> {
@@ -6799,6 +6813,48 @@ mod tests {
 
         let resp = send_request(&mut app, req).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn workflow_names_match_only_with_the_same_case() {
+        let names = || ["Anime.json", "other.json"].map(std::ffi::OsString::from);
+        assert!(has_exact_name(names(), "Anime.json"));
+        assert!(!has_exact_name(names(), "anime.json"));
+        assert!(!has_exact_name(names(), "ANIME.JSON"));
+        assert!(!has_exact_name(names(), "missing.json"));
+    }
+
+    #[tokio::test]
+    async fn a_differently_cased_saved_workflow_does_not_shadow_a_preset() {
+        let state = test_state();
+        let workflows_dir = unique_temp_dir("videnoa-case-workflows");
+        let presets_dir = unique_temp_dir("videnoa-case-presets");
+        std::fs::create_dir_all(&workflows_dir).expect("create workflows dir");
+        std::fs::create_dir_all(&presets_dir).expect("create presets dir");
+        write_json_file(&workflows_dir.join("Anime.json"), &serde_json::json!({}));
+        write_json_file(&presets_dir.join("anime.json"), &serde_json::json!({}));
+        set_workflow_lookup_dirs(&state, workflows_dir.clone(), presets_dir.clone()).await;
+
+        let Ok(preset) = resolve_run_workflow_file(&state, "anime").await else {
+            panic!("preset resolves");
+        };
+        assert_eq!(preset.path, presets_dir.join("anime.json"));
+        assert_eq!(preset.workflow_source, WORKFLOW_SOURCE_API_RUN_PRESETS);
+
+        let Ok(saved) = resolve_run_workflow_file(&state, "Anime").await else {
+            panic!("saved workflow resolves");
+        };
+        assert_eq!(saved.path, workflows_dir.join("Anime.json"));
+        assert_eq!(saved.workflow_source, WORKFLOW_SOURCE_API_RUN_WORKFLOWS);
+
+        let missing = resolve_run_workflow_file(&state, "ANIME")
+            .await
+            .err()
+            .expect("no file has this exact name");
+        assert_eq!(missing.into_response().status(), StatusCode::NOT_FOUND);
+
+        std::fs::remove_dir_all(&workflows_dir).ok();
+        std::fs::remove_dir_all(&presets_dir).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
