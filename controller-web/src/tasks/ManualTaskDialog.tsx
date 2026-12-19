@@ -29,6 +29,8 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
   const [intent, setIntent] = useState<SubmissionIntent | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
+  // The field a rejection names; focused once the fields are enabled again.
+  const rejectedFieldRef = useRef<React.RefObject<HTMLInputElement | null> | null>(null)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -38,6 +40,12 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
     }
     if (!open && dialog?.open === true) dialog.close()
   }, [open])
+
+  useEffect(() => {
+    if (submitting) return
+    rejectedFieldRef.current?.current?.focus()
+    rejectedFieldRef.current = null
+  }, [submitting])
 
   function close(): void {
     if (submittingRef.current || submitting) return
@@ -116,12 +124,16 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
         setServerError(manualTaskErrorMessage(error))
         const serverFieldErrors = manualTaskFieldErrors(error)
         setFieldErrors(serverFieldErrors)
-        queueMicrotask(() => {
-          if (serverFieldErrors.inputPath !== undefined) inputRef.current?.focus()
-          else if (serverFieldErrors.outputPath !== undefined) outputRef.current?.focus()
-          else if (serverFieldErrors.workflow !== undefined) workflowRef.current?.focus()
-          else if (serverFieldErrors.priority !== undefined) priorityRef.current?.focus()
-        })
+        rejectedFieldRef.current =
+          serverFieldErrors.inputPath !== undefined
+            ? inputRef
+            : serverFieldErrors.outputPath !== undefined
+              ? outputRef
+              : serverFieldErrors.workflow !== undefined
+                ? workflowRef
+                : serverFieldErrors.priority !== undefined
+                  ? priorityRef
+                  : null
       }
     } finally {
       submittingRef.current = false
@@ -201,6 +213,7 @@ export function ManualTaskDialog({ apiClient, open, onClose, onCreated }: Manual
             autoComplete="off"
             spellCheck={false}
             value={fields.priority}
+            disabled={submitting}
             aria-invalid={fieldErrors.priority === undefined ? undefined : true}
             aria-describedby={fieldErrors.priority === undefined ? undefined : "task-priority-error"}
             onChange={(event) => updateFields({ ...fields, priority: event.currentTarget.value })}

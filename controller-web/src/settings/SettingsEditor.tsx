@@ -9,6 +9,8 @@ import { MAX_DURATION_SECONDS, type SettingsResponse, type SettingsUpdateRequest
 type SettingsEditorProps = {
   readonly settings: SettingsResponse
   readonly actionError: ApiClientError | null
+  /** A request that returns new settings is in flight; an edit now would be lost. */
+  readonly saving: boolean
   readonly onSave: (request: SettingsUpdateRequest) => Promise<boolean>
 }
 
@@ -64,7 +66,7 @@ const settingsFieldNames = {
 
 export const settingsFormId = "settings-editor-form"
 
-export function SettingsEditor({ settings, actionError, onSave }: SettingsEditorProps) {
+export function SettingsEditor({ settings, actionError, saving, onSave }: SettingsEditorProps) {
   const formRef = useRef<HTMLFormElement>(null)
   const [baseline, setBaseline] = useState(settings)
   const [remoteChange, setRemoteChange] = useState(false)
@@ -173,22 +175,23 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
               <span>Restart the Controller to activate these paths. The scheduler remains paused until restart.</span>
             </p>
           )}
-          <TextField label="Data root" name="data_root" value={fields.dataRoot} error={fieldErrors.dataRoot ?? serverErrors.dataRoot} onChange={(dataRoot) => setFields({ ...fields, dataRoot })} />
-          <TextField label="Cache root" name="cache_root" value={fields.cacheRoot} error={fieldErrors.cacheRoot ?? serverErrors.cacheRoot} onChange={(cacheRoot) => setFields({ ...fields, cacheRoot })} />
+          <TextField disabled={saving} label="Data root" name="data_root" value={fields.dataRoot} error={fieldErrors.dataRoot ?? serverErrors.dataRoot} onChange={(dataRoot) => setFields({ ...fields, dataRoot })} />
+          <TextField disabled={saving} label="Cache root" name="cache_root" value={fields.cacheRoot} error={fieldErrors.cacheRoot ?? serverErrors.cacheRoot} onChange={(cacheRoot) => setFields({ ...fields, cacheRoot })} />
         </SettingsSection>
         <SettingsSection id="settings-server" title="Server binding">
-          <TextField label="Server host" name="host" value={fields.serverHost} error={fieldErrors.serverHost ?? serverErrors.serverHost} onChange={(serverHost) => setFields({ ...fields, serverHost })} />
-          <NumberField label="Server port" name="port" value={fields.serverPort} min={1} max={65_535} error={fieldErrors.serverPort ?? serverErrors.serverPort} onChange={(serverPort) => setFields({ ...fields, serverPort })} />
+          <TextField disabled={saving} label="Server host" name="host" value={fields.serverHost} error={fieldErrors.serverHost ?? serverErrors.serverHost} onChange={(serverHost) => setFields({ ...fields, serverHost })} />
+          <NumberField disabled={saving} label="Server port" name="port" value={fields.serverPort} min={1} max={65_535} error={fieldErrors.serverPort ?? serverErrors.serverPort} onChange={(serverPort) => setFields({ ...fields, serverPort })} />
         </SettingsSection>
         <SettingsSection id="settings-auth" title="Authentication policy">
-          <NumberField label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
-          <NumberField label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
+          <NumberField disabled={saving} label="Absolute session seconds" name="session_absolute_seconds" value={fields.sessionAbsolute} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionAbsolute ?? serverErrors.sessionAbsolute} onChange={(sessionAbsolute) => setFields({ ...fields, sessionAbsolute })} />
+          <NumberField disabled={saving} label="Idle session seconds" name="session_idle_seconds" value={fields.sessionIdle} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.sessionIdle ?? serverErrors.sessionIdle} onChange={(sessionIdle) => setFields({ ...fields, sessionIdle })} />
           <div className="settings-span-2">
             <CheckField
               id="settings-secure_cookie"
               name="secure_cookie"
               label="Require secure session cookie"
               checked={fields.secureCookie}
+              disabled={saving}
               error={fieldErrors.secureCookie ?? serverErrors.secureCookie}
               onChange={(secureCookie) => {
                 setFields({ ...fields, secureCookie })
@@ -204,20 +207,20 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
           </div>
         </SettingsSection>
         <SettingsSection id="settings-scheduler" title="Scheduler capacity">
-          <NumberField label="Default compute slots" name="default_compute_slots" value={fields.defaultSlots} min={1} max={65_535} error={fieldErrors.defaultSlots ?? serverErrors.defaultSlots} onChange={(defaultSlots) => setFields({ ...fields, defaultSlots })} />
-          <NumberField label="Prefetch per worker" name="prefetch_per_worker" value={fields.prefetch} min={0} max={65_535} error={fieldErrors.prefetch ?? serverErrors.prefetch} onChange={(prefetch) => setFields({ ...fields, prefetch })} />
-          <NumberField label="Concurrent uploads" name="max_concurrent_uploads" value={fields.uploads} min={1} max={65_535} error={fieldErrors.uploads ?? serverErrors.uploads} onChange={(uploads) => setFields({ ...fields, uploads })} />
-          <NumberField label="Concurrent downloads" name="max_concurrent_downloads" value={fields.downloads} min={1} max={65_535} error={fieldErrors.downloads ?? serverErrors.downloads} onChange={(downloads) => setFields({ ...fields, downloads })} />
+          <NumberField disabled={saving} label="Default compute slots" name="default_compute_slots" value={fields.defaultSlots} min={1} max={65_535} error={fieldErrors.defaultSlots ?? serverErrors.defaultSlots} onChange={(defaultSlots) => setFields({ ...fields, defaultSlots })} />
+          <NumberField disabled={saving} label="Prefetch per worker" name="prefetch_per_worker" value={fields.prefetch} min={0} max={65_535} error={fieldErrors.prefetch ?? serverErrors.prefetch} onChange={(prefetch) => setFields({ ...fields, prefetch })} />
+          <NumberField disabled={saving} label="Concurrent uploads" name="max_concurrent_uploads" value={fields.uploads} min={1} max={65_535} error={fieldErrors.uploads ?? serverErrors.uploads} onChange={(uploads) => setFields({ ...fields, uploads })} />
+          <NumberField disabled={saving} label="Concurrent downloads" name="max_concurrent_downloads" value={fields.downloads} min={1} max={65_535} error={fieldErrors.downloads ?? serverErrors.downloads} onChange={(downloads) => setFields({ ...fields, downloads })} />
         </SettingsSection>
         <SettingsSection id="settings-timeouts" title="Timeouts">
-          <NumberField label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
-          <NumberField label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
-          <NumberField label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
+          <NumberField disabled={saving} label="Health timeout seconds" name="health_seconds" value={fields.health} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.health ?? serverErrors.health} onChange={(health) => setFields({ ...fields, health })} />
+          <NumberField disabled={saving} label="Poll timeout seconds" name="poll_seconds" value={fields.poll} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.poll ?? serverErrors.poll} onChange={(poll) => setFields({ ...fields, poll })} />
+          <NumberField disabled={saving} label="Transfer timeout seconds" name="transfer_seconds" value={fields.transfer} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.transfer ?? serverErrors.transfer} onChange={(transfer) => setFields({ ...fields, transfer })} />
         </SettingsSection>
         <SettingsSection id="settings-retry" title="Retry policy">
-          <NumberField label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
-          <NumberField label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
-          <NumberField label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={4_294_967_295} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
+          <NumberField disabled={saving} label="Initial retry seconds" name="initial_seconds" value={fields.retryInitial} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryInitial ?? serverErrors.retryInitial} onChange={(retryInitial) => setFields({ ...fields, retryInitial })} />
+          <NumberField disabled={saving} label="Maximum retry seconds" name="maximum_seconds" value={fields.retryMaximum} min={1} max={MAX_DURATION_SECONDS} error={fieldErrors.retryMaximum ?? serverErrors.retryMaximum} onChange={(retryMaximum) => setFields({ ...fields, retryMaximum })} />
+          <NumberField disabled={saving} label="Maximum retry attempts" name="max_attempts" value={fields.retryAttempts} min={1} max={4_294_967_295} error={fieldErrors.retryAttempts ?? serverErrors.retryAttempts} onChange={(retryAttempts) => setFields({ ...fields, retryAttempts })} />
         </SettingsSection>
         <SettingsSection id="settings-iroh" title="iroh relays" layout="stack">
           {!settings.iroh.restart_required ? null : (
@@ -233,6 +236,7 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
             rows={3}
             spellCheck={false}
             value={fields.relayUrls}
+            disabled={saving}
             hint="One URL per line. Leave empty to use the public iroh relays. Workers must list the same relays. Applies after the Controller restarts."
             error={fieldErrors.relayUrls ?? serverErrors.relayUrls}
             onChange={(event) => setFields({ ...fields, relayUrls: event.currentTarget.value })}
@@ -243,7 +247,7 @@ export function SettingsEditor({ settings, actionError, onSave }: SettingsEditor
             label="Also use the public iroh relays"
             hint="Chosen by latency alongside your relays, not kept as a standby. Workers must make the same choice."
             checked={fields.usePublicRelays}
-            disabled={relayLines(fields.relayUrls).length === 0}
+            disabled={saving || relayLines(fields.relayUrls).length === 0}
             onChange={(usePublicRelays) => setFields({ ...fields, usePublicRelays })}
           />
         </SettingsSection>
@@ -263,9 +267,9 @@ const sectionIndex = [
   { id: "settings-iroh", title: "iroh relays" },
 ] as const
 
-type NumberFieldProps = { readonly label: string; readonly name: string; readonly value: string; readonly min: number; readonly max?: number; readonly error: string | undefined; readonly onChange: (value: string) => void }
+type NumberFieldProps = { readonly label: string; readonly name: string; readonly value: string; readonly min: number; readonly max?: number; readonly disabled: boolean; readonly error: string | undefined; readonly onChange: (value: string) => void }
 
-type TextFieldProps = { readonly label: string; readonly name: string; readonly value: string; readonly error: string | undefined; readonly onChange: (value: string) => void }
+type TextFieldProps = { readonly label: string; readonly name: string; readonly value: string; readonly disabled: boolean; readonly error: string | undefined; readonly onChange: (value: string) => void }
 
 function TextField(props: TextFieldProps) {
   return (
@@ -276,6 +280,7 @@ function TextField(props: TextFieldProps) {
       type="text"
       spellCheck={false}
       value={props.value}
+      disabled={props.disabled}
       error={props.error}
       onChange={(event) => props.onChange(event.currentTarget.value)}
     />
@@ -293,6 +298,7 @@ function NumberField(props: NumberFieldProps) {
       min={props.min}
       max={props.max}
       value={props.value}
+      disabled={props.disabled}
       error={props.error}
       onChange={(event) => props.onChange(event.currentTarget.value)}
     />

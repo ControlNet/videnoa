@@ -519,3 +519,31 @@ it("links to a wildcard listener through an IPv6 page address without doubling i
     vi.unstubAllGlobals()
   }
 })
+
+it("locks every settings field while a save is in flight", async () => {
+  // Given: a save whose PUT stays pending.
+  let finishPut!: (response: Response) => void
+  const apiClient = createApiClient({ onUnauthorized: () => undefined, fetcher: async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).pathname === "/api/readiness") return Response.json({ status: "ready", checks: [] })
+    if (request.method === "PUT") return new Promise<Response>((resolve) => { finishPut = resolve })
+    return Response.json(testOnlySettings)
+  } })
+  render(<SettingsPage apiClient={apiClient} />)
+  fireEvent.change(await screen.findByLabelText("Server port"), { target: { value: "4555" } })
+  fireEvent.click(screen.getByRole("button", { name: "Save and apply settings" }))
+  await waitFor(() => expect(finishPut).toBeTypeOf("function"))
+
+  // Then: no field accepts an edit that the saved response would replace.
+  const form = screen.getByLabelText("Server port").closest("form")
+  if (form === null) throw new Error("expected the settings form")
+  const controls = [...form.querySelectorAll("input, textarea")]
+  expect(controls.length).toBeGreaterThan(15)
+  for (const control of controls) expect(control).toBeDisabled()
+
+  // And: the saved settings unlock them again.
+  await act(async () => finishPut(Response.json({ ...testOnlySettings, version: 4, server: { ...testOnlySettings.server, port: 4555 } })))
+  await waitFor(() => expect(screen.getByLabelText("Server port")).toBeEnabled())
+  expect(screen.getByLabelText("Server port")).toHaveValue(4555)
+  expect(screen.getByLabelText(/^Relay URLs/)).toBeEnabled()
+})

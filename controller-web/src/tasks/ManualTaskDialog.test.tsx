@@ -285,4 +285,35 @@ describe("ManualTaskDialog", () => {
     expect(postRequests).toHaveLength(2)
     expect(postRequests[1]?.headers.get("Idempotency-Key")).not.toBe(postRequests[0]?.headers.get("Idempotency-Key"))
   })
+
+  it("locks the fields while the create request is in flight, then focuses the rejected field", async () => {
+    // Given: a create request that stays pending.
+    let finishPost!: (response: Response) => void
+    const fetcher: typeof fetch = (input, init) => {
+      const request = new Request(input, init)
+      if (request.method === "POST") return new Promise<Response>((resolve) => { finishPost = resolve })
+      return Promise.resolve(Response.json({ items: [] }))
+    }
+    const apiClient = createApiClient({ fetcher, onUnauthorized: () => undefined })
+    render(<ManualTaskDialog apiClient={apiClient} open onClose={vi.fn()} onCreated={vi.fn()} />)
+    fireEvent.change(screen.getByLabelText("Input Path"), { target: { value: "/media/in.mkv" } })
+    fireEvent.change(screen.getByLabelText("Output Path"), { target: { value: "/media/out.mp4" } })
+    fireEvent.change(screen.getByLabelText("Workflow"), { target: { value: "anime-2x" } })
+
+    // When: the operator submits.
+    fireEvent.click(screen.getByRole("button", { name: "Create Task" }))
+    await waitFor(() => expect(finishPost).toBeTypeOf("function"))
+
+    // Then: no field takes an edit the response would overwrite.
+    for (const label of ["Input Path", "Output Path", "Workflow", "Priority"]) expect(screen.getByLabelText(label)).toBeDisabled()
+
+    // And: a rejection unlocks them and focuses the field it names.
+    await act(async () => {
+      finishPost(Response.json({
+        error: { code: "invalid_request", message: "invalid task", retryable: false, field_errors: [{ field: "output_path", code: "invalid_value", message: "output path exists" }] },
+      }, { status: 400 }))
+    })
+    await waitFor(() => expect(screen.getByLabelText("Output Path")).toHaveFocus())
+    for (const label of ["Input Path", "Output Path", "Workflow", "Priority"]) expect(screen.getByLabelText(label)).toBeEnabled()
+  })
 })

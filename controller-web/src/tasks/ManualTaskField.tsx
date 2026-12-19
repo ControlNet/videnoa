@@ -70,6 +70,7 @@ export function ManualTaskField({ apiClient, enabled, idPrefix = "task", label, 
         autoComplete="off"
         spellCheck={false}
         value={value}
+        disabled={!enabled}
         role="combobox"
         aria-autocomplete="list"
         aria-expanded={open}
