@@ -136,6 +136,39 @@ async fn test_files_download_returns_original_bytes() {
 }
 
 #[tokio::test]
+async fn uploading_a_file_named_stat_below_a_directory_is_rejected() {
+    let temp = temp_dir();
+    create_workspace_file(temp.path(), "task/status.mp4", b"other");
+    let app = test_app(temp.path());
+
+    for path in ["/api/files/task/stat", "/api/files/task//stat/"] {
+        let response = send(&app, Method::PUT, path, Body::from("payload")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert!(!workspace_path(temp.path(), "task/stat").exists());
+
+    // `GET .../stat` still reads the metadata of the directory.
+    let response = send(&app, Method::GET, "/api/files/task/stat", Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&body_bytes(response).await).expect("parse stat metadata");
+    assert_eq!(metadata["is_dir"], true);
+
+    // Names that only start with `stat`, and a top-level `stat`, still work.
+    for (path, file) in [
+        ("/api/files/task/status.mp4", "task/status.mp4"),
+        ("/api/files/stat", "stat"),
+    ] {
+        let response = send(&app, Method::PUT, path, Body::from("payload")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let response = send(&app, Method::GET, path, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(body_bytes(response).await.as_ref(), b"payload");
+        assert!(workspace_path(temp.path(), file).is_file());
+    }
+}
+
+#[tokio::test]
 async fn test_files_stat_reports_size_and_type() {
     let temp = temp_dir();
     let original = b"output";

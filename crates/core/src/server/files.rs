@@ -29,6 +29,14 @@ pub(super) async fn upload_file(
         PathRequirement::AllowMissing,
     )
     .await?;
+    // `GET <dir>/stat` returns the metadata of `<dir>`, so a file stored
+    // there could be uploaded but never downloaded.
+    if resolved.relative.ends_with("/stat") {
+        return Err(AppError::BadRequest(format!(
+            "file name `stat` is reserved below a directory because `GET .../stat` reads metadata: {}",
+            resolved.relative
+        )));
+    }
     let parent = resolved.absolute.parent().ok_or_else(|| {
         AppError::BadRequest("file path must have a parent directory".to_string())
     })?;
