@@ -55,6 +55,15 @@ export function useSessionController(): SessionController {
     [],
   )
 
+  // Tells the API client which session is signed in, so a change ends the
+  // previous session's requests: sign-in, sign-out, setup, and a session check
+  // that finds another session. A bootstrap error says nothing about it.
+  const settle = useCallback((next: SettledAuthState): void => {
+    if (next.kind === "authenticated") apiClient.setSession(next.session.id)
+    else if (next.kind !== "bootstrap_error") apiClient.setSession(null)
+    setState(next)
+  }, [apiClient])
+
   const checkSession = useCallback(async (): Promise<SettledAuthState> => {
     try {
       const session = await apiClient.request("api/auth/session", { schema: sessionSchema })
@@ -80,8 +89,8 @@ export function useSessionController(): SessionController {
   }, [apiClient, checkSession])
 
   useEffect(() => {
-    void checkBootstrap().then(setState)
-  }, [checkBootstrap])
+    void checkBootstrap().then(settle)
+  }, [checkBootstrap, settle])
 
   const setup = useCallback(
     async (request: SetupRequest): Promise<SetupResult> => {
@@ -91,7 +100,7 @@ export function useSessionController(): SessionController {
           method: "POST",
           schema: loginResponseSchema,
         })
-        setState({ kind: "authenticated", session: response.session })
+        settle({ kind: "authenticated", session: response.session })
         return { ok: true }
       } catch (error) {
         if (!(error instanceof ApiClientError)) return { ok: false, message: unexpectedFailure }
@@ -99,18 +108,18 @@ export function useSessionController(): SessionController {
           const nextState = await checkBootstrap()
           switch (nextState.kind) {
             case "authenticated":
-              setState(nextState)
+              settle(nextState)
               return { ok: true }
             case "unauthenticated": {
               const message = "Controller setup was completed elsewhere. Sign in with the administrator password."
-              setState({ kind: "unauthenticated", notice: message })
+              settle({ kind: "unauthenticated", notice: message })
               return { ok: false, message }
             }
             case "setup_required":
-              setState(nextState)
+              settle(nextState)
               return { ok: false, message: "Controller setup is still incomplete. Try again." }
             case "bootstrap_error":
-              setState(nextState)
+              settle(nextState)
               return { ok: false, message: nextState.message }
             default: {
               const unreachableState: never = nextState
@@ -121,7 +130,7 @@ export function useSessionController(): SessionController {
         return { ok: false, message: messageFor(error) }
       }
     },
-    [apiClient, checkBootstrap],
+    [apiClient, checkBootstrap, settle],
   )
 
   const login = useCallback(
@@ -132,7 +141,7 @@ export function useSessionController(): SessionController {
           method: "POST",
           schema: loginResponseSchema,
         })
-        setState({ kind: "authenticated", session: response.session })
+        settle({ kind: "authenticated", session: response.session })
         return { ok: true }
       } catch (error) {
         if (error instanceof ApiClientError) {
@@ -145,7 +154,7 @@ export function useSessionController(): SessionController {
         return { ok: false, kind: "recovery", message: unexpectedFailure }
       }
     },
-    [apiClient],
+    [apiClient, settle],
   )
 
   const logout = useCallback(async (): Promise<LogoutResult> => {
@@ -155,7 +164,7 @@ export function useSessionController(): SessionController {
         schema: logoutResponseSchema,
       })
       apiClient.clearCsrfProof()
-      setState({ kind: "unauthenticated", notice: null })
+      settle({ kind: "unauthenticated", notice: null })
       return { ok: true }
     } catch (error) {
       if (error instanceof ApiClientError) {
@@ -163,7 +172,7 @@ export function useSessionController(): SessionController {
       }
       throw error
     }
-  }, [apiClient])
+  }, [apiClient, settle])
 
   return {
     apiClient,
@@ -171,7 +180,7 @@ export function useSessionController(): SessionController {
     logout,
     retryBootstrap: () => {
       setState({ kind: "checking" })
-      void checkBootstrap().then(setState)
+      void checkBootstrap().then(settle)
     },
     setup,
     state,

@@ -82,3 +82,80 @@ describe("unexpected failures", () => {
     expect(loginResult).toMatchObject({ ok: false, kind: "recovery" })
   })
 })
+
+describe("session boundaries", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const sessionA = {
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    authenticated: true,
+    method: "session",
+    expires_at: "2030-01-01T00:00:00Z",
+    idle_expires_at: "2030-01-01T00:00:00Z",
+  }
+  const sessionB = { ...sessionA, id: "550e8400-e29b-41d4-a716-446655440001" }
+
+  // A Controller whose `/api/settings` answers stay pending until the test releases them.
+  function controllerWithPendingSettings() {
+    const sent: { readonly method: string; readonly path: string; readonly proof: string | null }[] = []
+    const pending: ((response: Response) => void)[] = []
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>((input, init) => {
+      const request = new Request(input, init)
+      const path = new URL(request.url).pathname
+      sent.push({ method: request.method, path, proof: request.headers.get("x-csrf-token") })
+      const json = (body: unknown, proof: string) => Promise.resolve(new Response(JSON.stringify(body), { headers: { "content-type": "application/json", "x-csrf-token": proof } }))
+      if (path === "/api/auth/setup") return Promise.resolve(response({ initialized: true }))
+      if (path === "/api/auth/session") return json(sessionA, "proof-a")
+      if (path === "/api/auth/logout") return Promise.resolve(response({ logged_out: true }))
+      if (path === "/api/auth/login") return json({ session: sessionB }, "proof-b")
+      return new Promise<Response>((resolve) => { pending.push(resolve) })
+    }))
+    return { sent, pending }
+  }
+
+  async function signOutAndIn(result: { readonly current: ReturnType<typeof useSessionController> }): Promise<void> {
+    await act(async () => { await result.current.logout() })
+    expect(result.current.state.kind).toBe("unauthenticated")
+    await act(async () => { await result.current.login("synthetic-passphrase") })
+    expect(result.current.state).toMatchObject({ kind: "authenticated", session: { id: sessionB.id } })
+  }
+
+  it("keeps a new session signed in when a request of the old one answers 401 late", async () => {
+    // Given: session A with a read still in flight.
+    const { pending } = controllerWithPendingSettings()
+    const { result } = renderHook(() => useSessionController())
+    await waitFor(() => expect(result.current.state.kind).toBe("authenticated"))
+    const oldRead = result.current.apiClient.request("api/settings", { schema: setupRequestSchema })
+    await waitFor(() => expect(pending).toHaveLength(1))
+
+    // When: the operator signs out and in again, then the old read answers 401.
+    await signOutAndIn(result)
+    await act(async () => {
+      pending[0]?.(response({ error: "unauthorized" }, 401))
+      await expect(oldRead).rejects.toMatchObject({ code: "unauthorized" })
+    })
+
+    // Then: session B stays signed in with its proof.
+    expect(result.current.state).toMatchObject({ kind: "authenticated", session: { id: sessionB.id } })
+    expect(result.current.apiClient.csrfProof()).toBe("proof-b")
+  })
+
+  it("does not replay an old session's mutation under a new session", async () => {
+    // Given: session A with a mutation still in flight.
+    const { sent, pending } = controllerWithPendingSettings()
+    const { result } = renderHook(() => useSessionController())
+    await waitFor(() => expect(result.current.state.kind).toBe("authenticated"))
+    const oldMutation = result.current.apiClient.request("api/settings", { method: "PUT", json: {}, schema: setupRequestSchema })
+    await waitFor(() => expect(pending).toHaveLength(1))
+
+    // When: the operator signs out and in again, then the mutation is rejected for its stale proof.
+    await signOutAndIn(result)
+    await act(async () => {
+      pending[0]?.(response({ error: { code: "forbidden", message: "request proof is invalid", retryable: false, field_errors: [] } }, 403))
+      await expect(oldMutation).rejects.toMatchObject({ code: "forbidden" })
+    })
+
+    // Then: it was sent once, with session A's proof, and never again with session B's.
+    expect(sent.filter((entry) => entry.path === "/api/settings")).toEqual([{ method: "PUT", path: "/api/settings", proof: "proof-a" }])
+  })
+})

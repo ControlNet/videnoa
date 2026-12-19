@@ -1,7 +1,7 @@
 import ky, { TimeoutError } from "ky"
 import type { ZodType } from "zod"
 
-import { apiErrorSchema, type FieldErrorCode, type ServerApiErrorCode } from "./schemas"
+import { apiErrorSchema, type FieldErrorCode, type ServerApiErrorCode, sessionSchema } from "./schemas"
 
 export type ApiErrorCode = ServerApiErrorCode | "http_error" | "malformed_response" | "network_failure"
 
@@ -71,12 +71,28 @@ type RequestOptions<T> = TransportOptions & {
 export type ApiClient = {
   readonly clearCsrfProof: () => void
   readonly csrfProof: () => string | null
+  /** Names the signed-in session, or null when none is; a change ends the previous one's requests. */
+  readonly setSession: (id: string | null) => void
   readonly request: <T>(path: string, options: RequestOptions<T>) => Promise<T>
 }
 
 export function createApiClient(options: ClientOptions): ApiClient {
   let csrfProof: string | null = null
-  let proofRefresh: Promise<string | null> | null = null
+  /*
+   * Advanced by every sign-in, sign-out, expiry and session rotation. A request
+   * remembers the generation it was sent in; once that session is over, its 401
+   * or stale-proof 403 says nothing about the current one, so it neither signs
+   * the operator out, nor touches the proof, nor retries with the new session's.
+   */
+  let authGeneration = 0
+  let sessionId: string | null = null
+  let proofRefresh: { readonly generation: number; readonly promise: Promise<string | null> } | null = null
+
+  function setSession(id: string | null): void {
+    if (id === sessionId) return
+    sessionId = id
+    authGeneration += 1
+  }
   const transport = ky.create({
     credentials: "same-origin",
     fetch: (request) => Reflect.apply(options.fetcher, globalThis, [request]),
@@ -86,7 +102,7 @@ export function createApiClient(options: ClientOptions): ApiClient {
     timeout: 15_000,
   })
 
-  async function send(path: string, method: RequestMethod, requestOptions: TransportOptions): Promise<Response> {
+  async function send(path: string, method: RequestMethod, requestOptions: TransportOptions, generation: number): Promise<Response> {
     const headers = new Headers()
     for (const [name, value] of Object.entries(requestOptions.headers ?? {})) headers.set(name, value)
     if (method !== "GET" && csrfProof !== null) {
@@ -109,14 +125,17 @@ export function createApiClient(options: ClientOptions): ApiClient {
     }
 
     const rotatedProof = response.headers.get("x-csrf-token")
-    if (rotatedProof !== null) csrfProof = rotatedProof
+    if (rotatedProof !== null && generation === authGeneration) csrfProof = rotatedProof
     return response
   }
 
-  async function failure(response: Response): Promise<ApiClientError> {
+  async function failure(response: Response, generation: number): Promise<ApiClientError> {
     if (response.status === 401) {
-      csrfProof = null
-      options.onUnauthorized()
+      if (generation === authGeneration) {
+        csrfProof = null
+        setSession(null)
+        options.onUnauthorized()
+      }
       return new ApiClientError("unauthorized", response.status)
     }
     const parsedError = apiErrorSchema.safeParse(await readJson(response))
@@ -130,19 +149,28 @@ export function createApiClient(options: ClientOptions): ApiClient {
    * so a second tab bootstrapping silently invalidates the proof this tab
    * holds and its next mutation is rejected with 403 `forbidden`. Recover by
    * fetching a fresh proof -- one refetch shared by every mutation rejected
-   * while it is in flight -- so the caller can retry exactly once.
+   * while it is in flight -- so the caller can retry exactly once. A session
+   * other than the known one means another tab signed out and in again: that
+   * ends this session's requests instead of replaying them in the new one.
    */
   function refreshProof(): Promise<string | null> {
-    proofRefresh ??= (async () => {
-      try {
-        const response = await send("api/auth/session", "GET", {})
-        if (response.status === 401) throw await failure(response)
-        return response.ok ? response.headers.get("x-csrf-token") : null
-      } finally {
-        proofRefresh = null
+    if (proofRefresh?.generation === authGeneration) return proofRefresh.promise
+    const generation = authGeneration
+    const promise = (async () => {
+      const response = await send("api/auth/session", "GET", {}, generation)
+      if (response.status === 401) throw await failure(response, generation)
+      if (!response.ok || generation !== authGeneration) return null
+      const session = sessionSchema.safeParse(await readJson(response))
+      if (session.success && sessionId !== null && session.data.id !== sessionId) {
+        setSession(session.data.id)
+        return null
       }
-    })()
-    return proofRefresh
+      return response.headers.get("x-csrf-token")
+    })().finally(() => {
+      if (proofRefresh?.promise === promise) proofRefresh = null
+    })
+    proofRefresh = { generation, promise }
+    return promise
   }
 
   // Only a mutation that carried a proof can have been rejected for a stale one;
@@ -156,17 +184,20 @@ export function createApiClient(options: ClientOptions): ApiClient {
       csrfProof = null
     },
     csrfProof: () => csrfProof,
+    setSession,
     request: async <T>(path: string, requestOptions: RequestOptions<T>): Promise<T> => {
       const method = requestOptions.method ?? "GET"
+      const generation = authGeneration
       const sentProof = method === "GET" ? null : csrfProof
-      let response = await send(path, method, requestOptions)
+      let response = await send(path, method, requestOptions, generation)
 
       if (!response.ok) {
-        const error = await failure(response)
-        if (!isStaleProofRejection(sentProof, response, error)) throw error
+        const error = await failure(response, generation)
+        if (!isStaleProofRejection(sentProof, response, error) || generation !== authGeneration) throw error
         if ((csrfProof === null || csrfProof === sentProof) && (await refreshProof()) === null) throw error
-        response = await send(path, method, requestOptions)
-        if (!response.ok) throw await failure(response)
+        if (generation !== authGeneration) throw error
+        response = await send(path, method, requestOptions, generation)
+        if (!response.ok) throw await failure(response, generation)
       }
 
       const parsed = requestOptions.schema.safeParse(await readJson(response))

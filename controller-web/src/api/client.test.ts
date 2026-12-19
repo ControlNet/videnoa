@@ -389,6 +389,68 @@ describe("same-origin API client", () => {
       expect(client.csrfProof()).toBeNull()
       expect(sent.map((entry) => entry.method)).toEqual(["PUT", "GET"])
     })
+
+    it("does not retry a mutation when the proof refresh finds a different session", async () => {
+      // Given: a client in session A whose mutation is rejected after another tab signed out and in again.
+      const rotated = { ...session, id: "550e8400-e29b-41d4-a716-446655440001" }
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") {
+          return new Response(JSON.stringify(rotated), { headers: { "content-type": "application/json", "x-csrf-token": "fresh" } })
+        }
+        return entry.proof === "fresh" ? ok() : proofRejected()
+      })
+      client.setSession(session.id)
+
+      // When/Then: the refresh shows session B, so the mutation of session A is not replayed in it.
+      await expect(client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })).rejects.toMatchObject({ code: "forbidden" })
+      expect(sent.map((entry) => entry.method)).toEqual(["PUT", "GET"])
+      // The next mutation of session B carries its proof.
+      await expect(client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })).resolves.toEqual(session)
+    })
+
+    it("does not retry an old session's rejected mutation under a new session", async () => {
+      // Given: a mutation of session A still in flight.
+      let rejectOldMutation: (response: Response) => void = () => {}
+      const { client, sent } = await primedClient((entry) => {
+        if (entry.path === "/api/auth/session") return sessionWithProof("fresh")
+        if (entry.proof === "stale") return new Promise<Response>((resolve) => { rejectOldMutation = resolve })
+        return ok()
+      })
+      client.setSession(session.id)
+      const oldMutation = client.request("api/settings", { method: "PUT", json: {}, schema: sessionSchema })
+      await vi.waitFor(() => expect(sent).toHaveLength(1))
+
+      // When: the operator signs out and in again, then the old mutation's stale-proof rejection arrives.
+      client.setSession(null)
+      client.setSession("550e8400-e29b-41d4-a716-446655440001")
+      rejectOldMutation(proofRejected())
+
+      // Then: it reaches its caller without a proof refresh or a replay in the new session.
+      await expect(oldMutation).rejects.toMatchObject({ code: "forbidden" })
+      expect(sent).toEqual([{ method: "PUT", path: "/api/settings", proof: "stale" }])
+    })
+
+    it("ignores a 401 from a request sent before the session changed", async () => {
+      // Given: a request of session A still in flight.
+      const onUnauthorized = vi.fn()
+      let expireOldRequest: (response: Response) => void = () => {}
+      const { client, sent } = await primedClient(
+        () => new Promise<Response>((resolve) => { expireOldRequest = resolve }),
+        onUnauthorized,
+      )
+      client.setSession(session.id)
+      const oldRequest = client.request("api/workers", { schema: sessionSchema })
+      await vi.waitFor(() => expect(sent).toHaveLength(1))
+
+      // When: session B starts, then the old request answers 401.
+      client.setSession("550e8400-e29b-41d4-a716-446655440001")
+      expireOldRequest(new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } }))
+
+      // Then: its caller sees the 401, but session B is neither signed out nor stripped of its proof.
+      await expect(oldRequest).rejects.toMatchObject({ code: "unauthorized" })
+      expect(onUnauthorized).not.toHaveBeenCalled()
+      expect(client.csrfProof()).toBe("stale")
+    })
   })
 
   it("clears CSRF and signals expiry on unauthorized responses", async () => {

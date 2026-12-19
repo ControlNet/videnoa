@@ -13,7 +13,7 @@ function Field({ client, name = "input_path" }: { client: ApiClient; name?: Task
 }
 
 function client(request: ApiClient["request"]): ApiClient {
-  return { request, clearCsrfProof: () => undefined, csrfProof: () => null }
+  return { request, clearCsrfProof: () => undefined, csrfProof: () => null, setSession: () => undefined }
 }
 
 async function debounce(): Promise<void> {
