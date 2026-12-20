@@ -36,6 +36,16 @@ iroh CONNECT path. Rule:
   delete a live job's downloads. It matches `videnoa-*downloads-*` names, uses
   `DirEntry::file_type` (no link following), and `remove_dir_all` does not
   follow inner links.
+- The sweep refuses a `scratch` parent that is a symlink or not a directory
+  (checked with `symlink_metadata` before `read_dir`): a link to `/tmp` would
+  otherwise sweep live CLI or other-Worker scratch. `AppState::new` logs the
+  error and starts anyway.
+- One bad entry never stops the sweep: entry, `file_type` and removal errors
+  are logged (quietly skipped when `NotFound`) and the loop continues.
+- On Windows a directory symlink has `is_dir() == false` and `remove_file`
+  fails on it with access denied; `FileTypeExt::is_symlink_dir` picks
+  `remove_dir`, which removes the link without entering it. Only type-checked
+  for `x86_64-pc-windows-gnu`, not run.
 - No byte cap on downloads, by decision: large remuxes must not be cut off.
 - `test_data_dir()` in server tests lives under `temp_dir()`, so assert "is
   under data_dir/scratch", never "is not under /tmp".

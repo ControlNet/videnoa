@@ -165,39 +165,78 @@ fn is_scratch_root_name(name: &str) -> bool {
 /// Removes the scratch roots that executions under `parent` left behind when
 /// the process was killed before it could clean up. Call it only while no
 /// execution can be using `parent`. Symbolic links are removed, never
-/// followed, and other entries are left alone. Returns how many entries were
-/// removed.
+/// followed, and other entries are left alone. An entry that cannot be read or
+/// removed is logged and skipped. Returns how many entries were removed.
+///
+/// Fails without removing anything when `parent` is a symbolic link or not a
+/// directory: a link could lead to scratch that live processes use, such as
+/// the system temp directory.
 pub fn remove_abandoned_scratch(parent: &Path) -> std::io::Result<usize> {
-    let entries = match std::fs::read_dir(parent) {
-        Ok(entries) => entries,
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "{} is not a plain directory, so its scratch was left alone",
+                parent.display()
+            )));
+        }
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
-    };
+    }
     let mut removed = 0;
-    for entry in entries {
-        let entry = entry?;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn_scratch_not_removed(parent, &error);
+                continue;
+            }
+        };
         if !entry.file_name().to_str().is_some_and(is_scratch_root_name) {
             continue;
         }
         let path = entry.path();
-        // `DirEntry::file_type` does not follow symbolic links, and
-        // `remove_dir_all` does not follow the ones inside a directory.
-        let result = if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
+        // `DirEntry::file_type` does not follow symbolic links, so `is_dir` is
+        // a real directory; `remove_dir_all` does not follow the links inside.
+        let result = entry.file_type().and_then(|file_type| {
+            if file_type.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else if is_directory_link(&file_type) {
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+        });
         match result {
             Ok(()) => removed += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to remove abandoned execution scratch"
-            ),
+            Err(error) => warn_scratch_not_removed(&path, &error),
         }
     }
     Ok(removed)
+}
+
+/// A Windows directory link, which `remove_file` refuses; `remove_dir`
+/// removes the link without entering it.
+#[cfg(windows)]
+fn is_directory_link(file_type: &std::fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    file_type.is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn is_directory_link(_file_type: &std::fs::FileType) -> bool {
+    false
+}
+
+/// Logs a sweep failure, except for an entry that has already gone.
+fn warn_scratch_not_removed(path: &Path, error: &std::io::Error) {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        tracing::warn!(
+            path = %path.display(),
+            error = %error,
+            "failed to remove abandoned execution scratch"
+        );
+    }
 }
 
 impl ExecutionScratch {
@@ -593,6 +632,55 @@ mod tests {
         assert_eq!(std::fs::read(outside.join("library.mkv")).unwrap(), b"keep");
         assert!(parent.join("keep.txt").is_file());
         assert!(parent.join("notes").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_abandoned_scratch_refuses_a_parent_that_is_a_link_or_not_a_directory() {
+        use std::os::unix::fs::symlink;
+
+        // A linked parent could lead to scratch that live processes use, such
+        // as the system temp directory.
+        let base = tempfile::tempdir().unwrap();
+        let elsewhere = base.path().join("elsewhere");
+        let live = elsewhere.join("videnoa-u1000-downloads-live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("episode.mkv"), b"in use").unwrap();
+        let linked = base.path().join("scratch");
+        symlink(&elsewhere, &linked).unwrap();
+        let file = base.path().join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+
+        assert!(remove_abandoned_scratch(&linked).is_err());
+        assert!(remove_abandoned_scratch(&file).is_err());
+        assert_eq!(std::fs::read(live.join("episode.mkv")).unwrap(), b"in use");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_abandoned_scratch_goes_on_after_an_entry_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` is an always-safe POSIX query.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the permission that makes removal fail
+        }
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().join("scratch");
+        let stuck = parent.join("videnoa-u1000-downloads-stuck");
+        let locked = stuck.join("0");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("episode.mkv"), b"partial").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let other = parent.join("videnoa-u1000-downloads-other");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let removed = remove_abandoned_scratch(&parent);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(removed.unwrap(), 1);
+        assert!(!other.exists());
+        assert!(locked.join("episode.mkv").is_file());
     }
 
     #[test]
