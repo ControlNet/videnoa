@@ -89,11 +89,35 @@ pub async fn create_processing_failure(
     worker_id: WorkerId,
     remote_job_id: RemoteJobId,
 ) -> TestResult<TaskId> {
+    let (task_id, attempt_id) = create_submitted_task(
+        fixture,
+        worker_id,
+        remote_job_id,
+        "task-14-processing-retry",
+    )
+    .await?;
+    fail_task(
+        &fixture.store,
+        task_id,
+        attempt_id,
+        LifecycleFailure::restart_cancelled("worker restarted"),
+    )
+    .await?;
+    Ok(task_id)
+}
+
+/// Creates a task and runs it on `worker_id` until its remote job is submitted.
+pub async fn create_submitted_task(
+    fixture: &Fixture,
+    worker_id: WorkerId,
+    remote_job_id: RemoteJobId,
+    idempotency_key: &str,
+) -> TestResult<(TaskId, AttemptId)> {
     let task = task_body(fixture);
     let mut request = Fixture::request("POST", "/api/tasks", Some(&task))?;
     request
         .headers_mut()
-        .insert("idempotency-key", "task-14-processing-retry".parse()?);
+        .insert("idempotency-key", idempotency_key.parse()?);
     let task_id = json_body(fixture.router.clone().oneshot(request).await?).await?["id"]
         .as_str()
         .ok_or("task id missing")?
@@ -126,25 +150,26 @@ pub async fn create_processing_failure(
     ] {
         advance(&fixture.store, &service, task_id, attempt_id, command).await?;
     }
-    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
-    let attempt = fixture
-        .store
-        .attempt(attempt_id)
-        .await?
-        .ok_or("attempt missing")?;
-    service
-        .fail(
-            &task,
-            Some(&attempt),
-            LifecycleFailure::restart_cancelled("worker restarted"),
-            chrono::Utc::now(),
-        )
-        .await
-        .map_err(|error| std::io::Error::other(format!("processing failure failed: {error}")))?;
-    Ok(task_id)
+    Ok((task_id, attempt_id))
 }
 
-async fn advance(
+/// Records `failure` on the task's current stage.
+pub async fn fail_task(
+    store: &Store,
+    task_id: TaskId,
+    attempt_id: AttemptId,
+    failure: LifecycleFailure,
+) -> TestResult {
+    let task = store.task(task_id).await?.ok_or("task missing")?;
+    let attempt = store.attempt(attempt_id).await?.ok_or("attempt missing")?;
+    LifecycleService::new(store.clone())
+        .fail(&task, Some(&attempt), failure, chrono::Utc::now())
+        .await
+        .map_err(|error| std::io::Error::other(format!("failure was not recorded: {error}")))?;
+    Ok(())
+}
+
+pub async fn advance(
     store: &Store,
     service: &LifecycleService,
     task_id: TaskId,

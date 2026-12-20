@@ -684,12 +684,17 @@ including zero counts.
 Settings exposes only `data_root` and `cache_root`; workspace, derived
 configuration-file location, and internal readiness checks are not part of the
 Settings page. Path changes require a paused scheduler and no nonterminal tasks.
-They are persisted immediately and reported with `restart_required=true`, then
-activated during the next Controller start. Startup copies durable state into a
-new empty DATA ROOT before opening SQLite and keeps the original root as rollback
-evidence. The configuration file is always `<DATA ROOT>/controller.toml`. A
-Controller data root cannot be moved between Windows and Linux because database
-migrations are verified against the checkout's line endings.
+Changing `cache_root` also waits until no failed task can still be retried:
+a download, verification, or publication retry resumes from files in the
+current cache root, so retry or discard those tasks first. Tasks that were
+discarded, cannot be retried, or ran on a deleted Worker do not block it.
+Path changes are persisted immediately and reported with
+`restart_required=true`, then activated during the next Controller start.
+Startup copies durable state into a new empty DATA ROOT before opening SQLite
+and keeps the original root as rollback evidence. The configuration file is
+always `<DATA ROOT>/controller.toml`. A Controller data root cannot be moved
+between Windows and Linux because database migrations are verified against the
+checkout's line endings.
 
 Saved iroh relays are likewise persisted immediately and applied at the next
 start; `iroh.restart_required` reports the pending change separately from the

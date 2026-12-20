@@ -6,8 +6,7 @@ use std::net::SocketAddr;
 
 use crate::config::PreparedListener;
 use crate::domain::{
-    IrohSettingsResponse, SettingsPaths, SettingsResponse, SettingsUpdateRequest,
-    TaskActionRequest, TaskStatus,
+    IrohSettingsResponse, SettingsPaths, SettingsResponse, SettingsUpdateRequest, TaskActionRequest,
 };
 use crate::persistence::{CasOutcome, SettingsRecord};
 
@@ -94,7 +93,7 @@ async fn apply(
             "settings changed since they were read",
         ));
     }
-    validate_path_transition(state, &request).await?;
+    validate_path_transition(state, &request)?;
     // Fields the request omits keep their saved values, not the startup ones.
     let saved = state.store.config_manager().config();
     let config = validate_request::build_config(&saved, &request)?;
@@ -112,6 +111,9 @@ async fn apply(
         .settings_update(request.version, Utc::now())
         .map_err(|_| OperationsError::InvalidRequest)?;
     let _admission = state.scheduler.lock_settings().await;
+    // Under admission no task is reserved or starts uploading until the commit,
+    // which saves the paused scheduler that a path change requires.
+    require_tasks_off_old_roots(state, &request).await?;
     // All policy validation and listener binding precede the single durable write.
     match state
         .store
@@ -223,12 +225,19 @@ fn configured_paths(state: &OperationsState) -> SettingsPaths {
     }
 }
 
-async fn validate_path_transition(
+/// The roots a request asks for, spelled as the runtime stores them.
+fn requested_roots(request: &SettingsUpdateRequest) -> (std::path::PathBuf, std::path::PathBuf) {
+    (
+        request.paths.data_root.components().collect(),
+        request.paths.cache_root.components().collect(),
+    )
+}
+
+fn validate_path_transition(
     state: &OperationsState,
     request: &SettingsUpdateRequest,
 ) -> Result<(), OperationsError> {
-    let next_data_root: std::path::PathBuf = request.paths.data_root.components().collect();
-    let next_cache_root: std::path::PathBuf = request.paths.cache_root.components().collect();
+    let (next_data_root, next_cache_root) = requested_roots(request);
     let changing = next_data_root != state.config.paths.data_root
         || next_cache_root != state.config.paths.temp_root;
     if !changing {
@@ -238,26 +247,6 @@ async fn validate_path_transition(
         return Err(OperationsError::InvalidField(
             "paths",
             "pause the scheduler before changing paths",
-        ));
-    }
-    let active = state
-        .store
-        .task_status_counts()
-        .await
-        .map_err(|_| OperationsError::Internal)?
-        .into_iter()
-        .filter(|(status, _)| {
-            !matches!(
-                status,
-                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
-            )
-        })
-        .try_fold(0_u64, |total, (_, count)| total.checked_add(count))
-        .ok_or(OperationsError::Internal)?;
-    if active > 0 {
-        return Err(OperationsError::InvalidField(
-            "paths",
-            "wait for active tasks to finish or cancel them before changing paths",
         ));
     }
     crate::config::validate_root_transition(
@@ -275,5 +264,45 @@ async fn validate_path_transition(
         }
         _ => OperationsError::Internal,
     })?;
+    Ok(())
+}
+
+/// Refuses a path change while a task may still use the current roots.
+async fn require_tasks_off_old_roots(
+    state: &OperationsState,
+    request: &SettingsUpdateRequest,
+) -> Result<(), OperationsError> {
+    let (next_data_root, next_cache_root) = requested_roots(request);
+    let cache_root_changing = next_cache_root != state.config.paths.temp_root;
+    if next_data_root == state.config.paths.data_root && !cache_root_changing {
+        return Ok(());
+    }
+    // One snapshot covers both checks, so a task moving between failed and
+    // active cannot slip past them.
+    let keeping = state
+        .store
+        .tasks_keeping_local_files()
+        .await
+        .map_err(|_| OperationsError::Internal)?;
+    if keeping.iter().any(|task| !task.status.is_terminal()) {
+        return Err(OperationsError::InvalidField(
+            "paths",
+            "wait for active tasks to finish or cancel them before changing paths",
+        ));
+    }
+    // After the restart, retries and discards look in the new cache root: a
+    // retry would miss the files a failed task kept here, and a discard would
+    // leave them behind.
+    if cache_root_changing
+        && keeping
+            .iter()
+            .any(|task| !crate::scheduler::local_files_unneeded(task))
+    {
+        return Err(OperationsError::InvalidField(
+            "paths.cache_root",
+            "retry or discard the failed tasks that can still be retried before changing \
+             cache_root",
+        ));
+    }
     Ok(())
 }

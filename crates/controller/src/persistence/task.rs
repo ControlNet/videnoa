@@ -72,6 +72,30 @@ impl Store {
             .transpose()
     }
 
+    /// The tasks that may still use their Controller temporary files, read in
+    /// one snapshot: unfinished ones, and failed ones neither discarded nor
+    /// detached from a deleted Worker. `local_files_unneeded` gives the exact
+    /// rule for each.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access or persisted decoding fails.
+    pub(crate) async fn tasks_keeping_local_files(
+        &self,
+    ) -> Result<Vec<TaskRecord>, PersistenceError> {
+        let sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks
+             WHERE status NOT IN ('completed', 'cancelled')
+               AND NOT (status = 'failed'
+                   AND (discarded_at_ms IS NOT NULL OR worker_id IS NULL))"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(self.database.pool())
+            .await?
+            .iter()
+            .map(map_task)
+            .collect()
+    }
+
     /// # Errors
     /// Returns an error when `SQLite` access or persisted decoding fails.
     pub(crate) async fn begin_recovery_scan(

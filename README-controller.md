@@ -128,13 +128,15 @@ paths resolve from the startup working directory; the Web UI accepts absolute
 paths so the saved location is unambiguous.
 
 Path changes are staged rather than switched under running tasks. Pause the
-scheduler and wait for every task to become terminal before saving them. The UI
-then reports that a restart is required. On restart Controller creates CACHE ROOT
-and, when DATA ROOT changed, copies the durable state into the new empty root
-before opening SQLite. It records the activated root in the original default
-data mount so container restarts can find it, and retains the previous data as
-rollback evidence. The active configuration file is always
-`<DATA ROOT>/controller.toml`.
+scheduler and wait for every task to become terminal before saving them.
+Changing CACHE ROOT also waits until no failed task can still be retried, since
+a retry resumes from the files in the current CACHE ROOT: retry or discard those
+tasks first. The UI then reports that a restart is required. On restart
+Controller creates CACHE ROOT and, when DATA ROOT changed, copies the durable
+state into the new empty root before opening SQLite. It records the activated
+root in the original default data mount so container restarts can find it, and
+retains the previous data as rollback evidence. The active configuration file is
+always `<DATA ROOT>/controller.toml`.
 
 Plain HTTP on a trusted LAN is a supported deployment, including access through
 a LAN IP address or hostname. Setup, login, task operations, Workers, Settings,

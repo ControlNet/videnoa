@@ -1,11 +1,19 @@
 use std::fs;
+use std::path::PathBuf;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use tower::ServiceExt;
+use videnoa_controller::domain::{
+    FailureCode, FailureStage, RemoteJobId, TaskId, TaskStatus, WorkerId,
+};
+use videnoa_controller::lifecycle::{
+    AdvanceCommand, DownstreamFailure, LifecycleFailure, LifecycleService,
+};
 
+use super::retry_support::{advance, create_submitted_task, fail_task, retry_job, retry_remote};
 use super::support::{json_body, Fixture, TestResult};
-use super::task_support::create_api_task;
+use super::task_support::{create_api_task, create_online_retry_worker};
 use super::tasks_actions::create_and_cancel_task;
 
 #[tokio::test]
@@ -381,5 +389,284 @@ async fn iroh_relays_are_edited_through_settings_and_apply_after_restart() -> Te
     let (status, body) = put(cleared).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["iroh"]["restart_required"], false);
+    Ok(())
+}
+
+/// Runs a task on `worker_id` until its download fails with `failure`, and
+/// leaves part of the download in the active cache root, as a real download
+/// would. Returns the task and its folder in the cache root.
+async fn download_failure_with_cached_output(
+    fixture: &Fixture,
+    worker_id: WorkerId,
+    remote_job_id: RemoteJobId,
+    idempotency_key: &str,
+    failure: LifecycleFailure,
+) -> TestResult<(TaskId, PathBuf)> {
+    let (task_id, attempt_id) =
+        create_submitted_task(fixture, worker_id, remote_job_id, idempotency_key).await?;
+    let service = LifecycleService::new(fixture.store.clone());
+    for command in [
+        AdvanceCommand::FinishProcessing,
+        AdvanceCommand::StartDownload,
+    ] {
+        advance(&fixture.store, &service, task_id, attempt_id, command).await?;
+    }
+    fail_task(&fixture.store, task_id, attempt_id, failure).await?;
+    let cached = fixture.workspace.join("data").join(task_id.to_string());
+    fs::create_dir(&cached)?;
+    fs::write(cached.join("output.part"), b"partial download")?;
+    Ok((task_id, cached))
+}
+
+fn retryable_download_failure() -> LifecycleFailure {
+    LifecycleFailure::downstream(DownstreamFailure::Download, "connection reset")
+}
+
+async fn current_settings(fixture: &Fixture) -> TestResult<Value> {
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::request("GET", "/api/settings", None)?)
+        .await?;
+    json_body(response).await
+}
+
+async fn put_settings(fixture: &Fixture, body: &Value) -> TestResult<(StatusCode, Value)> {
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::request("PUT", "/api/settings", Some(body))?)
+        .await?;
+    let status = response.status();
+    Ok((status, json_body(response).await?))
+}
+
+/// A paused-scheduler update that moves the roots to `data_root` and `cache_root`.
+fn path_update(settings: &Value, data_root: &Value, cache_root: &Value) -> Value {
+    let mut update = settings_update(settings, 10, 300);
+    update["paths"] = json!({"data_root": data_root, "cache_root": cache_root});
+    update["scheduler"]["paused"] = json!(true);
+    update
+}
+
+#[tokio::test]
+async fn cache_root_change_waits_for_failed_tasks_that_can_resume_from_cached_files() -> TestResult
+{
+    // Given: a download failure a retry would resume from files in the cache root.
+    let fixture = Fixture::new().await?;
+    let remote_job_id = RemoteJobId::random();
+    let remote = retry_remote(Ok(retry_job(remote_job_id))).await?;
+    let worker_id = create_online_retry_worker(&fixture, remote.address).await?;
+    let (task_id, cached) = download_failure_with_cached_output(
+        &fixture,
+        worker_id,
+        remote_job_id,
+        "cache-root-download-failure",
+        retryable_download_failure(),
+    )
+    .await?;
+    let settings = current_settings(&fixture).await?;
+    let moved_cache = json!(fixture.workspace.join("moved-cache"));
+    let update = path_update(&settings, &settings["paths"]["data_root"], &moved_cache);
+    let document = fs::read_to_string(&fixture.config_file)?;
+
+    // When: the operator moves the cache root.
+    let (status, body) = put_settings(&fixture, &update).await?;
+
+    // Then: the move is refused and nothing is saved.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let field_error = &body["error"]["field_errors"][0];
+    assert_eq!(field_error["field"], "paths.cache_root");
+    assert!(
+        field_error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cache_root")),
+        "{body}"
+    );
+    assert_eq!(current_settings(&fixture).await?, settings);
+    assert_eq!(fs::read_to_string(&fixture.config_file)?, document);
+    assert!(cached.join("output.part").is_file());
+
+    // When: the failed task is discarded, which deletes its cached files.
+    let version = fixture
+        .store
+        .task(task_id)
+        .await?
+        .ok_or("task missing")?
+        .version;
+    let discarded = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::request(
+            "POST",
+            &format!("/api/tasks/{task_id}/discard"),
+            Some(&json!({"version": version})),
+        )?)
+        .await?;
+    assert_eq!(discarded.status(), StatusCode::OK);
+    assert!(!cached.exists());
+
+    // Then: the same move is saved for the next start.
+    let (status, body) = put_settings(&fixture, &update).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"]["cache_root"], moved_cache);
+    assert_eq!(body["restart_required"], true);
+    remote.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_task_with_cached_files_leaves_other_settings_editable() -> TestResult {
+    // Given: a download failure a retry would resume from files in the cache root.
+    let fixture = Fixture::new().await?;
+    let remote_job_id = RemoteJobId::random();
+    let remote = retry_remote(Ok(retry_job(remote_job_id))).await?;
+    let worker_id = create_online_retry_worker(&fixture, remote.address).await?;
+    let (_, cached) = download_failure_with_cached_output(
+        &fixture,
+        worker_id,
+        remote_job_id,
+        "cache-root-unrelated-settings",
+        retryable_download_failure(),
+    )
+    .await?;
+
+    // When: only timeouts and retry settings change.
+    let settings = current_settings(&fixture).await?;
+    let (status, body) = put_settings(&fixture, &settings_update(&settings, 12, 301)).await?;
+
+    // Then: they are saved.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["timeouts"]["health_seconds"], 12);
+
+    // When: data_root moves and cache_root stays where the files are.
+    let moved_data = json!(fixture.workspace.join("moved-data"));
+    let update = path_update(&body, &moved_data, &body["paths"]["cache_root"]);
+    let (status, body) = put_settings(&fixture, &update).await?;
+
+    // Then: the move is saved and the cached files stay where a retry reads them.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"]["data_root"], moved_data);
+    assert_eq!(
+        body["paths"]["cache_root"],
+        json!(fixture.workspace.join("data"))
+    );
+    assert!(cached.join("output.part").is_file());
+    remote.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_root_change_ignores_failed_tasks_no_retry_can_resume() -> TestResult {
+    // Given: a download failure that no retry may resume, with files left behind.
+    let fixture = Fixture::new().await?;
+    let worker_id = create_online_retry_worker(&fixture, "127.0.0.1:9".parse()?).await?;
+    let (task_id, _) = download_failure_with_cached_output(
+        &fixture,
+        worker_id,
+        RemoteJobId::random(),
+        "cache-root-terminal-failure",
+        LifecycleFailure::terminal(
+            TaskStatus::Downloading,
+            FailureStage::Download,
+            FailureCode::TransferFailed,
+            "output was rejected",
+        ),
+    )
+    .await?;
+    let settings = current_settings(&fixture).await?;
+    let moved_cache = json!(fixture.workspace.join("moved-cache"));
+
+    // When: the operator moves the cache root.
+    let (status, body) = put_settings(
+        &fixture,
+        &path_update(&settings, &settings["paths"]["data_root"], &moved_cache),
+    )
+    .await?;
+
+    // Then: the move is saved, and the task still cannot be retried, so
+    // nothing reads its files before the restart either.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"]["cache_root"], moved_cache);
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    let retry = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::request(
+            "POST",
+            &format!("/api/tasks/{task_id}/retry"),
+            Some(&json!({"version": task.version})),
+        )?)
+        .await?;
+    assert!(retry.status().is_client_error(), "{}", retry.status());
+    let task = fixture.store.task(task_id).await?.ok_or("task missing")?;
+    assert_eq!(task.status, TaskStatus::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_root_change_ignores_failed_tasks_whose_worker_was_deleted() -> TestResult {
+    // Given: a retryable download failure whose Worker was then deleted.
+    let fixture = Fixture::new().await?;
+    let worker_id = create_online_retry_worker(&fixture, "127.0.0.1:9".parse()?).await?;
+    download_failure_with_cached_output(
+        &fixture,
+        worker_id,
+        RemoteJobId::random(),
+        "cache-root-deleted-worker",
+        retryable_download_failure(),
+    )
+    .await?;
+    let deleted = fixture
+        .router
+        .clone()
+        .oneshot(Fixture::request(
+            "DELETE",
+            &format!("/api/workers/{worker_id}?version=1"),
+            None,
+        )?)
+        .await?;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let settings = current_settings(&fixture).await?;
+    let moved_cache = json!(fixture.workspace.join("moved-cache"));
+
+    // When: the operator moves the cache root.
+    let (status, body) = put_settings(
+        &fixture,
+        &path_update(&settings, &settings["paths"]["data_root"], &moved_cache),
+    )
+    .await?;
+
+    // Then: the move is saved, since no retry can reach that Worker.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"]["cache_root"], moved_cache);
+    Ok(())
+}
+
+#[tokio::test]
+async fn path_change_still_waits_for_active_tasks() -> TestResult {
+    // Given: a queued task.
+    let fixture = Fixture::new().await?;
+    create_api_task(&fixture, "path-change-active-task").await?;
+    let settings = current_settings(&fixture).await?;
+    let moved_cache = json!(fixture.workspace.join("moved-cache"));
+
+    // When: the operator moves the cache root.
+    let (status, body) = put_settings(
+        &fixture,
+        &path_update(&settings, &settings["paths"]["data_root"], &moved_cache),
+    )
+    .await?;
+
+    // Then: the move waits for the task.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let field_error = &body["error"]["field_errors"][0];
+    assert_eq!(field_error["field"], "paths");
+    assert!(
+        field_error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("active tasks")),
+        "{body}"
+    );
     Ok(())
 }
