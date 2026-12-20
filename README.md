@@ -240,6 +240,14 @@ system FFmpeg is used; on Ubuntu 22.04 that is FFmpeg 4.4, whose
 single-threaded swscale distorts encoder benchmarks and does not match the
 FFmpeg 8.1 build shipped in the release archives and the Docker image.
 
+Shared libraries are looked up the same way. When `ORT_DYLIB_PATH` is unset,
+Videnoa searches `lib/` next to the executable, `../lib/` beside it, and
+`<cwd>/lib/` for ONNX Runtime, then loads the CUDA and TensorRT libraries it
+finds in those folders. A `lib/` folder in the working directory is therefore
+code that runs inside Videnoa. Start an installed binary from a directory you
+trust, or set `ORT_DYLIB_PATH` to the ONNX Runtime library you want; when it is
+set, Videnoa skips this search.
+
 ### 2) Build
 
 ```bash
