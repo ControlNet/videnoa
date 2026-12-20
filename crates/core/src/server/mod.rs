@@ -235,6 +235,10 @@ impl Drop for IdempotencyKeyGuard<'_> {
 }
 
 const INSTANCE_LOCK_FILE: &str = "instance.lock";
+/// Under the data directory: where jobs keep the files nodes create for them,
+/// such as downloads, so they share the data directory's disk and access
+/// rules instead of the system temp directory.
+const SCRATCH_DIR: &str = "scratch";
 
 /// Backoff steps between retries of a terminal write that failed; once the end
 /// of this slice is reached, retries continue indefinitely at the final step.
@@ -357,6 +361,22 @@ impl AppState {
             error!(%error, "Data directory is in use");
         } else {
             migrate_legacy_workflows(&config, &data_dir);
+            // No job runs yet, so every scratch root left here belongs to a
+            // previous run that was killed before it could remove it.
+            let scratch = data_dir.join(SCRATCH_DIR);
+            match crate::node::remove_abandoned_scratch(&scratch) {
+                Ok(0) => {}
+                Ok(removed) => info!(
+                    removed,
+                    path = %scratch.display(),
+                    "Removed downloads a previous run left behind"
+                ),
+                Err(error) => warn!(
+                    %error,
+                    path = %scratch.display(),
+                    "Failed to clean up downloads a previous run left behind"
+                ),
+            }
         }
         let auth = match &not_owned {
             Some(error) => Err(error.clone()),
@@ -4619,6 +4639,9 @@ async fn run_job(state: AppState, job_id: String) {
                 let (cancel_watch_rx, _cancel_bridge) = job_cancellation_watch(cancel_token);
                 let exec_ctx = crate::node::ExecutionContext {
                     cancellation: Some(cancel_watch_rx),
+                    scratch: crate::node::ExecutionScratch::in_dir(
+                        inner.data_dir.join(SCRATCH_DIR),
+                    ),
                     staged_output_hook: Some(staged_output_hook),
                     ..Default::default()
                 };
@@ -8951,6 +8974,151 @@ mod tests {
             next.inner.jobs.get(&job_id).unwrap().status,
             JobStatus::Cancelled
         );
+    }
+
+    /// A downloaded file's path and contents.
+    type SeenDownload = Arc<std::sync::Mutex<Option<(PathBuf, Vec<u8>)>>>;
+
+    /// Records the file a Downloader handed it, and what it held, while the
+    /// job is still running.
+    struct RecordDownloadNode {
+        seen: SeenDownload,
+    }
+
+    impl crate::node::Node for RecordDownloadNode {
+        fn node_type(&self) -> &str {
+            "test_record_download"
+        }
+
+        fn input_ports(&self) -> Vec<crate::node::PortDefinition> {
+            vec![crate::node::PortDefinition {
+                name: "path".to_string(),
+                port_type: PortType::Path,
+                required: true,
+                default_value: None,
+            }]
+        }
+
+        fn output_ports(&self) -> Vec<crate::node::PortDefinition> {
+            vec![]
+        }
+
+        fn execute(
+            &mut self,
+            inputs: &std::collections::HashMap<String, crate::types::PortData>,
+            _ctx: &crate::node::ExecutionContext,
+        ) -> Result<std::collections::HashMap<String, crate::types::PortData>> {
+            let Some(crate::types::PortData::Path(path)) = inputs.get("path") else {
+                anyhow::bail!("missing path input");
+            };
+            *self.seen.lock().unwrap() = Some((path.clone(), std::fs::read(path)?));
+            Ok(std::collections::HashMap::new())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_downloads_under_the_data_dir_and_removes_the_files_when_it_ends() {
+        use std::io::{Read, Write};
+
+        // Given: a URL that serves a small file.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        });
+        let seen = SeenDownload::default();
+        let mut node_registry = NodeRegistry::new();
+        register_all_nodes(&mut node_registry);
+        {
+            let seen = Arc::clone(&seen);
+            node_registry.register("test_record_download", move |_params| {
+                Ok(Box::new(RecordDownloadNode {
+                    seen: Arc::clone(&seen),
+                }))
+            });
+        }
+        let data_dir = test_data_dir();
+        let state = AppState::new(
+            node_registry,
+            ModelRegistry::with_builtin_models(test_models_dir()),
+            DashMap::new(),
+            AppConfig::default(),
+            test_config_path(),
+            data_dir.clone(),
+        );
+        let mut app = app_router(state.clone());
+
+        // When: a job downloads it.
+        let workflow = serde_json::json!({
+            "nodes": [
+                {"id": "url", "node_type": "Constant", "params": {"type": "Str", "value": format!("http://{address}/episode.mkv")}},
+                {"id": "download", "node_type": "Downloader", "params": {}},
+                {"id": "record", "node_type": "test_record_download", "params": {}}
+            ],
+            "connections": [
+                {"from_node": "url", "from_port": "value", "to_node": "download", "to_port": "url", "port_type": "Str"},
+                {"from_node": "download", "from_port": "path", "to_node": "record", "to_port": "path", "port_type": "Path"}
+            ]
+        });
+        let (status, json) = post_json(
+            &mut app,
+            "/api/jobs",
+            serde_json::json!({ "workflow": workflow }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        let job_id = json["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            wait_for_job_terminal_status(&state, &job_id).await,
+            JobStatus::Completed
+        );
+        server.join().unwrap();
+
+        // Then: the file was written under the data directory, not the system
+        // temp directory, and is gone once the job ended.
+        let (path, bytes) = seen.lock().unwrap().take().expect("the download ran");
+        let scratch = data_dir.join(SCRATCH_DIR);
+        assert!(path.starts_with(&scratch), "{}", path.display());
+        assert_eq!(bytes, b"hello");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn startup_removes_abandoned_downloads_only_when_it_owns_the_data_dir() {
+        // Given: a live instance, and downloads a killed run left behind.
+        let data_dir = test_data_dir();
+        let live = test_state_with_data_dir(data_dir.clone());
+        let scratch = data_dir.join(SCRATCH_DIR);
+        let leftover = scratch.join("videnoa-u1000-downloads-abc123");
+        std::fs::create_dir_all(leftover.join("0")).unwrap();
+        std::fs::write(leftover.join("0/episode.mkv"), b"partial").unwrap();
+        std::fs::write(scratch.join("keep.txt"), b"keep").unwrap();
+
+        // When: a second instance fails to take the data directory, nothing
+        // is removed, since the live instance may be using it.
+        let second = test_state_with_data_dir(data_dir.clone());
+        assert!(second.ensure_jobs_ready().is_err());
+        drop(second);
+        assert!(leftover.join("0/episode.mkv").is_file());
+
+        // When: the next instance owns the data directory, it removes them.
+        drop(live);
+        let next = test_state_with_data_dir(data_dir.clone());
+        next.ensure_jobs_ready().unwrap();
+        assert!(!leftover.exists());
+        assert!(scratch.join("keep.txt").is_file());
     }
 
     #[test]

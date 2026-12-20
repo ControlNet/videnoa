@@ -56,21 +56,34 @@ pub struct ExecutionContext {
 
 /// Per-execution private directory for files nodes create, such as downloads.
 ///
-/// Created on first use as a fresh owner-only (`0700` on Unix) directory
-/// directly under `std::env::temp_dir()`, isolated per execution and OS user
-/// so different users never share or collide on a common scratch path. Removed
-/// when the last clone is dropped, i.e. when the top-level execution (one job,
-/// CLI run or preview) ends.
+/// Created on first use as a fresh owner-only (`0700` on Unix) directory,
+/// isolated per execution and OS user so different users never share or
+/// collide on a common scratch path. It lives directly under
+/// `std::env::temp_dir()`, or under the parent given to [`Self::in_dir`].
+/// Removed when the last clone is dropped, i.e. when the top-level execution
+/// (one job, CLI run or preview) ends.
 #[derive(Clone, Default)]
 pub struct ExecutionScratch(Arc<ScratchState>);
 
 #[derive(Default)]
 struct ScratchState {
+    parent: Option<PathBuf>,
     root: Mutex<Option<PathBuf>>,
     next_dir: AtomicU64,
 }
 
 impl ExecutionScratch {
+    /// Scratch space rooted in `parent` instead of the system temp directory.
+    /// `parent` is created owner-only on first use and kept when the execution
+    /// ends; only this execution's root inside it is removed.
+    pub fn in_dir(parent: PathBuf) -> Self {
+        Self(Arc::new(ScratchState {
+            parent: Some(parent),
+            root: Mutex::new(None),
+            next_dir: AtomicU64::new(0),
+        }))
+    }
+
     /// Creates a fresh, empty directory inside this execution's scratch space.
     pub fn allocate_dir(&self) -> Result<PathBuf> {
         let root = {
@@ -82,7 +95,7 @@ impl ExecutionScratch {
             if let Some(existing) = guard.as_ref() {
                 existing.clone()
             } else {
-                let created = create_private_scratch_root()?;
+                let created = create_private_scratch_root(self.0.parent.as_deref())?;
                 *guard = Some(created.clone());
                 created
             }
@@ -105,7 +118,7 @@ impl ExecutionScratch {
     }
 }
 
-fn create_private_scratch_root() -> Result<PathBuf> {
+fn create_private_scratch_root(parent: Option<&Path>) -> Result<PathBuf> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     let prefix = {
@@ -119,10 +132,72 @@ fn create_private_scratch_root() -> Result<PathBuf> {
     let prefix = "videnoa-downloads-".to_string();
 
     builder.prefix(&prefix);
-    let dir = builder
-        .tempdir()
-        .context("failed to create private execution scratch root")?;
+    let dir = match parent {
+        Some(parent) => {
+            create_private_dir_all(parent)?;
+            builder.tempdir_in(parent)
+        }
+        None => builder.tempdir(),
+    }
+    .context("failed to create private execution scratch root")?;
     Ok(dir.keep())
+}
+
+fn create_private_dir_all(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir_all(path);
+    created.with_context(|| format!("failed to create scratch parent: {}", path.display()))
+}
+
+/// Whether `name` is one of the roots [`create_private_scratch_root`] makes.
+fn is_scratch_root_name(name: &str) -> bool {
+    name.starts_with("videnoa-") && name.contains("downloads-")
+}
+
+/// Removes the scratch roots that executions under `parent` left behind when
+/// the process was killed before it could clean up. Call it only while no
+/// execution can be using `parent`. Symbolic links are removed, never
+/// followed, and other entries are left alone. Returns how many entries were
+/// removed.
+pub fn remove_abandoned_scratch(parent: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(is_scratch_root_name) {
+            continue;
+        }
+        let path = entry.path();
+        // `DirEntry::file_type` does not follow symbolic links, and
+        // `remove_dir_all` does not follow the ones inside a directory.
+        let result = if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove abandoned execution scratch"
+            ),
+        }
+    }
+    Ok(removed)
 }
 
 impl ExecutionScratch {
@@ -448,6 +523,76 @@ mod tests {
 
         drop(first_clone);
         assert!(!root_a.exists());
+    }
+
+    #[test]
+    fn execution_scratch_in_dir_roots_under_the_parent_and_leaves_it() {
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().join("scratch");
+        let scratch = ExecutionScratch::in_dir(parent.clone());
+        let dir = scratch.allocate_dir().expect("allocate scratch dir");
+        let root = scratch.root().expect("scratch root should be initialized");
+
+        assert_eq!(root.parent(), Some(parent.as_path()));
+        assert!(dir.starts_with(&root));
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&parent, &root, &dir] {
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{} must be owner-only", path.display());
+            }
+        }
+
+        drop(scratch);
+        assert!(!root.exists());
+        assert!(parent.is_dir());
+    }
+
+    #[test]
+    fn remove_abandoned_scratch_tolerates_a_missing_parent() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(
+            remove_abandoned_scratch(&base.path().join("scratch")).unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_abandoned_scratch_removes_only_scratch_roots_without_following_links() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("library.mkv"), b"keep").unwrap();
+        let parent = base.path().join("scratch");
+        std::fs::create_dir(&parent).unwrap();
+
+        // A root a killed job left behind, with a link to the outside inside it.
+        let leftover = parent.join("videnoa-u1000-downloads-abc123");
+        std::fs::create_dir_all(leftover.join("0")).unwrap();
+        std::fs::write(leftover.join("0/episode.mkv.part"), b"partial").unwrap();
+        symlink(&outside, leftover.join("0/link")).unwrap();
+        // A link and a file that only look like scratch roots.
+        let link = parent.join("videnoa-u1000-downloads-link");
+        symlink(&outside, &link).unwrap();
+        let stray = parent.join("videnoa-downloads-stray");
+        std::fs::write(&stray, b"stray").unwrap();
+        // Things the sweep has no business touching.
+        std::fs::write(parent.join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir(parent.join("notes")).unwrap();
+
+        assert_eq!(remove_abandoned_scratch(&parent).unwrap(), 3);
+
+        assert!(!leftover.exists());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(!stray.exists());
+        assert_eq!(std::fs::read(outside.join("library.mkv")).unwrap(), b"keep");
+        assert!(parent.join("keep.txt").is_file());
+        assert!(parent.join("notes").is_dir());
     }
 
     #[test]

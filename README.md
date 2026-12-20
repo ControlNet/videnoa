@@ -199,7 +199,10 @@ unless `ssl_ecdh_curve` replaces the default list.
   to the job, so downloads of different jobs or URLs never overwrite each other.
   The directory is deleted when the job ends: process the file within the same
   workflow (for example into `VideoOutput`) rather than relying on its path
-  afterwards.
+  afterwards. Jobs run by the server download into `scratch/` in the data
+  directory, so that disk needs room for the largest file; the next start
+  removes anything a killed run left there. `videnoa run` uses the system temp
+  directory.
 
 ## Development setup
 
