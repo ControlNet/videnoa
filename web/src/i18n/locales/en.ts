@@ -20,7 +20,7 @@ export const enResources = {
         "auth.enabled": "Password protection is enabled.",
         "auth.disabled": "Anyone who can reach this service can access it.",
         "auth.passwordActionHint": "Applied immediately \u2014 not part of Save",
-        "auth.passwordInvalid": "Enter matching passwords, 1–1024 UTF-8 bytes, without control characters.",
+        "auth.passwordInvalid": "Enter matching passwords, 1–1024 UTF-8 bytes, without control characters, that do not start or end with whitespace.",
         "auth.saved": "Access protection updated.",
         "auth.changePassword": "Change password",
         "auth.enablePassword": "Enable password",

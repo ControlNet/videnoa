@@ -25,7 +25,7 @@ export function PasswordSettings() {
   const enabled = session?.password_enabled === true;
 
   async function changePassword(disable: boolean) {
-    if (!disable && (password !== confirmation || !password || new TextEncoder().encode(password).length > 1024 || /\p{Cc}/u.test(password))) { setError('passwordInvalid'); return; }
+    if (!disable && (password !== confirmation || !password || new TextEncoder().encode(password).length > 1024 || /\p{Cc}/u.test(password) || /^\s|\s$/u.test(password))) { setError('passwordInvalid'); return; }
     setBusy(true); setError(null); setSuccess(false);
     try {
       const next = await authRequest('/api/auth/password', disable ? 'DELETE' : 'PUT', disable ? undefined : { password, password_confirmation: confirmation });

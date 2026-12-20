@@ -162,6 +162,20 @@ it('shows a generic message when a password change fails unexpectedly', async ()
   expect(await screen.findByRole('alert')).toHaveTextContent('Unable to complete the request. Please retry.');
 });
 
+it('refuses a new password that starts or ends with whitespace before sending it', () => {
+  useAuthStore.setState({ session: { password_enabled: true, authenticated: true }, error: null });
+  const fetcher = vi.fn();
+  vi.stubGlobal('fetch', fetcher);
+  render(<PasswordSettings />);
+  for (const value of [' secret', 'secret ', '\u3000secret']) {
+    fireEvent.change(screen.getByLabelText('New password'), { target: { value } });
+    fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value } });
+    fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('not start or end with whitespace');
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 it('stays on the login screen when an in-flight refresh resolves after videnoa-auth-expired', async () => {
   let resolveRefresh: (response: Response) => void = () => {};
   const fetcher = vi.fn()

@@ -26,7 +26,7 @@ export const zhCNResources: MatchingResources = {
         "auth.enabled": "已启用密码保护。",
         "auth.disabled": "任何能连接此服务的人都可以访问。",
         "auth.passwordActionHint": "立即生效，不随「保存」提交",
-        "auth.passwordInvalid": "两次密码必须一致，长度为 1–1024 个 UTF-8 字节，不含控制字符。",
+        "auth.passwordInvalid": "两次密码必须一致，长度为 1–1024 个 UTF-8 字节，不含控制字符，且首尾不能是空白字符。",
         "auth.saved": "访问保护已更新。",
         "auth.changePassword": "修改密码",
         "auth.enablePassword": "启用密码",
