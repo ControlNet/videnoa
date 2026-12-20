@@ -179,21 +179,31 @@ async fn bearer_unicode_origin_limits_and_policy_changes() {
         service.execute(foreign, setup("a")).await,
         Err(AuthError::Forbidden)
     ));
-    for invalid in ["", "\n", &"a".repeat(1025)] {
+    // HTTP strips leading and trailing whitespace from header values, so such
+    // a password would work in the browser but not as a Bearer token.
+    for invalid in [
+        "",
+        "\n",
+        &"a".repeat(1025),
+        " secret",
+        "secret ",
+        " 中文 ",
+        "\u{3000}secret",
+    ] {
         assert!(matches!(
             service.execute(context(None), setup(invalid)).await,
             Err(AuthError::Invalid)
         ));
     }
     let reply = service
-        .execute(context(None), setup(" 中文 "))
+        .execute(context(None), setup("中 文"))
         .await
         .unwrap();
     let mut bearer = context(None);
     bearer.headers.remove(header::ORIGIN);
     bearer.headers.insert(
         header::AUTHORIZATION,
-        axum::http::HeaderValue::from_bytes("Bearer  中文 ".as_bytes()).unwrap(),
+        axum::http::HeaderValue::from_bytes("Bearer 中 文".as_bytes()).unwrap(),
     );
     assert!(service
         .execute(bearer.clone(), Action::Check { mutation: true })
@@ -628,7 +638,7 @@ fn bearer_context(password: &str) -> RequestContext {
 async fn bearer_cache_is_ephemeral_and_tracks_committed_password_rotation() {
     let dir = tempfile::tempdir().unwrap();
     let first = uuid::Uuid::new_v4().to_string();
-    let second = format!(" 短{} ", uuid::Uuid::new_v4());
+    let second = format!("短 {} 文", uuid::Uuid::new_v4());
     let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
     service.execute(context(None), setup(&first)).await.unwrap();
     assert!(service
@@ -1790,4 +1800,70 @@ async fn credential_hashed_by_argon2_0_5_3_still_verifies() {
             .await,
         Err(AuthError::Unauthorized)
     ));
+}
+
+#[tokio::test]
+async fn new_passwords_keep_inner_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let reply = service
+        .execute(context(None), setup("hello world"))
+        .await
+        .unwrap();
+    service
+        .execute(
+            bearer_context("hello world"),
+            Action::Check { mutation: false },
+        )
+        .await
+        .unwrap();
+    service
+        .execute(context(Some(&reply)), setup("中 文"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_password_with_edge_spaces_still_signs_in_and_can_be_replaced() {
+    // Saved before new passwords were refused for leading or trailing spaces.
+    let legacy = " 中文 ";
+    let dir = tempfile::tempdir().unwrap();
+    drop(AuthService::open(dir.path(), AuthConfig::default()).unwrap());
+    let hash = Argon2::default()
+        .hash_password(legacy.as_bytes())
+        .unwrap()
+        .to_string();
+    Connection::open(dir.path().join("auth.sqlite3"))
+        .unwrap()
+        .execute("INSERT INTO credential VALUES (1, ?1)", [&hash])
+        .unwrap();
+
+    let service = AuthService::open(dir.path(), AuthConfig::default()).unwrap();
+    let session = service
+        .execute(
+            context(None),
+            Action::Login {
+                password: legacy.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .execute(context(Some(&session)), setup(legacy))
+            .await,
+        Err(AuthError::Invalid)
+    ));
+    let replaced = service
+        .execute(context(Some(&session)), setup("中文"))
+        .await
+        .unwrap();
+    service
+        .execute(bearer_context("中文"), Action::Check { mutation: false })
+        .await
+        .unwrap();
+    service
+        .execute(context(Some(&replaced)), Action::Disable)
+        .await
+        .unwrap();
 }

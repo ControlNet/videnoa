@@ -83,7 +83,7 @@ impl IntoResponse for AuthError {
             Self::HostNotAllowed(authority) => return host_not_allowed(&authority),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Authentication required or password incorrect"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "Request origin or CSRF token is invalid"),
-            Self::Invalid => (StatusCode::BAD_REQUEST, "Passwords must match, contain 1 to 1024 UTF-8 bytes, and contain no control characters"),
+            Self::Invalid => (StatusCode::BAD_REQUEST, "Passwords must match, contain 1 to 1024 UTF-8 bytes, contain no control characters, and not start or end with whitespace"),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "Too many incorrect passwords; try again later"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "Authentication storage unavailable"),
         };
@@ -232,6 +232,13 @@ fn random_token() -> String {
 }
 fn valid_password(value: &str) -> bool {
     !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+}
+/// Rules for a password being set. HTTP strips leading and trailing
+/// whitespace from header values, so such a password would sign in from the
+/// browser but fail as a Bearer token. Sign-in keeps [`valid_password`] so a
+/// password saved before this rule still works.
+fn valid_new_password(value: &str) -> bool {
+    valid_password(value) && value.trim() == value
 }
 fn valid_cookie_scope(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
@@ -765,7 +772,7 @@ impl Database {
                         return Err(AuthError::Forbidden);
                     }
                 }
-                if !valid_password(&password) || password != confirmation {
+                if !valid_new_password(&password) || password != confirmation {
                     return Err(AuthError::Invalid);
                 }
                 let hash = Argon2::default()

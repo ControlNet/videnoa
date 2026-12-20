@@ -6,7 +6,10 @@ Password buttons apply immediately; session configuration uses the ordinary
 settings save button. Changes do not stop background processing.
 
 The login page accepts a password without a username. Passwords must contain
-1–1024 UTF-8 bytes, with no control characters. Spaces are significant. Changing
+1–1024 UTF-8 bytes, with no control characters. Spaces inside a password count,
+but a new password cannot start or end with whitespace: HTTP drops it from
+header values, so `Authorization: Bearer` would not match. A password saved
+before this rule still signs in, and can be replaced from Settings. Changing
 or disabling a password requires an authenticated session but does not ask for
 the previous password again. Changing a password replaces the current browser
 session and invalidates other sessions.
